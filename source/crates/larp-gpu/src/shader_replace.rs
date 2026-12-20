@@ -178,6 +178,9 @@ struct File {
     /// Same program compiled at shader model 6.10 (`6_10` in the folder),
     /// used where the host device runs that model ([`code`]).
     at_6_10: Option<Box<File>>,
+    /// Its Ray Reconstruction variant (`<hash>.<stage>.rr.dxil` beside it): other code for the same
+    /// interface, bound in a second pipeline only while Ray Reconstruction denoises ([`rr_variant`]).
+    rr: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -398,7 +401,7 @@ fn file_identity(hash: &mut blake3::Hasher, file: Option<&File>) {
     ]);
     hash.update(&(file.bytes.len() as u64).to_le_bytes());
     hash.update(&file.bytes);
-    for variant in [&file.wide, &file.od, &file.at_6_10] {
+    for variant in [&file.wide, &file.od, &file.at_6_10, &file.rr] {
         file_identity(hash, variant.as_deref());
     }
 }
@@ -598,6 +601,10 @@ fn read_with_effects(
             }
         }
         if name.ends_with(".vignette.dxil") && (!vignette_off || hdr_output) {
+            continue;
+        }
+        // A Ray Reconstruction variant is not a replacement of its own: [`attach_variants`] puts it beside one.
+        if name.ends_with(".rr.dxil") {
             continue;
         }
         match load(&path) {
@@ -847,6 +854,13 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                     .map(Box::new);
             Box::new(wide)
         });
+        let rr_name = fname.to_str().and_then(|n| n.strip_suffix(".dxil")).map(|stem| format!("{stem}.rr.dxil"));
+        if let Some(rr_name) = rr_name
+            && let Some(mut rr) = load_variant(&dir.join(&rr_name), file, "rr", refused)
+        {
+            rr.wide = load_variant(&dir.join("heap-2097152").join(&rr_name), file, "rr wide", refused).map(Box::new);
+            file.rr = Some(Box::new(rr));
+        }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -1072,7 +1086,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".vignette.dxil")).or_else(|| key(name, ".dxil")) else {
+    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".vignette.dxil")).or_else(|| key(name, ".rr.dxil")).or_else(|| key(name, ".dxil")) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -1111,6 +1125,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         at_6_10: None,
+        rr: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1925,6 +1940,29 @@ pub(crate) fn has_independent_interface(hash: &str, stage: &str) -> bool {
 }
 
 /// Whether an active replacement file is loaded for `(hash, stage)` and not skipped by env.
+/// The Ray Reconstruction variant of the replacement in use for program `hash` of `stage`
+/// (`<hash>.<stage>.rr.dxil` beside it, compiled from `shaders/replace/<hash>.<stage>.rr.hlsl`), for the
+/// heap in use: code the pipeline binds in a second pipeline of the program only while Ray Reconstruction
+/// denoises (`pipeline/host.rs`, `rr_strip_sibling`). None without one, or when it binds what `host`, the
+/// replacement's interface, does not declare (the replacement in use then stays bound).
+pub(crate) fn rr_variant(hash: &str, stage: &str, host: &HostShader) -> Option<Arc<[u8]>> {
+    if skipped_by_env(hash) {
+        return None;
+    }
+    let rr = code(entry(hash, stage)?.rr.as_deref().and_then(pick_heap_variant)?);
+    if let Some(b) = undeclared_binding(host, &rr.bindings) {
+        tracing::warn!(
+            hash,
+            stage,
+            file = %rr.path.display(),
+            "rr shader replacement refused: it binds {b}, which the host does not declare for this program; the \
+             replacement in use stays bound"
+        );
+        return None;
+    }
+    Some(rr.bytes.clone())
+}
+
 pub(crate) fn has_active_replacement(hash: &str, stage: &str) -> bool {
     !skipped_by_env(hash) && entry(hash, stage).is_some()
 }
@@ -2110,6 +2148,7 @@ mod manifest_abi_tests {
             wide: None,
             od: None,
             at_6_10: None,
+            rr: None,
         }
     }
 
@@ -2738,6 +2777,7 @@ mod flat_table_space_tests {
             wide: None,
             od: None,
             at_6_10: None,
+            rr: None,
         }
     }
 

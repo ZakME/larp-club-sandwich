@@ -403,6 +403,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    // The opt-in parachute stage recovery (VODKA, `LARP_PARACHUTE_GUARD=1`).
+    // SAFETY: the system passed a non-null exception record and context above.
+    let fault = unsafe { &*pointers.ExceptionRecord };
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passed a non-null exception record above.
     if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {

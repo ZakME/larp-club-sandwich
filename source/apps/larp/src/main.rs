@@ -38,8 +38,11 @@ mod tupdate_trace;
 mod translate;
 mod vehfree;
 mod vehlock;
+mod rain;
 mod weather;
 mod ziplogs;
+mod record_room;
+mod tree_quality;
 
 use std::path::PathBuf;
 

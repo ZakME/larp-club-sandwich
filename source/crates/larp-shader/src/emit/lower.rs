@@ -40,6 +40,19 @@ struct OutStore {
     half: Option<bool>,
 }
 
+/// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) where the program in hand samples one
+/// (`by_hash::CUBE_ARRAYS`, from VODKA, PandaChanMan#1221, GPL-3.0). The console has one
+/// dimension for both, and its code names a cube array's texel by the face coordinates and the
+/// face plus 8 times the slice.
+fn array_kind(name: &str, offset: usize) -> u8 {
+    if name == "image_sample_lz" && super::by_hash::current_lowering().cube_array_sample == Some(offset) {
+        9
+    } else {
+        7
+    }
+}
+
 fn water_ray_accepted(s: &mut Shader, c: usize, id: V) -> V {
     let mask = s.m.i32(super::by_hash::WATER_REJECT_BIT);
     let rejected = s.m.bin(c, Bin::And, id, mask);
@@ -903,13 +916,13 @@ struct Lower<'a> {
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
-    /// ([`super::shader::SLOT_SHIFTS`]) or packed into `t252` bits `28..29`,
+    /// ([`super::shader::SLOT_SHIFTS`]) or offsets into the constants heap,
     /// paired with a proven byte upper bound, by block, descriptor load,
     /// and `allow_in_heap`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
     /// Cached [`Self::listed_shift_bounded`] results keyed by
-    /// `(block, index, all_tabled, allow_in_heap)`.
-    listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
+    /// `(block, index, allow_in_heap)`.
+    listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -11999,7 +12012,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un, ui.machine.offset).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -13420,71 +13433,33 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// Decodes the 2-bit raw-view shift (`0, 4, 8, 12`) packed into bits
-    /// `29..30` of a non-`BYTES_IN_HEAP` `SLOT_TABLES` (`t252`) word:
-    /// `(entry >> 27) & 12` (matches Pack C3 `packed_shifts.txt` & OURS ABI).
-    fn packed_shift(&mut self, index: V) -> V {
-        let c = self.cur;
-        let k27 = self.s.m.i32(27);
-        let k12 = self.s.m.i32(12);
-        let shifted = self.s.m.bin(c, Bin::LShr, index, k27);
-        let v = self.s.m.bin(c, Bin::And, shifted, k12);
-        self.s.shifts.insert(v);
-        v
-    }
-
     /// [`Self::view_shift_bounded`] of `index`, the word of `src`:
-    /// - When **all** leaves of `src` come from `RootType::Table`
-    ///   (`through_tables(src, true)`), decodes the 2-bit shift directly from
-    ///   `t252` bits `28..29` (`(entry >> 26) & 12`, zero `t253` load!). On
-    ///   raw SRVs (`allow_in_heap == true`), selects `entry << 4` clamped to
-    ///   `CONSTANTS_REACH` when bit 31 (`BYTES_IN_HEAP`) is set; on raw UAVs
-    ///   (`allow_in_heap == false`), returns `packed_shift` directly (`<= 12`).
     /// - When `!through_tables(src, false)` (`ResourceHeap`), reads `t253`
     ///   (`shift_at`, bounded `<= 12`).
-    /// - When mixed `Table` + `ResourceHeap`, reads `t253` with
-    ///   `index & 0xCFFF_FFFF` (clears bits `28..29` while preserving bit 31).
+    /// - Any word that comes through a table, all-tabled or mixed with the
+    ///   heap: on raw SRVs (`allow_in_heap == true`) `entry << 4` clamped to
+    ///   `CONSTANTS_REACH` when bit 31 (`BYTES_IN_HEAP`) is set, else the
+    ///   `t253` (`SLOT_SHIFTS`) dword of the word's slot, read with
+    ///   `index & 0x9FFF_FFFF` (the packed bits `29..30` cleared, bit 31 kept).
+    ///
+    /// The shift the layer packs into a table word's bits `29..30` is not read.
+    /// It holds the slot's shift as it was when the layer built the word, while
+    /// the heap slot and its `t253` dword are rewritten in place whenever the
+    /// slot takes another view; a word built before such a rewrite and read
+    /// after it put raw reads and writes 4 to 12 bytes off (flickering blocks
+    /// and noise in the volumetric fog). Port of larpcity/larp#6436
+    /// (3bc997b1, issue #6328) to this fork's bits-29..30 packing.
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
             return (self.shift_at(index), 12);
         }
-        let all_tabled = self.through_tables(src, true);
-        let key = (self.cur, index, all_tabled, allow_in_heap);
+        let key = (self.cur, index, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
             return v;
         }
         let c = self.cur;
         let reach_u = super::shader::CONSTANTS_REACH as u32;
-        let res = if all_tabled {
-            if let Some((_, k)) = self.s.m.int_k(index) {
-                let w = k as u32;
-                if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                    let off = w.wrapping_shl(4).min(reach_u);
-                    (self.s.m.i32(off), off)
-                } else {
-                    let s = (w >> 27) & 12;
-                    let v = self.s.m.i32(s);
-                    self.s.shifts.insert(v);
-                    (v, s)
-                }
-            } else if !allow_in_heap {
-                (self.packed_shift(index), 12)
-            } else {
-                let zero = self.s.m.i32(0);
-                let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                // Clamp heap-view byte offset to `CONSTANTS_REACH` so it shares
-                // the same <= 0x7FFF_0000 range invariant as `table_constants`.
-                let reach = self.s.m.i32(reach_u);
-                let offset = self
-                    .s
-                    .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[offset, reach]);
-                let packed = self.packed_shift(index);
-                let v = self.s.m.select(c, in_heap, offset, packed);
-                (v, reach_u)
-            }
-        } else if let Some((_, k)) = self.s.m.int_k(index) {
+        let res = if let Some((_, k)) = self.s.m.int_k(index) {
             let w = k as u32;
             if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
                 let off = w.wrapping_shl(4).min(reach_u);
@@ -17186,9 +17161,11 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name, inst.machine.offset).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        // Sampled by a direction: a cube, or a cube array (`array_kind`, VODKA, PandaChanMan#1221).
+        let cube = kind == 5 || kind == 9;
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -17532,7 +17509,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -17552,7 +17529,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -17571,9 +17548,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -17627,7 +17607,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -17768,7 +17748,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -17807,7 +17787,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -18479,9 +18459,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times
+    /// the slice: the slice too, as the host's sampler takes it.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -18495,14 +18475,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -18510,7 +18497,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for

@@ -5592,6 +5592,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             kept.give(written, tables, barriers, descs, build_memory, writes, tops, rt_ranges);
             return passes;
         }
+        // (Ray Reconstruction follows the instances of the top level the reflection rays trace,
+        // `crate::rr_objects`: its pass reads the build's instance array, which the build leaves
+        // as it was.)
+        let top_builds = descs.iter().filter(|d| d.0.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL);
+        for (desc, ..) in top_builds {
+            // SAFETY: a top level's inputs name its instance array.
+            let instances = unsafe { desc.Inputs.Anonymous.InstanceDescs };
+            passes |= crate::rr_objects::built(l, desc.DestAccelerationStructureData, instances, desc.Inputs.NumDescs);
+        }
     }
     for &(counter, update_unsized) in &desc_stats {
         C[counter].fetch_add(1, Ordering::Relaxed);

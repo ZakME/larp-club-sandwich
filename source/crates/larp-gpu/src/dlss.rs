@@ -231,6 +231,12 @@ fn asked_for() -> u64 {
     u64::from(asked_scale_bits(u)) | u64::from(u) << UPSCALER_SHIFT
 }
 
+/// Whether DLSS Ray Reconstruction is what the settings ask for (before the title runs, so the
+/// reflections can be set up for it: `larp_hle::rtultra`).
+pub fn rr_asked() -> bool {
+    ASKED_UPSCALER.load(Relaxed) == DLSS_RR
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
@@ -464,6 +470,7 @@ fn teardown_rr_globals() {
     crate::gbuffer::watch(false);
     crate::gbuffer::clear();
     crate::rrhit::invalidate();
+    crate::rr_core::invalidate("Ray Reconstruction torn down");
     crate::rrdecode::clear();
     *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reset_rr_denoising();
@@ -475,6 +482,7 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     crate::gbuffer::clear();
     crate::rrhit::invalidate();
+    crate::rr_core::invalidate("the title's frame reset");
     BOOT_RESET_PENDING.store(false, Relaxed);
     let asked = asked_for();
     let next_upscaler = upscaler_of(asked);
@@ -1128,6 +1136,20 @@ unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     }
     // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
+    // Bounded: on for DLSS 5 runs too, where it must not flood the play log.
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // Past the first 400 lines only DLSS 5's own and error lines go on (verbose is chatty), at
+    // most 400 of those.
+    static KEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 400
+        && std::env::var_os("LARP_DLSS_LOG").is_none_or(|v| v != "1")
+    {
+        let t = text.to_string_lossy().to_ascii_lowercase();
+        let wanted = ["dlssnr", "evaluate", "invalid", "error", "fail", "missing"].iter().any(|k| t.contains(k));
+        if !wanted || KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 400 {
+            return;
+        }
+    }
     // This callback is registered only when LARP_DLSS_LOG=1. Keep it at INFO
     // so an opt-in NGX capture is available in ordinary release builds too;
     // the release logging cap intentionally filters DEBUG events.
@@ -1345,13 +1367,21 @@ fn prepare_ngx() -> Result<String, String> {
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    // NGX's own log also while DLSS 5 is wanted: its refusals ("Skip feature evaluate: ...")
+    // name the input it rejects, which the bare result code does not.
+    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1") || crate::nr::wanted();
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
         internal: std::ptr::null_mut(),
         log: log.then_some(ngx_log as LogCallback),
-        log_level: u32::from(log),
+        // Verbose (2) while DLSS 5 is wanted: the DLL's own refusals ("DLSSNR: Skip feature
+        // evaluate: ...") are written only at that level.
+        log_level: if crate::nr::wanted() || std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "2") {
+            2
+        } else {
+            u32::from(log)
+        },
         other_sinks_off: false,
     }));
     // NGX writes its own files (logs) under this folder.
@@ -2233,6 +2263,11 @@ fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
     base.max(if floor_32 { 32 } else { 8 })
 }
 
+fn rr_jitter_32() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RR_JITTER_32").map_or(true, |v| v.trim() != "0"))
+}
+
 fn jitter_32_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| parse_jitter_32(std::env::var("LARP_DLSS_JITTER_32").ok().as_deref()))
@@ -2298,7 +2333,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             } else {
                 matches!(upscaler(), DLSS | DLSS_RR)
             };
-            let count = jitter_phase_count(render, display, dlss_active);
+            // At least 32 jitter positions under Ray Reconstruction, as NVIDIA asks (Fidelity);
+            // `LARP_RR_JITTER_32=0` keeps the area ratio's count.
+            let rr_floor = if dlss_active && matches!(upscaler(), DLSS_RR) && rr_jitter_32() { 32 } else { 0 };
+            let count = jitter_phase_count(render, display, dlss_active).max(rr_floor);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2907,7 +2945,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rrhit::invalidate();
             }
         }
-        let rr_inputs = active_rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
+        let rr_inputs = active_rr.then(|| rr_inputs(render, (title_vectors as usize, title_depth as usize), planes, fov, depth_inverted));
         let rr_reason = rr_inputs.as_ref().and_then(|inputs| inputs.as_ref().err().copied());
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr_host_textures = rr_inputs
@@ -3172,7 +3210,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // `rrdecode::record()` reads them as compute SRVs, and restore their exact
                 // prior layout via RAII immediately after decode.
                 let _restore_guides = transition_rr_guides(list, guide_plan.as_ref().ok()?);
-                let decoded = crate::rrdecode::record(
+                // The water and the glass in front (`crate::rr_layers`), and the title's motion
+                // vectors for the specular motion vectors (`crate::rrdecode::Extra`).
+                let layers = crate::rr_layers::found(list, crate::frame::current(), render);
+                let decoded = crate::rrdecode::record_with(
                     list,
                     [albedo, normals, specular],
                     guides.albedo_srgb,
@@ -3181,6 +3222,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     planes,
                     depth_inverted,
                     camera,
+                    &crate::rrdecode::Extra {
+                        vectors: input_resource(list, title_vectors).map(|texture| crate::rrdecode::Vectors {
+                            texture,
+                            scale,
+                            at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        }),
+                        layers: Some(&layers),
+                        reset,
+                    },
                 );
                 drop(_restore_guides);
                 match decoded {
@@ -3209,7 +3259,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                 }
                 let reset = feature.history.needs_reset(dispatch, reset);
-                if let (Some((outputs, has_hit)), Some((_, camera))) = (&guides, &rr_inputs) {
+                if let (Some(recorded), Some((_, camera))) = (&guides, &rr_inputs) {
+                    let outputs = &recorded.outputs;
                     let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                     *kept = *camera;
                     bind_rr_guide_params(
@@ -3217,8 +3268,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         [outputs.albedo.as_raw(), outputs.specular.as_raw(), outputs.normal_roughness.as_raw()],
                         outputs.hit_distance.as_raw(),
                         crate::rrhit::wanted(),
-                        *has_hit,
+                        recorded.has_hit,
                         &*kept,
+                        // DLSS-RR guide 3.4.8; null where not made (NGX keeps a parameter's last value).
+                        if recorded.specular_mv { outputs.specular_mv.as_raw() } else { std::ptr::null_mut() },
+                    );
+                    // The skin light's change, where the frame drew it (`crate::rr_skin`;
+                    // Streamline's DLSS-RR programming guide 4.1.12). Set every
+                    // evaluation (null when absent) so a stale binding never persists.
+                    let skin = crate::rr_skin::take(list, render);
+                    map.set_resource(
+                        c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide",
+                        skin.as_ref().map_or(std::ptr::null_mut(), |t| t.as_raw()),
                     );
                 }
                 map.set_resource(c"Color", color);
@@ -3284,25 +3345,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             crate::rr_raw::upscaled(rr);
+            crate::rr_sun::upscaled(rr);
             code = FFX_OK;
-            if crate::nr::on() {
-                crate::nr::record(
-                    list,
-                    state,
-                    ngx,
-                    &crate::nr::Frame {
-                        output: out,
-                        depth,
-                        vectors,
-                        render,
-                        upscale,
-                        vectors_scale: scale,
-                        jitter,
-                        reset,
-                        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    },
-                );
-            }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
@@ -3517,6 +3561,7 @@ pub fn rr_camera_matrices(
 
 fn rr_inputs(
     render: [u32; 2],
+    dispatch: (usize, usize),
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
@@ -3531,7 +3576,7 @@ fn rr_inputs(
     if !crate::rrdecode::ready() {
         return Err("the guide decode pass is not compiled yet");
     }
-    let guides = crate::gbuffer::guides(render)?;
+    let guides = crate::gbuffer::guides(render, dispatch)?;
     let camera = rr_camera_matrices(render, planes, fov, depth_inverted)?;
     Ok((guides, camera))
 }
@@ -3561,6 +3606,7 @@ fn bind_rr_guide_params(
     wanted: bool,
     has_hit: bool,
     camera: &[[[f32; 4]; 4]; 2],
+    specular_mv: *mut c_void,
 ) {
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides[0]);
     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides[1]);
@@ -3575,6 +3621,9 @@ fn bind_rr_guide_params(
     let [to_view, to_clip] = camera;
     map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
     map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
+    // The guide pass's specular motion vectors (DLSS-RR guide 3.4.8), in the units of
+    // `MotionVectors` (`MV.Scale` applies); null where not made, so no stale binding stays.
+    map.set_resource(c"GBuffer.SpecularMvec", specular_mv);
 }
 
 #[cfg(test)]
@@ -4148,7 +4197,7 @@ mod rr_tests {
         crate::gbuffer::watch(true);
         let mut slots = [0usize; 8];
         slots[..3].copy_from_slice(&guides.each_ref().map(title));
-        crate::gbuffer::targets_bound(&[29, 28, 28, 28, 34, 28, 0, 0, 45], &slots);
+        crate::gbuffer::targets_bound(&[29, 28, 28, 28, 34, 28, 0, 0, 45], &slots, 0);
         assert_eq!(crate::gbuffer::guide_slot(title(&guides[2])), Some(2));
 
         let list = host.new_list().expect("direct command list");
@@ -4330,28 +4379,28 @@ mod rr_tests {
         let tex_c = 0x3000_3000usize as *mut c_void;
 
         // Frame 1: valid guide -> binds guides, camera matrices, and tex_a.
-        bind_rr_guide_params(&map, guides, tex_a, true, true, &camera);
+        bind_rr_guide_params(&map, guides, tex_a, true, true, &camera, std::ptr::null_mut());
         assert_eq!(fake.entries.get("DLSS.Input.DiffuseAlbedo").copied(), Some(guides[0] as usize));
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(tex_a as usize));
         assert_eq!(fake.entries.get("WorldToViewMatrix").copied(), Some(camera[0].as_ptr() as usize));
 
         // Frame 2: failed snapshot -> MUST explicitly clear persistent map entry to null (not retain tex_a).
-        bind_rr_guide_params(&map, guides, tex_a, true, false, &camera);
+        bind_rr_guide_params(&map, guides, tex_a, true, false, &camera, std::ptr::null_mut());
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
 
         // Frame 3: valid guide after recovery -> binds tex_b.
-        bind_rr_guide_params(&map, guides, tex_b, true, true, &camera);
+        bind_rr_guide_params(&map, guides, tex_b, true, true, &camera, std::ptr::null_mut());
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(tex_b as usize));
 
         // Frame 4: resize allocates new output tex_c, followed by failed snapshot -> clears to null.
-        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera);
+        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera, std::ptr::null_mut());
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(tex_c as usize));
-        bind_rr_guide_params(&map, guides, tex_c, true, false, &camera);
+        bind_rr_guide_params(&map, guides, tex_c, true, false, &camera, std::ptr::null_mut());
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
 
         // Frame 5: wanted=false even with has_hit=true -> explicitly null.
-        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera);
-        bind_rr_guide_params(&map, guides, tex_c, false, true, &camera);
+        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_c, false, true, &camera, std::ptr::null_mut());
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
     }
 

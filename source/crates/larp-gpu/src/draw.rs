@@ -756,6 +756,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The run of the title's skin light draws under way in the list, whose
+    /// end the skin guide waits for ([`State::skin_guide`]). Boxed: the
+    /// state's size is bounded (the assertion below).
+    skin: Option<Box<crate::rr_skin::Run>>,
     /// Host-side vertex/index buffer views last emitted onto the active host
     /// command list, used to avoid redundant `IASetVertexBuffers` /
     /// `IASetIndexBuffer` calls when `input_vertex`/`input_index` invalidate
@@ -4164,6 +4168,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            skin,
             host_input,
             local_drawn,
             local_dispatched,
@@ -4264,6 +4269,7 @@ impl State {
         *input_index = None;
         host_input.clear();
         input_copies.reuse();
+        *skin = None;
         *consts_gen = [0; 2];
         bind_cache[0].valid = false;
         bind_cache[1].valid = false;
@@ -4510,6 +4516,12 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    /// [`Self::set_table`] with the thread's fill note already taken (`noted`): a list whose
+    /// calls are written down takes it at the call, on the title's thread (`crate::list` thin).
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let ci = usize::from(compute);
         let slots = &mut self.table_slots[ci];
         let s = slot as usize;
@@ -4519,7 +4531,7 @@ impl State {
         let at = &mut slots[s];
         at.used = true;
         let mut changed = false;
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -4719,7 +4731,7 @@ impl State {
         });
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
-            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1, self.depth);
         }
         self.half_target = crate::ui_half::rescales(halves);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
@@ -4951,6 +4963,20 @@ impl State {
         crate::descriptor::view(table + u64::from(dword) * 4).as_ref().and_then(crate::bvh::structure_view)
     }
 
+    /// The reflection trace is bound with the host top level `top_level`
+    /// (`crate::rr_objects::traced`): with the view of its hit words.
+    fn rr_reflection_trace(&self, compute: bool, top_level: u64) {
+        if !crate::dlss::rr_active() {
+            return;
+        }
+        let (slot, dword) = crate::rr_objects::WORDS;
+        if let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot)
+            && let Some(words) = crate::descriptor::view(table + dword * 4)
+        {
+            crate::rr_objects::traced(top_level, &words);
+        }
+    }
+
     /// A user-data dword the host computes for a translated shader
     /// (`larp_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
     #[inline(never)]
@@ -5096,6 +5122,9 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        if p.skin_resolve || self.skin.is_some() {
+            self.skin_guide(list, p);
+        }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -5112,6 +5141,52 @@ impl State {
             crate::barriers::drawn(list, key.finish());
         }
         true
+    }
+
+    /// Before a draw with `p` (`crate::rr_skin`): before the first of a run
+    /// of the title's skin light draws, with Ray Reconstruction active, the
+    /// colour's brightness is stored; before the next other draw into that
+    /// colour (as any of its targets), or a run's draw into another, the
+    /// guide is finished. Either pass leaves the host list in a state of its
+    /// own, so the draw sets its own again.
+    fn skin_guide(&mut self, list: &HostList, p: &HostPipeline) {
+        if !p.skin_resolve {
+            if self.skin.as_ref().is_some_and(|run| self.targets.contains(&run.target)) {
+                self.skin_finish(list, true);
+            }
+            return;
+        }
+        let Some(&target) = self.targets.first() else { return };
+        if self.skin.as_ref().is_some_and(|run| run.target != target) {
+            self.skin_finish(list, true);
+        }
+        if self.skin.is_none() && crate::rr_skin::watching() {
+            self.skin = crate::rr_skin::before(list, target).map(Box::new);
+            if self.skin.is_some() {
+                self.after_foreign(list);
+            }
+        }
+    }
+
+    /// The skin guide of a run under way finished (`crate::rr_skin::after`),
+    /// with the list's state set again after the pass if `again` (not where
+    /// the list closes).
+    pub(crate) fn skin_finish(&mut self, list: &HostList, again: bool) {
+        if let Some(run) = self.skin.take()
+            && crate::rr_skin::after(list, *run)
+            && again
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// A barrier of the title's that names the textures `names` says yes to
+    /// is about to be recorded: a run under way into one of them is
+    /// finished first, while its colour is still in the target layout.
+    pub(crate) fn skin_barrier(&mut self, list: &HostList, names: impl Fn(usize) -> bool) {
+        if self.skin.as_ref().is_some_and(|run| names(run.target)) {
+            self.skin_finish(list, true);
+        }
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -5374,7 +5449,12 @@ impl State {
         let fast_bind = fast_bind_enabled()
             && p.fast_bind_const_only
             && p.stages.len() <= 2
-            && !(compute && p.stages.iter().any(|s| crate::rr_raw::is_program(&s.shader.hash)));
+            && !(compute
+                && p.stages.iter().any(|s| {
+                    crate::rr_raw::is_program(&s.shader.hash)
+                        || crate::rr_rays::is_program(&s.shader.hash)
+                        || crate::rr_sun::is_program(&s.shader.hash)
+                }));
         #[cfg(not(feature = "diagnostics"))]
         if fast_bind {
             let pso = p.bound_pso().as_raw() as usize;
@@ -5737,12 +5817,33 @@ impl State {
                         self.fill_user_data_legacy(compute, entries, &made, memory.as_ref(), values);
                     }
                 }
-                if compute
-                    && crate::rr_raw::is_program(&stage.shader.hash)
-                    && let Some(word) = crate::rr_raw::word(&stage.shader.hash, &stage.translated().host.user_data)
-                    && let Some(slot) = values.get_mut(crate::rr_raw::DWORD as usize)
-                {
-                    *slot = word;
+                // The reflections' filters, resolves and GI Ultra ray programs read a word of the layer's
+                // where the title has root constants they do not read (`crate::rr_raw`), and so do the
+                // water's ray pre-passes (`crate::rr_rays`).
+                if compute {
+                    let hash = &stage.shader.hash;
+                    let raw = if crate::rr_raw::is_program(hash) {
+                        crate::rr_raw::word(hash, &stage.translated().host.user_data)
+                    } else if crate::rr_rays::is_program(hash) {
+                        crate::rr_rays::word(hash, &stage.translated().host.user_data)
+                    } else {
+                        None
+                    };
+                    if let Some((dword, word)) = raw
+                        && let Some(slot) = values.get_mut(dword as usize)
+                    {
+                        *slot = word;
+                    }
+                    // The sun's shadow programs that trace every pixel read a word of the layer's
+                    // and the frame's seed in dwords 0 and 1, which none of them reads otherwise
+                    // (`crate::rr_sun`).
+                    if let Some(words) = crate::rr_sun::words(hash) {
+                        for (dword, word) in words {
+                            if let Some(slot) = values.get_mut(dword) {
+                                *slot = word;
+                            }
+                        }
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values) };
@@ -5974,6 +6075,11 @@ impl State {
                     arrays[k as usize] = Some(array);
                     // SAFETY: an open list; the structure lives while the list holds it.
                     unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                    // (Ray Reconstruction follows the instances of the top level the
+                    // reflection rays trace: `crate::rr_objects`.)
+                    if k == crate::rr_objects::VIEW && stage.shader.hash == crate::rr_objects::TRACE {
+                        self.rr_reflection_trace(compute, gpu);
+                    }
                     continue;
                 }
                 if srv && slot == larp_shader::emit::SLOT_TABLES {
@@ -7411,6 +7517,18 @@ impl State {
             note_dropped();
             return;
         }
+        // Snapshot the reflections' hit distance (or, at GI Ultra, the mirror image's depth) at either
+        // opaque resolve for DLSS Ray Reconstruction (`crate::rrhit`). Copies and barriers only.
+        if crate::dlss::rr_active()
+            && crate::rrhit::wanted()
+            && let Some((rr_kind, view)) = p.stages.first().and_then(|s| crate::rrhit::resolve_of(&s.shader.hash))
+        {
+            let frame = crate::frame::current();
+            match self.rr_resolve_lookup(view, rr_kind == crate::rrhit::Kind::Distance) {
+                Some((source, cbv)) => crate::rrhit::snapshot_of(list, rr_kind, source, cbv, frame),
+                None => crate::rrhit::invalidate_for_frame(frame),
+            }
+        }
         let flicker_enabled = crate::flicker::enabled();
         if flicker_enabled {
             self.flicker_compute_writer(list, p);
@@ -7480,6 +7598,7 @@ impl State {
         if crate::mini_pix::active() {
             self.mini_pix_record_draw(list, "cs", Some(p), "ready", [x, y, z], true, None);
         }
+        self.rr_layers_noted(p);
         self.local_dispatched += 1;
     }
 
@@ -8798,6 +8917,11 @@ impl State {
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
+            // (Not while the title rewrites that table: `crate::list` thin lists.)
+            let _table = match described {
+                Described::Persistent(i) => crate::list::table_reading(i),
+                _ => None,
+            };
             let at = match described {
                 Described::None => {
                     once!(
@@ -11467,6 +11591,30 @@ impl State {
 }
 
 impl State {
+    /// After a dispatch of `p`: the water's and the glass's programs' views (`crate::rr_layers`).
+    fn rr_layers_noted(&self, p: &HostPipeline) {
+        if !crate::dlss::rr_active() {
+            return;
+        }
+        let Some(hash) = p.stages.first().map(|s| s.shader.hash.as_str()) else { return };
+        if !crate::rr_layers::notes(hash) {
+            return;
+        }
+        let heap = match self.heaps[0] {
+            0 => return,
+            h => crate::descriptor::heap(h as This),
+        };
+        let Some((heap_start, heap_end)) = heap.checked_view_bounds() else { return };
+        let own_memory = heap.owns_memory();
+        crate::rr_layers::noted(hash, |(slot, dwords)| {
+            let Root::Table(base) = self.roots_ref(true).get(slot)? else {
+                return None;
+            };
+            let handle = crate::rrhit::checked_descriptor_handle(*base, dwords, heap_start, heap_end)?;
+            crate::descriptor::view_safe(handle, own_memory)
+        });
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -11474,16 +11622,17 @@ impl State {
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
     /// Resolves `(source_resource_id, Option<[refl_w, refl_h]>)` from the bound shader-visible
-    /// view heap and compute root tables for `rrhit::RESOLVE` (`71883e40620a567a`), verifying
+    /// view heap and compute root tables for either opaque resolve (`rrhit::resolve_of`: `view` is the
+    /// resolve's view; the reflection-size CBV is read only `with_cbv`, for `rrhit::RESOLVE`), verifying
     /// 32-byte slot alignment and checked heap bounds before fault-safe, stripe-coherent reads.
-    fn rr_resolve_lookup(&self) -> Option<(usize, Option<[f32; 2]>)> {
+    fn rr_resolve_lookup(&self, view: (usize, u64), with_cbv: bool) -> Option<(usize, Option<[f32; 2]>)> {
         let heap = match self.heaps[0] {
             0 => return None,
             h => crate::descriptor::heap(h as This),
         };
         let (heap_start, heap_end) = heap.checked_view_bounds()?;
         let own_memory = heap.owns_memory();
-        let (slot, dwords) = crate::rrhit::VIEW;
+        let (slot, dwords) = view;
         let Root::Table(base) = self.roots_ref(true).get(slot)? else {
             return None;
         };
@@ -11493,7 +11642,7 @@ impl State {
         else {
             return None;
         };
-        let cbv_refl_size = (|| {
+        let cbv_refl_size = with_cbv.then(|| {
             let (cb_slot, cb_dwords) = crate::rrhit::REFL_CBV;
             let Root::Table(cb_base) = self.roots_ref(true).get(cb_slot)? else {
                 return None;
@@ -11506,7 +11655,7 @@ impl State {
                 return None;
             };
             crate::rrhit::read_cbv_refl_size(addr, size)
-        })();
+        }).flatten();
         Some((source, cbv_refl_size))
     }
 
@@ -11549,13 +11698,17 @@ impl State {
                 }
             }
         }
-        let mut rr_guard = RrResolveGuard(
-            (kind == 2 /* DISPATCH */
-                && crate::dlss::rr_active()
-                && crate::rrhit::wanted()
-                && crate::pipeline::first_program_is(self.pipeline as This, crate::rrhit::RESOLVE))
-            .then(crate::frame::current),
-        );
+        // Either opaque resolve: `71883e40620a567a` (hit distance) or, at GI Ultra,
+        // `4031c6c05fa7ec48` (the mirror image's depth), with the view to snapshot (`rrhit::resolve_of`).
+        let rr_resolve = (kind == 2 /* DISPATCH */ && crate::dlss::rr_active() && crate::rrhit::wanted())
+            .then(|| {
+                [crate::rrhit::RESOLVE, crate::rrhit::ULTRA_RESOLVE]
+                    .into_iter()
+                    .find(|h| crate::pipeline::first_program_is(self.pipeline as This, h))
+                    .and_then(crate::rrhit::resolve_of)
+            })
+            .flatten();
+        let mut rr_guard = RrResolveGuard(rr_resolve.map(|_| crate::frame::current()));
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -11753,11 +11906,13 @@ impl State {
         }
         // Snapshot SpecularHitDistance at opaque RT temporal resolve for DLSS Ray Reconstruction.
         if let Some(frame) = rr_guard.0
-            && let Some((source, cbv_refl_size)) = self.rr_resolve_lookup()
+            && let Some((rr_kind, view)) = rr_resolve
+            && let Some((source, cbv_refl_size)) =
+                self.rr_resolve_lookup(view, rr_kind == crate::rrhit::Kind::Distance)
         {
-            // Disarm guard: `rrhit::snapshot` owns invalidation on any failure path from here.
+            // Disarm guard: `rrhit::snapshot_of` owns invalidation on any failure path from here.
             rr_guard.0 = None;
-            crate::rrhit::snapshot(list, source, cbv_refl_size, frame);
+            crate::rrhit::snapshot_of(list, rr_kind, source, cbv_refl_size, frame);
         }
         drop(rr_guard);
         let gather = far_gather_barriers(p, kind == DISPATCH);
@@ -11848,6 +12003,7 @@ impl State {
             );
         }
         if kind == DISPATCH {
+            self.rr_layers_noted(p);
             self.local_dispatched += 1;
         } else {
             self.local_drawn += 1;

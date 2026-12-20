@@ -67,6 +67,12 @@ mod gbuffer;
 mod rrdecode;
 pub mod rrhit;
 mod rr_raw;
+mod rr_skin;
+mod rr_core;
+mod rr_objects;
+mod rr_rays;
+mod rr_layers;
+mod rr_sun;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

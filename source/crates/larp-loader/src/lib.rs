@@ -42,6 +42,7 @@ mod tls;
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
+mod parachute_guard;
 
 pub use console_insn::patches_start;
 pub use crash::{
@@ -62,6 +63,7 @@ pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
+pub use parachute_guard::enable_parachute_guard;
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
     load_title_dlls,

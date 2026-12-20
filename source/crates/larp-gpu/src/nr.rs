@@ -1,4 +1,4 @@
-//! Experimental DLSS 5 neural rendering over DLSS's upscaled picture, off unless `LARP_DLSS_NR` opts in.
+//! DLSS 5 neural rendering on the finished picture at its present, off unless `LARP_DLSS_NR` opts in.
 //! A missing `nvngx_dlssnr.dll`, an unsupported GPU or an old driver turns it off for the run with a warning.
 
 use std::ffi::c_void;
@@ -9,14 +9,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use crate::barriers::{
-    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_COMMON,
-    LAYOUT_UNORDERED_ACCESS,
-};
-use crate::dlss::{Map, Ngx, Params, result_text, succeeded};
-use crate::host::HostList;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-const FIRST: [u32; 6] = [0; 6];
+use crate::barriers::ACCESS_COPY_SOURCE;
+use crate::dlss::{Map, Ngx, Params, result_text, succeeded};
+use crate::host::Host;
+use crate::resource::HostTexture;
+
 const DLL_NAME: &str = "nvngx_dlssnr.dll";
 const LATEWARP_FEATURE_ID: u32 = 15;
 
@@ -32,6 +31,8 @@ struct Settings {
     build: String,
     build_named: bool,
     feature: Option<u32>,
+    /// Working resolution of the network as a share of the output (`DLSSNR.ScalingRatio`).
+    scale: f32,
 }
 
 fn parse_enabled(value: Option<&str>) -> bool {
@@ -44,6 +45,19 @@ fn parse_preset(value: Option<&str>) -> u32 {
         "" | "b" | "2" | "default" => 2,
         _ => 2,
     }
+}
+
+/// `LARP_DLSS_NR_SCALE`: 0.25 – 1.0, or a percentage; 0.85 (the DLL's quality step) when unset.
+/// The DLL sizes its network as output × `DLSSNR.ScalingRatio`; left at 0 every evaluation
+/// fails with InvalidParameter ("Invalid network dimensions").
+fn parse_scale(value: Option<&str>) -> f32 {
+    let v = value.unwrap_or_default().trim().trim_end_matches('%').trim();
+    let n: f32 = match v.parse() {
+        Ok(n) if n > 1.0 => n / 100.0,
+        Ok(n) => n,
+        Err(_) => 0.85,
+    };
+    if n.is_finite() && n > 0.0 { n.clamp(0.25, 1.0) } else { 0.85 }
 }
 
 fn parse_model(value: Option<&str>) -> i32 {
@@ -128,6 +142,7 @@ fn base_settings() -> &'static Settings {
             build: parse_build(std::env::var("LARP_DLSS_NR_BUILD").ok().as_deref()),
             build_named: build_named(std::env::var("LARP_DLSS_NR_BUILD").ok().as_deref()),
             feature: std::env::var("LARP_DLSS_NR_FEATURE").ok().and_then(|v| v.trim().parse().ok()),
+            scale: parse_scale(std::env::var("LARP_DLSS_NR_SCALE").ok().as_deref()),
         };
         if env_enabled() {
             tracing::info!(
@@ -138,6 +153,7 @@ fn base_settings() -> &'static Settings {
                 model = s.model,
                 preset = if s.preset == 1 { "A" } else { "B" },
                 auto_mask = s.auto_mask,
+                scale = s.scale,
                 build = %s.build,
                 "DLSS 5 neural rendering (experimental): enabled (LARP_DLSS_NR); initialized on first DLSS frame"
             );
@@ -230,10 +246,12 @@ fn feature_candidates(found: u32, explicit: Option<u32>, latewarp_available: boo
     if let Some(f) = explicit {
         return vec![f];
     }
+    // 18 (`NVSDK_NGX_Feature_Reserved18`) is neural rendering, as VODKA's openNR creates it
+    // (GPL-3.0-or-later). 14 also creates on 310.9 but every evaluation fails as InvalidParameter.
     if latewarp_available {
-        vec![14, 16, 17, 18]
+        vec![18, 14, 16, 17]
     } else {
-        vec![14, 16, 17, 18, LATEWARP_FEATURE_ID]
+        vec![18, 14, 16, 17, LATEWARP_FEATURE_ID]
     }
 }
 
@@ -287,8 +305,6 @@ impl Drop for Feature {
     }
 }
 
-static MADE: Mutex<Option<Arc<Feature>>> = Mutex::new(None);
-static COPY: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Capabilities {
@@ -345,6 +361,44 @@ fn capability_block_reason(caps: Capabilities, explicit_feature: bool) -> Option
     None
 }
 
+/// The model's strengths and style. NGX reads these as floats and unsigned integers; a signed
+/// entry of the same name is rejected at evaluation as InvalidParameter (0xBAD00005).
+fn set_tuning(map: &Map, s: &Settings, live: impl Fn(usize, f32) -> f32, auto_mask: bool) {
+    map.set_f32(c"DLSSNR.Intensity", live(0, s.intensity).clamp(0.0, 1.0));
+    map.set_u32(c"DLSSNR.Style", (live(4, s.model as f32).round() as i32).clamp(0, 2) as u32);
+    map.set_f32(c"DLSSNR.LocalStructureStrength", live(1, s.structure).clamp(0.0, 1.0));
+    map.set_f32(c"DLSSNR.LocalToneStrength", live(2, s.tone).clamp(0.0, 1.0));
+    map.set_f32(
+        c"DLSSNR.SkinStructureStrength",
+        if auto_mask { live(3, s.skin).clamp(0.0, 1.0) } else { 0.0 },
+    );
+    map.set_u32(c"DLSSNR.UseAutoMask", u32::from(auto_mask));
+}
+
+/// No interface, alpha, backbuffer or mask inputs, and empty regions for them; UI correction on.
+fn clear_interface_inputs(map: &Map) {
+    map.set_u32(c"DLSSNR.UICorrection", 1);
+    for name in [c"DLSSNR.ControlMask", c"DLSSNR.UI", c"DLSSNR.UIAlpha", c"DLSSNR.Backbuffer"] {
+        map.set_resource(name, std::ptr::null_mut());
+    }
+    for name in [
+        c"DLSSNR.UISubrectBaseX",
+        c"DLSSNR.UISubrectBaseY",
+        c"DLSSNR.UISubrectWidth",
+        c"DLSSNR.UISubrectHeight",
+        c"DLSSNR.UIAlphaSubrectBaseX",
+        c"DLSSNR.UIAlphaSubrectBaseY",
+        c"DLSSNR.UIAlphaSubrectWidth",
+        c"DLSSNR.UIAlphaSubrectHeight",
+        c"DLSSNR.BackbufferSubrectBaseX",
+        c"DLSSNR.BackbufferSubrectBaseY",
+        c"DLSSNR.BackbufferSubrectWidth",
+        c"DLSSNR.BackbufferSubrectHeight",
+    ] {
+        map.set_u32(name, 0);
+    }
+}
+
 fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
     let caps = query_capabilities(ngx);
     if let Some(reason) = capability_block_reason(caps, s.feature.is_some()) {
@@ -362,14 +416,17 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
             return None;
         }
         let map = Map { params, layout: ngx.layout };
-        map.set_u32(c"CreationNodeMask", 1);
-        map.set_u32(c"VisibilityNodeMask", 1);
-        map.set_u32(c"Width", output[0]);
-        map.set_u32(c"Height", output[1]);
+        // What the model reads at creation, as VODKA's openNR sets it (GPL-3.0-or-later): unsigned
+        // integers throughout, its size, its tuning, UI correction on and no interface or mask inputs.
+        map.set_u32(c"DLSSNR.Enabled", 1);
         map.set_u32(c"DLSSNR.Width", output[0]);
         map.set_u32(c"DLSSNR.Height", output[1]);
-        map.set_i32(c"DLSSNR.Hint.Render.Preset", s.preset as i32);
-        map.set_i32(c"FreeMemOnReleaseFeature", 1);
+        map.set_u32(c"CreationNodeMask", 1);
+        map.set_u32(c"VisibilityNodeMask", 1);
+        map.set_u32(c"DLSSNR.Hint.Render.Preset", s.preset as u32);
+        set_tuning(&map, s, |_, v| v, s.auto_mask);
+        map.set_f32(c"DLSSNR.ScalingRatio", s.scale);
+        clear_interface_inputs(&map);
         let mut handle = std::ptr::null_mut();
         // SAFETY: open host list, valid parameter map, and out pointer under NGX lock.
         let result = unsafe { (ngx.create)(list, feature as i32, params, &mut handle) };
@@ -395,211 +452,314 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
     None
 }
 
-fn copy_for(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
-    let mut slot = COPY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = slot.as_ref() {
-        // SAFETY: live D3D12 resource.
-        let d = unsafe { c.GetDesc() };
-        if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
-            return Some(c.clone());
-        }
+/// Our own lists, the textures they write and the feature, for DLSS 5 at the present.
+struct Present {
+    fence: ID3D12Fence,
+    sent: u64,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+    /// What each sent list names, kept until it has run.
+    holds: std::collections::VecDeque<(u64, Box<dyn std::any::Any + Send>)>,
+    /// The picture as shown, copied for the model to read.
+    color: Option<ID3D12Resource>,
+    /// What the model writes: shown in place of the title's picture.
+    out: Option<Arc<HostTexture>>,
+    made_for: Option<(u32, u32, DXGI_FORMAT)>,
+    feature: Option<Arc<Feature>>,
+    last_serial: u64,
+}
+
+static PRESENT: Mutex<Option<Present>> = Mutex::new(None);
+
+impl Present {
+    fn new(host: &Host) -> Option<Present> {
+        // SAFETY: plain object creation.
+        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        Some(Present {
+            fence,
+            sent: 0,
+            lists: Vec::new(),
+            holds: std::collections::VecDeque::new(),
+            color: None,
+            out: None,
+            made_for: None,
+            feature: None,
+            last_serial: 0,
+        })
     }
-    let made_desc = D3D12_RESOURCE_DESC {
-        MipLevels: 1,
+
+    fn finished(&self) -> u64 {
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Lets go of what lists that have run named.
+    fn reap(&mut self) -> u64 {
+        let done = self.finished();
+        while self.holds.front().is_some_and(|(n, _)| *n <= done) {
+            self.holds.pop_front();
+        }
+        done
+    }
+
+    /// What lists still to run name goes to the host's retirement, which keeps it past them.
+    fn retire_all(&mut self) {
+        for (_, hold) in self.holds.drain(..) {
+            crate::host::retire(hold);
+        }
+        if let Some(c) = self.color.take() {
+            crate::host::retire(c);
+        }
+        if let Some(o) = self.out.take() {
+            crate::host::retire(o);
+        }
+        if let Some(f) = self.feature.take() {
+            crate::host::retire(f);
+        }
+        self.made_for = None;
+    }
+}
+
+fn own_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
-        ..*desc
+        Flags: flags,
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain committed texture creation in COMMON state.
     let result = unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &made_desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut made,
-        )
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
     };
-    let made = match (result, made) {
-        (Ok(()), Some(t)) => t,
-        (result, _) => {
-            give_up(format!("color copy allocation failed ({}x{}: {result:?})", desc.Width, desc.Height));
-            return None;
+    match (result, made) {
+        (Ok(()), Some(t)) => {
+            crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &t);
+            crate::residency::set_resource(device, &t, crate::residency::Priority::Critical);
+            Some(t)
         }
-    };
-    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
-    crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
-    *slot = Some(made.clone());
-    Some(made)
-}
-
-pub(crate) struct Frame {
-    pub output: *mut c_void,
-    pub depth: *mut c_void,
-    pub vectors: *mut c_void,
-    pub render: [u32; 2],
-    pub upscale: [u32; 2],
-    pub vectors_scale: [f32; 2],
-    pub jitter: [f32; 2],
-    pub reset: bool,
-    pub depth_inverted: bool,
-}
-
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx, frame: &Frame) {
-    let Some(s) = settings() else { return };
-    if GIVEN_UP.get().is_some() {
-        return;
+        (result, _) => {
+            give_up(format!("texture allocation failed ({}x{} format {}: {result:?})", size[0], size[1], format.0));
+            None
+        }
     }
+}
+
+/// DLSS 5 neural rendering on the title's finished picture, at its present (as VODKA's openNR
+/// runs it, GPL-3.0-or-later): the model is shown the display-encoded 8-bit picture it was
+/// trained on, with the frame's depth and motion vectors (`crate::dlssfg::peek_for_nr`), and
+/// what it gives is shown in place of the picture. The title keeps its own picture and history.
+/// `None` shows the picture as it is.
+pub(crate) fn present(host: &Host, shown: &HostTexture) -> Option<Arc<HostTexture>> {
+    if !on() || GIVEN_UP.get().is_some() {
+        return None;
+    }
+    let s = settings()?;
+    let ngx = crate::dlss::ngx()?;
     if ngx_dir().is_none() {
         give_up(format!(
             "{DLL_NAME} not found (expected in LARP_DLSS_NR_PATH, LARP_DLSS_NR_DIR, bin\\dlssnr\\{}, bin\\dlssnr, LARP_DLSS_PATH or bin\\dlss)",
             probed_builds(s).join(", bin\\dlssnr\\")
         ));
-        return;
+        return None;
     }
-    if frame.output.is_null()
-        || frame.depth.is_null()
-        || frame.vectors.is_null()
-        || frame.render[0] == 0
-        || frame.render[1] == 0
-    {
-        return;
+    // SAFETY: a live resource.
+    let desc = unsafe { shown.texture.GetDesc() };
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && matches!(
+            desc.Format,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+    if !plain || crate::hdr::hdr_active() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                format = desc.Format.0,
+                hdr = crate::hdr::hdr_active(),
+                "DLSS 5 neural rendering: not applied to this picture (it needs a plain 8-bit SDR picture; HDR is not \
+                 supported yet); frames are shown as they are (said once)"
+            );
+        }
+        return None;
     }
-    let Some(host) = crate::host::host() else { return };
-    // SAFETY: device health query.
-    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
-        return;
-    }
-    // SAFETY: host texture of the title's output, alive through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&frame.output) }) else { return };
-    // SAFETY: live D3D12 resource.
-    let desc = unsafe { output.GetDesc() };
+    let inputs = crate::dlssfg::peek_for_nr()?;
     let size = [desc.Width as u32, desc.Height];
-    if size[0] == 0 || size[1] == 0 {
-        return;
+    let mut slot = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Present::new(host);
     }
-    let raw = list.list.as_raw();
-    let cached = MADE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|f| f.output == size)
-        .cloned();
-    let feature = if let Some(f) = cached {
-        f
-    } else {
+    let p = slot.as_mut()?;
+    let finished = p.reap();
+    // The same frame presented again (no new dispatch): shown as the model last gave it.
+    if inputs.serial == p.last_serial && p.made_for == Some((size[0], size[1], desc.Format)) {
+        return p.out.clone();
+    }
+    if p.made_for != Some((size[0], size[1], desc.Format)) {
+        p.retire_all();
+        let color = own_texture(&host.device, size, desc.Format, D3D12_RESOURCE_FLAG_NONE)?;
+        let out = own_texture(&host.device, size, desc.Format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        p.color = Some(color);
+        p.out = Some(Arc::new(HostTexture::own(out, D3D12_RESOURCE_STATE_COMMON.0 as u32)));
+        p.made_for = Some((size[0], size[1], desc.Format));
+    }
+    let (Some(color), Some(out)) = (p.color.clone(), p.out.clone()) else { return None };
+    let index = match p.lists.iter().position(|l| l.2 <= finished) {
+        Some(i) => i,
+        None => {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<_> {
+                    let allocator: ID3D12CommandAllocator =
+                        host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList =
+                        host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    list.Close()?;
+                    Ok((allocator, list, 0u64))
+                })()
+            };
+            match made {
+                Ok(l) => {
+                    p.lists.push(l);
+                    p.lists.len() - 1
+                }
+                Err(e) => {
+                    give_up(format!("no command list ({e})"));
+                    return None;
+                }
+            }
+        }
+    };
+    let (allocator, list) = (p.lists[index].0.clone(), p.lists[index].1.clone());
+    // SAFETY: the list's last run has finished.
+    if unsafe { allocator.Reset().and_then(|()| list.Reset(&allocator, None)) }.is_err() {
+        return None;
+    }
+    let raw = list.as_raw();
+    let mut fresh = None;
+    if p.feature.is_none() {
         let made = {
             let _held = crate::dlss::lock();
-            list.foreign(|| make(ngx, s, raw, size))
+            make(ngx, s, raw, size)
         };
-        state.after_foreign(list);
-        let Some(made) = made else { return };
+        let Some(made) = made else {
+            // SAFETY: an open list.
+            let _ = unsafe { list.Close() };
+            return None;
+        };
         let made = Arc::new(made);
-        let old = MADE.lock().unwrap_or_else(|e| e.into_inner()).replace(made.clone());
-        if let Some(old) = old {
-            list.hold(Box::new(old));
-        }
-        made
-    };
-    let Some(copy) = copy_for(&host.device, &desc) else { return };
+        p.feature = Some(made.clone());
+        fresh = Some(made);
+    }
+    let feature = p.feature.clone()?;
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: borrowed pointer not released by D3D12_TEXTURE_COPY_LOCATION.
         pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
-    let [output_there, output_back] =
-        crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] =
-        crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    let [read_there, read_back] =
-        crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_SHADER_RESOURCE);
-    crate::cardzones::own(list, "layer: DLSS 5 neural rendering");
-    let l = &list.list;
-    // SAFETY: open command list; output and copy remain live until list execution finishes.
-    unsafe {
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
-        crate::barriers::record_textures(l, &[read_there]);
-    }
-    let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+    let (shown_there, shown_back) = crate::barriers::bracket(shown, ACCESS_COPY_SOURCE);
     let result = {
         let _held = crate::dlss::lock();
-        map.set_resource(c"DLSSNR.Color", copy.as_raw());
-        map.set_resource(c"DLSSNR.Output", frame.output);
-        map.set_resource(c"DLSSNR.MVec", frame.vectors);
-        map.set_resource(c"DLSSNR.Depth", frame.depth);
-        for (name, [x, y, w, h]) in [
-            ("Color", [0, 0, size[0], size[1]]),
-            ("Output", [0, 0, size[0], size[1]]),
-            ("MVec", [0, 0, frame.render[0], frame.render[1]]),
-            ("Depth", [0, 0, frame.render[0], frame.render[1]]),
-        ] {
-            let key = |part: &str| {
-                std::ffi::CString::new(format!("DLSSNR.{name}Subrect{part}")).unwrap_or_default()
-            };
-            map.set_u32(&key("BaseX"), x);
-            map.set_u32(&key("BaseY"), y);
+        // SAFETY: an open list; every resource it names is kept until it has run.
+        unsafe {
+            crate::barriers::record_textures(&list, &shown_there);
+            list.ResourceBarrier(&[crate::host::transition(&color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyTextureRegion(&location(&color), 0, 0, 0, &location(&shown.texture), None);
+            crate::barriers::record_textures(&list, &shown_back);
+            list.ResourceBarrier(&[
+                crate::host::transition(&color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                crate::host::transition(&out.texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        }
+        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        map.set_resource(c"DLSSNR.Color", color.as_raw());
+        map.set_resource(c"DLSSNR.Output", out.texture.as_raw());
+        map.set_resource(c"DLSSNR.MVec", inputs.vectors.as_raw());
+        map.set_resource(c"DLSSNR.Depth", inputs.depth.as_raw());
+        let extent = |t: &ID3D12Resource| {
+            // SAFETY: a live resource.
+            let d = unsafe { t.GetDesc() };
+            [d.Width as u32, d.Height]
+        };
+        let fit = |want: [u32; 2], have: [u32; 2]| {
+            if want[0] == 0 || want[1] == 0 { have } else { [want[0].min(have[0]), want[1].min(have[1])] }
+        };
+        let depth = fit(inputs.render, extent(&inputs.depth));
+        let vectors = fit(inputs.vectors_size, extent(&inputs.vectors));
+        for (name, [w, h]) in [("Color", size), ("Output", size), ("MVec", vectors), ("Depth", depth)] {
+            let key = |part: &str| std::ffi::CString::new(format!("DLSSNR.{name}Subrect{part}")).unwrap_or_default();
+            map.set_u32(&key("BaseX"), 0);
+            map.set_u32(&key("BaseY"), 0);
             map.set_u32(&key("Width"), w);
             map.set_u32(&key("Height"), h);
         }
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-        map.set_f32(c"DLSSNR.MVecScaleX", scale(frame.vectors_scale[0]));
-        map.set_f32(c"DLSSNR.MVecScaleY", scale(frame.vectors_scale[1]));
-        map.set_f32(c"Jitter.Offset.X", frame.jitter[0]);
-        map.set_f32(c"Jitter.Offset.Y", frame.jitter[1]);
-        map.set_i32(c"DLSSNR.Reset", i32::from(frame.reset));
-        map.set_i32(c"DLSSNR.DepthInverted", i32::from(frame.depth_inverted));
-        map.set_i32(c"DLSSNR.Enabled", 1);
+        map.set_f32(c"DLSSNR.MVecScaleX", scale(inputs.vectors_scale[0]));
+        map.set_f32(c"DLSSNR.MVecScaleY", scale(inputs.vectors_scale[1]));
+        map.set_u32(c"DLSSNR.Enabled", 1);
+        map.set_u32(c"DLSSNR.Width", size[0]);
+        map.set_u32(c"DLSSNR.Height", size[1]);
+        map.set_u32(c"DLSSNR.DepthInverted", u32::from(inputs.depth_inverted));
+        map.set_u32(c"DLSSNR.Reset", u32::from(inputs.reset || fresh.is_some()));
         let auto_mask = live(5, if s.auto_mask { 1.0 } else { 0.0 }) >= 0.5;
-        map.set_f32(c"DLSSNR.Intensity", live(0, s.intensity).clamp(0.0, 1.0));
-        map.set_f32(c"DLSSNR.LocalStructureStrength", live(1, s.structure).clamp(0.0, 1.0));
-        map.set_f32(c"DLSSNR.LocalToneStrength", live(2, s.tone).clamp(0.0, 1.0));
-        map.set_f32(
-            c"DLSSNR.SkinStructureStrength",
-            if auto_mask { live(3, s.skin).clamp(0.0, 1.0) } else { 0.0 },
-        );
-        map.set_i32(c"DLSSNR.Style", (live(4, s.model as f32).round() as i32).clamp(0, 2));
-        map.set_i32(c"DLSSNR.UseAutoMask", i32::from(auto_mask));
-        // SAFETY: open host list, live feature, and parameter map under NGX lock.
-        list.foreign(|| unsafe {
-            (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null())
-        })
+        set_tuning(&map, s, live, auto_mask);
+        map.set_f32(c"DLSSNR.ScalingRatio", s.scale);
+        // SAFETY: an open list, a live feature and its parameter map, under the NGX lock.
+        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
     };
-    crate::barriers::record_textures(l, &[read_back]);
-    list.keep(&copy);
-    list.hold(Box::new(feature));
-    state.after_foreign(list);
-    if succeeded(result) {
-        let n = RUNS.fetch_add(1, Relaxed);
-        if n == 0 {
-            tracing::info!(
-                output = format_args!("{}x{}", size[0], size[1]),
-                upscale = format_args!("{}x{}", frame.upscale[0], frame.upscale[1]),
-                render = format_args!("{}x{}", frame.render[0], frame.render[1]),
-                "DLSS 5 neural rendering: first frame evaluated"
-            );
-        }
-    } else {
-        give_up(format!("evaluation failed ({})", result_text(result)));
+    // SAFETY: an open list.
+    let closed = unsafe {
+        list.ResourceBarrier(&[
+            crate::host::transition(&out.texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+            crate::host::transition(&color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+        ]);
+        list.Close()
+    };
+    if closed.is_err() {
+        return None;
     }
+    let next = p.sent + 1;
+    match host.with_graphics_queue(|| host.run_own(&list, &p.fence, next)) {
+        crate::host::OwnRun::Submitted => {}
+        _ => {
+            give_up("its list did not run".to_owned());
+            return None;
+        }
+    }
+    p.sent = next;
+    p.lists[index].2 = next;
+    p.last_serial = inputs.serial;
+    p.holds.push_back((next, Box::new((inputs.hold, feature, color, out.clone()))));
+    if !succeeded(result) {
+        give_up(format!("evaluation failed ({})", result_text(result)));
+        return None;
+    }
+    let n = RUNS.fetch_add(1, Relaxed);
+    if n == 0 {
+        tracing::info!(
+            picture = format_args!("{}x{} format {}", size[0], size[1], desc.Format.0),
+            render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+            "DLSS 5 neural rendering: first frame evaluated (on the finished picture, at present)"
+        );
+    }
+    Some(out)
 }
 
-/// Retires any cached DLSS 5 feature and scratch copy once in-flight
-/// submissions finish (called when the last upscaler context is destroyed).
+/// Retires the DLSS 5 feature and textures once in-flight lists finish
+/// (called when the last upscaler context is destroyed).
 pub(crate) fn clear() {
-    let old = MADE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(old) = old {
-        crate::host::retire(old);
-    }
-    let copy = COPY.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(copy) = copy {
-        crate::host::retire(copy);
+    if let Some(mut p) = PRESENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        p.retire_all();
+        crate::host::retire(p);
     }
 }
 
@@ -721,8 +881,8 @@ mod tests {
 
     #[test]
     fn feature_probing_avoids_latewarp_collision() {
-        assert_eq!(feature_candidates(0, None, true), vec![14, 16, 17, 18]);
-        assert_eq!(feature_candidates(0, None, false), vec![14, 16, 17, 18, 15]);
+        assert_eq!(feature_candidates(0, None, true), vec![18, 14, 16, 17]);
+        assert_eq!(feature_candidates(0, None, false), vec![18, 14, 16, 17, 15]);
         assert_eq!(feature_candidates(0, Some(16), true), vec![16]);
         assert_eq!(feature_candidates(17, None, true), vec![17]);
     }
@@ -793,14 +953,10 @@ mod tests {
     }
 
     #[test]
-    fn clear_releases_cached_feature_cleanly() {
-        let dummy = Arc::new(Feature { handle: 0, params: 0, output: [1920, 1080] });
-        *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(dummy);
-        assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+    fn clear_is_idempotent_with_nothing_made() {
+        assert!(PRESENT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         clear();
-        assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-        // Idempotent when already empty.
         clear();
-        assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(PRESENT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }

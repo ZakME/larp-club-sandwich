@@ -47,9 +47,11 @@ pub mod mapmouse;
 pub mod native_pause;
 pub mod native_settings;
 pub mod settings;
+pub use larp_gpu::list::thin_drain;
 pub mod spin_floor;
 pub mod ui_text;
 pub mod vehicle;
+pub mod spatial_fallback;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

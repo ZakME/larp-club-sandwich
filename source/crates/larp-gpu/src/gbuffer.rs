@@ -15,6 +15,13 @@
 //!
 //! Slots 0 to 2 go through [`crate::rrdecode`] before they are handed to
 //! ray reconstruction.
+//!
+//! Only a pass that wrote the upscaler dispatch's own motion vectors and depth
+//! guides it (Fidelity's `rr/gbuffer.rs`, GPL-3.0-or-later): a pass of the same
+//! formats and size that did not (a mirror's, a probe's, another view's) may be
+//! of another camera, so that frame goes to Super Resolution instead. Should no
+//! pass ever pair with the dispatch, the last full-size pass is taken as before
+//! (`LARP_RR_PASS_MATCH=0` takes it always).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -92,14 +99,76 @@ pub(crate) fn watching() -> bool {
 
 /// The last G-buffer bound: the title resources in the guide slots, whether
 /// the albedo target was bound sRGB, its size and the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
     slots: [usize; 3],
     albedo_srgb: bool,
     size: [u32; 2],
     frame: u64,
+    /// The motion vector and depth textures the pass wrote (title resources).
+    vectors: usize,
+    depth: usize,
 }
 
-static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+/// The passes of the G-buffer's formats last seen, oldest first: the scene's own and
+/// any others of its formats (a mirror's, a probe's).
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+/// How many passes of other sizes, vectors or depth are kept.
+const KEPT: usize = 4;
+/// The motion vectors and depth of the pass last taken (0: none yet).
+static TAKEN: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// Dispatches a pass paired with, and dispatches looked at.
+static PAIRED: AtomicU64 = AtomicU64::new(0);
+static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Frames given to Super Resolution because this frame's pass was another camera's.
+static OTHER_CAMERA: AtomicU64 = AtomicU64::new(0);
+/// Dispatches looked at with no pairing before the old choice is taken instead.
+const PAIRING_GRACE: u64 = 600;
+
+fn pass_match_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RR_PASS_MATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a pass that wrote `seen` (motion vectors, depth) drew the frame of a dispatch
+/// of `dispatch`: the same textures, or the dispatch's are placed over them (`alias`).
+fn pairs(seen: (usize, usize), dispatch: (usize, usize), alias: (Option<usize>, Option<usize>)) -> bool {
+    let one = |seen: usize, named: usize, alias: Option<usize>| seen != 0 && (seen == named || alias == Some(seen));
+    one(seen.0, dispatch.0, alias.0) && one(seen.1, dispatch.1, alias.1)
+}
+
+/// Of the passes `seen`, the one a dispatch of `render` at frame `now` takes, by index.
+/// `Ok(None)`: none paired, though a fresh one of the size was seen (another camera's).
+fn pick(seen: &[Seen], now: u64, render: [u32; 2], paired: impl Fn(&Seen) -> bool, legacy: bool) -> Result<Option<usize>, &'static str> {
+    let fresh: Vec<(usize, &Seen)> =
+        seen.iter().enumerate().filter(|(_, s)| usable(s.frame, now, s.size, render).is_ok()).collect();
+    if !legacy
+        && let Some((at, _)) = fresh
+            .iter()
+            .filter(|(_, s)| paired(s))
+            .min_by_key(|(_, s)| (now - s.frame.min(now), u64::from(s.size[0]) * u64::from(s.size[1])))
+    {
+        return Ok(Some(*at));
+    }
+    if legacy {
+        // As before: the most recent of the largest size.
+        return fresh
+            .iter()
+            .max_by_key(|(_, s)| (u64::from(s.size[0]) * u64::from(s.size[1]), s.frame))
+            .map(|(at, _)| Some(*at))
+            .ok_or_else(|| match seen.last() {
+                None => "no G-buffer bound yet",
+                Some(s) => usable(s.frame, now, s.size, render).err().unwrap_or("no G-buffer bound in the last frames"),
+            });
+    }
+    if fresh.is_empty() {
+        return Err(match seen.iter().max_by_key(|s| s.frame) {
+            None => "no G-buffer bound yet",
+            Some(s) => usable(s.frame, now, s.size, render).err().unwrap_or("no G-buffer bound in the last frames"),
+        });
+    }
+    Ok(None)
+}
 
 #[cfg(test)]
 pub(crate) static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -107,7 +176,7 @@ pub(crate) static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
 /// takes them, `slots` the title's resources in the colour slots (0 where
 /// none). Kept if they are the G-buffer.
-pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
+pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8], depth: usize) {
     if !watching() || !is_gbuffer(formats) {
         return;
     }
@@ -121,29 +190,31 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         albedo_srgb: formats[0] == RGBA8_UNORM_SRGB,
         size: [desc.Width as u32, desc.Height],
         frame: crate::frame::current(),
+        vectors: slots[MOTION_SLOT],
+        depth,
     };
-    let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
     }
-    // A smaller set of the same formats bound while the scene's own is
-    // current (a pass of its own at a lower size) does not take its place:
-    // taken, the next dispatch found "the G-buffer is smaller than the
-    // scene" and ray reconstruction gave way to Super Resolution for a
-    // frame, both features made anew and their history lost. One not bound
-    // for [`REPLACED_AFTER`] frames gives way to any (a smaller scene after
-    // a mode change).
-    if let Some(kept) = slot.as_ref()
-        && (seen.size[0] < kept.size[0] || seen.size[1] < kept.size[1])
-        && seen.frame.saturating_sub(kept.frame) < REPLACED_AFTER
-    {
+    // A smaller pass seen while a larger one is current is kept apart: it guides only a
+    // dispatch whose vectors and depth it wrote.
+    if all.iter().any(|k| {
+        (seen.size[0] < k.size[0] || seen.size[1] < k.size[1]) && seen.frame.saturating_sub(k.frame) < REPLACED_AFTER
+    }) {
         SMALLER_PASSED.fetch_add(1, Relaxed);
-        return;
     }
-    for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
-        target.store(resource, Relaxed);
+    let taken = *TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if taken == (0, 0) || taken == (seen.vectors, seen.depth) {
+        for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
+            target.store(resource, Relaxed);
+        }
     }
-    *slot = Some(seen);
+    all.retain(|k| (k.size, k.vectors, k.depth) != (seen.size, seen.vectors, seen.depth));
+    all.push(seen);
+    if all.len() > KEPT {
+        all.remove(0);
+    }
 }
 
 /// Forgets the G-buffer seen: at the title's frame reset and when its upscaler context goes, the
@@ -153,7 +224,8 @@ pub(crate) fn clear() {
     for target in &GUIDE_TARGETS {
         target.store(0, Relaxed);
     }
-    *seen = None;
+    seen.clear();
+    *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
 }
 
 static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
@@ -214,12 +286,50 @@ pub(crate) struct Guides {
     pub albedo_srgb: bool,
 }
 
-/// The guides for a `render`-sized scene; why not if there are none.
-pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
+/// The guides for a `render`-sized scene upscaled from the motion vectors and depth
+/// `dispatch` (title resources); why not if there are none.
+pub(crate) fn guides(render: [u32; 2], dispatch: (usize, usize)) -> Result<Guides, &'static str> {
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = seen.as_ref().ok_or("no G-buffer bound yet")?;
-    usable(seen.frame, crate::frame::current(), seen.size, render)?;
-    let targets = seen.slots.map(|s| s as This);
+    let asked = ASKED.fetch_add(1, Relaxed) + 1;
+    let legacy = !pass_match_on() || (PAIRED.load(Relaxed) == 0 && asked > PAIRING_GRACE);
+    if legacy && pass_match_on() && asked == PAIRING_GRACE + 1 {
+        tracing::warn!(
+            dispatch = format_args!("{:#x} {:#x}", dispatch.0, dispatch.1),
+            passes = ?seen.iter().map(|s| (s.size, format!("{:#x} {:#x}", s.vectors, s.depth))).collect::<Vec<_>>(),
+            "DLSS Ray Reconstruction: no G-buffer pass ever wrote the dispatch's motion vectors and depth; the last \
+             full-size pass guides it, as before"
+        );
+    }
+    let alias = (
+        crate::resource::alias_of(dispatch.0 as This).map(|t| t as usize),
+        crate::resource::alias_of(dispatch.1 as This).map(|t| t as usize),
+    );
+    let at = pick(&seen, crate::frame::current(), render, |s| pairs((s.vectors, s.depth), dispatch, alias), legacy)?;
+    let Some(at) = at else {
+        let n = OTHER_CAMERA.fetch_add(1, Relaxed);
+        if n == 0 || n.is_power_of_two() && n >= 64 {
+            tracing::info!(
+                frames = n + 1,
+                "DLSS Ray Reconstruction: this frame's G-buffer pass did not write the dispatch's motion vectors and \
+                 depth (its camera may be another); Super Resolution upscales it"
+            );
+        }
+        return Err("the G-buffer pass of this frame is of another camera");
+    };
+    let pass = seen[at];
+    if !legacy {
+        if PAIRED.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(size = ?pass.size, "DLSS Ray Reconstruction: guides taken only from the pass that drew the frame's depth and motion");
+        }
+        let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *taken != (pass.vectors, pass.depth) {
+            *taken = (pass.vectors, pass.depth);
+            for (target, &resource) in GUIDE_TARGETS.iter().zip(&pass.slots) {
+                target.store(resource, Relaxed);
+            }
+        }
+    }
+    let targets = pass.slots.map(|s| s as This);
     // The title may have let a target go since (a slot is a resource noted
     // up to [`FRESH_FRAMES`] ago).
     if targets.iter().any(|&t| !crate::resource::is_resource(t)) {
@@ -227,7 +337,7 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
     }
     Ok(Guides {
         targets,
-        albedo_srgb: seen.albedo_srgb,
+        albedo_srgb: pass.albedo_srgb,
     })
 }
 
@@ -272,6 +382,30 @@ mod tests {
         assert!(!keeps_guide_layout([undefined, undefined], 0, true, false, false));
         assert!(!keeps_guide_layout([undefined, 2], 0, true, false, false));
         assert!(!keeps_guide_layout([1, 2], 0, true, false, false));
+    }
+
+    fn pass(size: [u32; 2], frame: u64, vectors: usize, depth: usize) -> Seen {
+        Seen { slots: [1, 2, 3], albedo_srgb: true, size, frame, vectors, depth }
+    }
+
+    #[test]
+    fn only_the_pass_that_wrote_the_dispatch_vectors_and_depth_guides() {
+        let main = pass([1707, 960], 10, 0xa0, 0xb0);
+        let mirror = pass([1707, 960], 10, 0xc0, 0xd0);
+        let paired = |s: &Seen| pairs((s.vectors, s.depth), (0xa0, 0xb0), (None, None));
+        // The mirror drawn after the scene's own pass does not take its place.
+        assert_eq!(pick(&[main, mirror], 10, [1707, 960], paired, false), Ok(Some(0)));
+        // Only another camera's pass this frame: Super Resolution.
+        assert_eq!(pick(&[mirror], 10, [1707, 960], paired, false), Ok(None));
+        // The old choice: the most recent of the largest.
+        assert_eq!(pick(&[main, mirror], 10, [1707, 960], paired, true), Ok(Some(1)));
+        // A pass placed under the dispatch's textures pairs.
+        assert!(pairs((0xa0, 0xb0), (0xe0, 0xb0), (Some(0xa0), None)));
+        assert!(!pairs((0, 0xb0), (0, 0xb0), (None, None)));
+        // Stale or too small: why not.
+        assert!(pick(&[pass([1707, 960], 5, 0xa0, 0xb0)], 10, [1707, 960], paired, false).is_err());
+        assert!(pick(&[pass([1280, 720], 10, 0xa0, 0xb0)], 10, [1707, 960], paired, false).is_err());
+        assert!(pick(&[], 10, [1707, 960], paired, false).is_err());
     }
 
     #[test]

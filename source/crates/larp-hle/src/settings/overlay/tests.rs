@@ -856,9 +856,11 @@ fn clean_boot_has_no_pending_restarts_or_experimental_features() {
     let path = scratch("clean-start").join("settings.ini");
     super::super::load(path);
     let boot = super::overlay_boot();
-    for id in [SettingId::Hdr, SettingId::FrameWarp, SettingId::DlssNr, SettingId::RtGiUltra] {
+    for id in [SettingId::Hdr, SettingId::FrameWarp, SettingId::DlssNr] {
         assert_eq!(boot.known(id), Some(value::OFF), "{id:?}");
     }
+    // GI Ultra is no longer held at High unless LARP_RT_GI_ULTRA=0 (Dec 19).
+    assert_eq!(boot.known(SettingId::RtGiUltra), Some(value::ON));
     for text in ["off", "0", "false"] {
         let mut state = fresh(scratch("explicit-off").join("settings.ini"));
         for (id, key) in [(SettingId::Hdr, "hdr"), (SettingId::FrameWarp, "frame_warp"), (SettingId::DlssNr, "dlss_nr"), (SettingId::RtGiUltra, "rt_gi_ultra")] {

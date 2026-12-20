@@ -2616,10 +2616,15 @@ fn global_table_bound_with_mode(
             }
         };
         GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
+        // are kept from the draws being translated until it ends. Under the lock
+        // above: one rewrite at a time takes the tables' locks.
+        let drained = larp_hle::thin_drain();
         let _inside = InsideGuard { entered: true };
         GLOBAL_TABLE_INSIDE.set(true);
         let result = original(context, block);
         drop(_inside);
+        drop(drained);
         drop(held);
         return result;
     }
@@ -5765,5 +5770,28 @@ mod frame_ring_tests {
         let mut bad_anchor = good_anchor;
         bad_anchor[7] ^= 0x01;
         assert!(!frame_ring_site_matches(&fr, &good_prologue, &bad_anchor));
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs. Ported from larpcity/larp v1.3.0 (#3179).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
     }
 }

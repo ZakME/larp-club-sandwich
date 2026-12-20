@@ -1,22 +1,86 @@
 //! The title's own reflection denoising while Ray Reconstruction takes the frames.
 //!
 //! While Ray Reconstruction takes the frames, the two spatial reflection filters (`SpatialFilter_Std`
-//! and `SpatialFilter`) are told via user-data dword 6 (`DWORD` = 31) so pixels that traced a ray of
-//! their own this frame keep their raw ray colour and hit distance instead of blurring neighbours' rays
-//! before Ray Reconstruction runs. Pixels without a ray of their own keep neighbour fill. The temporal
-//! resolve (`CS_TemporalResolve2_Opaque_FrameStatistics`) receives 0 so puddles/ripples keep temporal blend.
+//! and `SpatialFilter`) are told via a user-data word ([`DWORDS`]; [`ON`] = 31) so pixels that traced a
+//! ray of their own this frame keep their raw ray colour and hit distance instead of blurring
+//! neighbours' rays before Ray Reconstruction runs. Pixels without a ray of their own keep neighbour
+//! fill. Where a reflection texel stands for a block of pixels (half resolution below GI Ultra, or the
+//! title's 2x upscaler) the temporal resolve (`CS_TemporalResolve2_Opaque_FrameStatistics`) receives 0
+//! so puddles/ripples keep temporal blend; where each pixel's reflection is its own
+//! ([`per_pixel`]: GI Ultra, `crate::rrhit::full_res_reflections`) it runs raw too.
+//!
+//! Foxhound's RR improvements (beer 0.13.0, via Fidelity's `rr/raw.rs`, GPL-3.0-or-later):
+//!
+//! Resolved directly at GI Ultra, the reflections go through neither filter nor that resolve: the
+//! title runs `CS_TemporalResolveOpaque_FrameStatistics` (`crate::rrhit::ULTRA_RESOLVE`), then
+//! `BilateralBlur`. Each is given the word too: given [`ON`] that resolve mixes no earlier frame in
+//! where the pixel has a ray this frame, and the blur takes no mean. That resolve reads dword 6 itself
+//! (the title's argument), so its word is at dword 7.
+//!
+//! From the rays on: at GI Ultra the word goes to six programs more. Given [`ON`], the ray budget's
+//! cull (`CS_RayBudgeting_Cull_RayBinning`) gives every pixel with a reflection a ray, not the title's
+//! pick of each 2x2 block; the material mask marks no pixel for no ray by a dither; the two opaque ray
+//! pre-passes (`CS_RayPrePass_Opaque_SSR` and the one without screen-space steps) move the texel of
+//! their sample table every 8 frames; and the water's and the glass's resolves
+//! (`CS_TemporalResolveWater`, `CS_TemporalResolveAlpha`) store each pixel's own ray. Each reads its
+//! word at dword 7 and is given [`ON`] only where each pixel's reflection is its own; below GI Ultra,
+//! where the cull and the SSR pre-pass run too, each is given 0.
+//!
+//! The rules that read the word are `larp-shader`'s `emit/by_hash/code.rs` ("Raw reflections ...").
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::UserData;
 
-/// The programs, sorted: `SpatialFilter_Std`, `CS_TemporalResolve2_Opaque_FrameStatistics`, `SpatialFilter`.
-pub(crate) const PROGRAMS: [&str; 3] = ["63381c3250b287fa", "71883e40620a567a", "ff6fdf23ce0b9048"];
-const NAMES: [&str; 3] = ["SpatialFilter_Std", "TemporalResolve2_Opaque_FrameStatistics", "SpatialFilter"];
-const RUNS_RAW: [bool; 3] = [true, false, true];
+/// The programs, sorted: the ray budget's cull, the glass's resolve at GI Ultra, the opaque resolve at
+/// GI Ultra ([`crate::rrhit::ULTRA_RESOLVE`]), the water's resolve at GI Ultra, `SpatialFilter_Std`, the
+/// SSR pre-pass, the opaque temporal resolve ([`crate::rrhit::RESOLVE`]), `BilateralBlur` (after the
+/// resolve at GI Ultra), the material mask, the opaque pre-pass and `SpatialFilter`.
+pub(crate) const PROGRAMS: [&str; 11] = [
+    "03e3e26783a5799b",
+    "1069ceb574bc92ca",
+    "4031c6c05fa7ec48",
+    "441c0b3940ddfa2d",
+    "63381c3250b287fa",
+    "7168dd781ca7efb9",
+    "71883e40620a567a",
+    "dce085c07b9414b6",
+    "f0c91b4d2578f5bf",
+    "fd8393c7f4e0e3da",
+    "ff6fdf23ce0b9048",
+];
+const NAMES: [&str; 11] = [
+    "RayBudgeting_Cull_RayBinning",
+    "TemporalResolveAlpha",
+    "TemporalResolveOpaque_FrameStatistics",
+    "TemporalResolveWater",
+    "SpatialFilter_Std",
+    "RayPrePass_Opaque_SSR",
+    "TemporalResolve2_Opaque_FrameStatistics",
+    "BilateralBlur",
+    "the material mask",
+    "the opaque ray pre-pass",
+    "SpatialFilter",
+];
+/// Whether each of [`PROGRAMS`] runs raw while Ray Reconstruction takes the frames, where each pixel's
+/// reflection is a texel of its own: all of them.
+const RUNS_RAW_PER_PIXEL: [bool; 11] = [true; 11];
+/// The same where a texel stands for a block of pixels: the two filters and the blur. The resolves are
+/// given 0 and keep the title's blend with the earlier frames, and the six of GI Ultra's rays are given
+/// 0 as well; their rules read the dword, which then holds 0 and not the title's argument.
+const RUNS_RAW_SHARED: [bool; 11] = [false, false, false, false, true, false, false, true, false, false, true];
 
-/// The user-data dword the word is written at (`s6` on entry).
-pub(crate) const DWORD: u32 = 6;
+fn runs_raw(program: usize, per_pixel: bool) -> bool {
+    if per_pixel { RUNS_RAW_PER_PIXEL[program] } else { RUNS_RAW_SHARED[program] }
+}
+
+/// The user-data dword the word is written at, for each of [`PROGRAMS`]. Their root signature has four
+/// root constants there (root parameter 2, dwords 6 to 9). The two filters, the opaque resolve and the
+/// blur read none of the four, and their rules read the first (`s6`); the resolve at GI Ultra reads the
+/// first itself (the title's argument), and its rule reads the second (`s7`). So do the six of GI
+/// Ultra's rays: the cull, the material mask and the two pre-passes read the first themselves, and the
+/// two resolves read none of the four.
+pub(crate) const DWORDS: [u32; 11] = [7, 7, 7, 7, 6, 7, 6, 6, 7, 7, 6];
 
 /// Shift count while Ray Reconstruction takes the frames (31 clears positive counts/weights; 0 keeps).
 pub(crate) const ON: u32 = 31;
@@ -26,9 +90,14 @@ pub(crate) static RAW: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FILTERED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UNREAD: AtomicU64 = AtomicU64::new(0);
 
-/// Returns true if `hash` is one of the reflection filter/resolve programs whose dword 6 we own.
+/// Returns true if `hash` is one of the reflection programs whose word we own.
 pub(crate) fn is_program(hash: &str) -> bool {
     PROGRAMS.binary_search(&hash).is_ok()
+}
+
+/// Whether the last upscaler dispatch was Ray Reconstruction's (read by `crate::rr_rays`).
+pub(crate) fn takes() -> bool {
+    TAKES.load(Relaxed)
 }
 
 /// Record whether the last upscaler dispatch was Ray Reconstruction (`true`) or Super Resolution (`false`).
@@ -36,31 +105,43 @@ pub(crate) fn upscaled(by_ray_reconstruction: bool) {
     TAKES.store(by_ray_reconstruction, Relaxed);
 }
 
+/// Whether each pixel's reflection is a texel of its own: the reflections traced at the screen's
+/// resolution and resolved directly (GI Ultra; Fidelity's `reflections_per_pixel`).
+fn per_pixel() -> bool {
+    crate::rrhit::full_res_reflections()
+}
+
 fn value(watching: bool, takes: bool) -> u32 {
     if watching && takes { ON } else { 0 }
 }
 
-fn given(program: usize, watching: bool, takes: bool) -> u32 {
-    if RUNS_RAW[program] { value(watching, takes) } else { 0 }
+fn given(program: usize, watching: bool, takes: bool, per_pixel: bool) -> u32 {
+    if runs_raw(program, per_pixel) { value(watching, takes) } else { 0 }
 }
 
-fn reads(user_data: &[UserData]) -> bool {
-    user_data.iter().any(|u| u.index == DWORD)
+/// Whether a translation reads the word at `dword`: its rules are in it.
+fn reads(user_data: &[UserData], dword: u32) -> bool {
+    user_data.iter().any(|u| u.index == dword)
 }
 
-fn word_at(program: usize, reads: bool, watching: bool, takes: bool) -> Option<u32> {
-    reads.then(|| given(program, watching, takes))
+fn word_at(program: usize, reads: bool, watching: bool, takes: bool, per_pixel: bool) -> Option<u32> {
+    reads.then(|| given(program, watching, takes, per_pixel))
 }
 
-/// Compute the `DWORD` override for `hash` if its translated shader reads dword 6.
-pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<u32> {
+/// For an execution of the compute program `hash`, whose translation reads the user data `user_data`:
+/// the dword to write the word at ([`DWORDS`]) and the word, if it is one of [`PROGRAMS`] and reads it.
+/// Always one for them, 0 too: their rules read the dword, and what the title's root argument holds
+/// there is not theirs to shift by.
+pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
     let program = PROGRAMS.binary_search(&hash).ok()?;
+    let dword = DWORDS[program];
     let watching = crate::dlss::rr_active();
     let takes = TAKES.load(Relaxed);
-    let Some(word) = word_at(program, reads(user_data), watching, takes) else {
-        if watching && RUNS_RAW[program] {
+    let per_pixel = watching && takes && per_pixel();
+    let Some(word) = word_at(program, reads(user_data, dword), watching, takes, per_pixel) else {
+        if watching && runs_raw(program, per_pixel) {
             UNREAD.fetch_add(1, Relaxed);
-            static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+            static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
             if !SAID[program].swap(true, Relaxed) {
                 tracing::warn!(
                     "Ray Reconstruction: raw reflections: {} ({hash}) is translated without its rule, so its \
@@ -73,28 +154,28 @@ pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<u32> {
     };
     if word == ON {
         RAW.fetch_add(1, Relaxed);
-        static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
         if !SAID[program].swap(true, Relaxed) {
             tracing::info!(
-                "Ray Reconstruction: raw reflections: {} ({hash}) runs without the title's denoising while Ray \
-                 Reconstruction takes the frames",
+                "Ray Reconstruction: raw reflections: {} ({hash}) runs raw while Ray Reconstruction takes the frames",
                 NAMES[program]
             );
         }
     } else if watching {
         FILTERED.fetch_add(1, Relaxed);
-        if takes && !RUNS_RAW[program] {
-            static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        if takes && !runs_raw(program, per_pixel) {
+            static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
             if !SAID[program].swap(true, Relaxed) {
                 tracing::info!(
-                    "Ray Reconstruction: raw reflections: {} ({hash}) keeps the title's blend with the earlier \
-                     frames while Ray Reconstruction takes the frames",
+                    "Ray Reconstruction: raw reflections: {} ({hash}) runs as the title has it while Ray \
+                     Reconstruction takes the frames: a reflection texel stands for a block of pixels (half \
+                     resolution, or the title's 2x upscaler)",
                     NAMES[program]
                 );
             }
         }
     }
-    Some(word)
+    Some((dword, word))
 }
 
 #[cfg(test)]
@@ -102,13 +183,34 @@ mod tests {
     use super::*;
     use larp_shader::RootType;
 
-    fn with_the_rules() -> Vec<UserData> {
-        vec![
+    /// The user data a translation of program `program` reads, as the translator lists it with its
+    /// rules: two tables, the word, the dword the title's argument is in where it reads one (the
+    /// resolve at GI Ultra reads dword 6), and the first group's number.
+    fn with_the_rules(program: usize) -> Vec<UserData> {
+        let mut read = vec![
             UserData { index: 4, slot: 0, root: RootType::Table, dword: 0, sparse: 4 },
             UserData { index: 5, slot: 1, root: RootType::Table, dword: 0, sparse: 5 },
-            UserData { index: DWORD, slot: 2, root: RootType::Constants, dword: 0, sparse: DWORD },
+            UserData { index: 6, slot: 2, root: RootType::Constants, dword: 0, sparse: 6 },
             UserData { index: 10, slot: 0, root: RootType::Other(larp_shader::emit::USER_GROUP_BASE), dword: 0, sparse: 10 },
-        ]
+        ];
+        if DWORDS[program] != 6 {
+            read.insert(
+                3,
+                UserData { index: DWORDS[program], slot: 2, root: RootType::Constants, dword: 1, sparse: DWORDS[program] },
+            );
+        }
+        read
+    }
+
+    fn at(hash: &str) -> usize {
+        PROGRAMS.binary_search(&hash).unwrap()
+    }
+
+    /// The programs that run raw where a texel stands for a block of pixels too: the two filters and the blur.
+    const SHARED: [&str; 3] = ["63381c3250b287fa", "dce085c07b9414b6", "ff6fdf23ce0b9048"];
+
+    fn given_while_it_takes(per_pixel: bool) -> [u32; PROGRAMS.len()] {
+        PROGRAMS.map(|p| given(at(p), true, true, per_pixel))
     }
 
     #[test]
@@ -119,16 +221,19 @@ mod tests {
                 .iter()
                 .all(|p| p.len() == 16 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         );
-        assert_eq!(PROGRAMS[1], crate::rrhit::RESOLVE);
+        for resolve in [crate::rrhit::RESOLVE, crate::rrhit::ULTRA_RESOLVE] {
+            assert!(PROGRAMS.contains(&resolve), "{resolve}");
+        }
         assert_eq!(NAMES.len(), PROGRAMS.len());
+        assert_eq!(DWORDS.len(), PROGRAMS.len());
     }
 
     #[test]
-    fn only_the_three_programs_are_given_a_word() {
-        let user_data = with_the_rules();
-        for p in PROGRAMS {
-            assert!(word(p, &user_data).is_some(), "{p}");
+    fn only_the_programs_are_given_a_word_at_their_dword() {
+        for (program, p) in PROGRAMS.iter().enumerate() {
+            assert_eq!(word(p, &with_the_rules(program)).map(|(dword, _)| dword), Some(DWORDS[program]), "{p}");
         }
+        let user_data = with_the_rules(1);
         for other in ["34992f2b65a789a5", "63381c3250b287fb", "0000000000000000", "ffffffffffffffff", ""] {
             assert_eq!(word(other, &user_data), None, "{other}");
         }
@@ -137,11 +242,11 @@ mod tests {
     #[test]
     fn the_word_is_always_given_and_is_0_while_ray_reconstruction_is_not_watched_for() {
         assert!(!crate::dlss::rr_active());
-        let user_data = with_the_rules();
         for takes in [false, true] {
             upscaled(takes);
-            for p in PROGRAMS {
-                assert_eq!(word(p, &user_data), Some(0), "{p}");
+            assert_eq!(super::takes(), takes);
+            for (program, p) in PROGRAMS.iter().enumerate() {
+                assert_eq!(word(p, &with_the_rules(program)), Some((DWORDS[program], 0)), "{p}");
             }
         }
         upscaled(false);
@@ -152,21 +257,28 @@ mod tests {
 
     #[test]
     fn a_translation_without_the_rules_is_given_none() {
-        let mut user_data = with_the_rules();
-        user_data.retain(|u| u.index != DWORD);
-        assert!(!reads(&user_data));
-        assert!(reads(&with_the_rules()));
-        for p in PROGRAMS {
+        for (program, p) in PROGRAMS.iter().enumerate() {
+            let mut user_data = with_the_rules(program);
+            assert!(reads(&user_data, DWORDS[program]));
+            user_data.retain(|u| u.index != DWORDS[program]);
+            assert!(!reads(&user_data, DWORDS[program]));
             assert_eq!(word(p, &user_data), None, "{p}");
+            assert_eq!(word(p, &[]), None, "{p}");
         }
-        assert_eq!(word(PROGRAMS[0], &[]), None);
+        // The resolve at GI Ultra reads dword 6 itself, the title's argument, which is not the word's.
+        let ultra = at(crate::rrhit::ULTRA_RESOLVE);
+        let titles = with_the_rules(at(crate::rrhit::RESOLVE));
+        assert!(reads(&titles, 6));
+        assert_eq!(word(PROGRAMS[ultra], &titles), None);
     }
 
     #[test]
     fn the_rules_read_the_dword_the_word_is_written_at() {
         let rules = include_str!("../../larp-shader/src/emit/by_hash/code.rs");
-        let read = format!("0xBEE1_03{DWORD:02X}, //");
-        assert_eq!(rules.matches(&read).count(), PROGRAMS.len());
+        for dword in [6, 7] {
+            let read = format!("0xBEE1_03{dword:02X}, //");
+            assert_eq!(rules.matches(&read).count(), DWORDS.iter().filter(|&&d| d == dword).count(), "{dword}");
+        }
         assert_eq!(rules.matches("0xBEE1_03").count(), PROGRAMS.len());
     }
 
@@ -179,42 +291,77 @@ mod tests {
     }
 
     #[test]
-    fn the_filters_run_raw_and_the_resolve_keeps_the_titles_blend_whoever_takes_the_frames() {
-        assert_eq!(RUNS_RAW.len(), PROGRAMS.len());
+    fn the_filters_run_raw_and_the_rest_only_where_each_pixel_has_a_reflection_of_its_own() {
         for (program, hash) in PROGRAMS.iter().enumerate() {
-            let resolve = *hash == crate::rrhit::RESOLVE;
-            assert_eq!(RUNS_RAW[program], !resolve, "{hash}");
-            for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-                let want = if resolve { 0 } else { value(watching, takes) };
-                assert_eq!(given(program, watching, takes), want, "{hash} {watching} {takes}");
+            let shared = SHARED.contains(hash);
+            assert!(runs_raw(program, true), "{hash}");
+            assert_eq!(runs_raw(program, false), shared, "{hash}");
+            for per_pixel in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let want = if !shared && !per_pixel { 0 } else { value(watching, takes) };
+                    assert_eq!(given(program, watching, takes, per_pixel), want, "{hash} {watching} {takes} {per_pixel}");
+                }
             }
         }
-        assert_eq!(PROGRAMS.map(|p| given(PROGRAMS.binary_search(&p).unwrap(), true, true)), [ON, 0, ON]);
+        let shared = PROGRAMS.map(|p| if SHARED.contains(&p) { ON } else { 0 });
+        assert_eq!(given_while_it_takes(false), shared);
+        assert_eq!(given_while_it_takes(true), [ON; PROGRAMS.len()]);
+        for resolve in [crate::rrhit::RESOLVE, crate::rrhit::ULTRA_RESOLVE] {
+            assert!(!SHARED.contains(&resolve), "{resolve}");
+        }
+        for per_pixel in [false, true] {
+            for (watching, takes) in [(false, false), (false, true), (true, false)] {
+                assert_eq!(PROGRAMS.map(|p| given(at(p), watching, takes, per_pixel)), [0; PROGRAMS.len()]);
+            }
+        }
     }
 
     #[test]
     fn a_translation_that_reads_the_word_is_given_what_its_program_is_given() {
         for program in 0..PROGRAMS.len() {
-            for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-                assert_eq!(word_at(program, true, watching, takes), Some(given(program, watching, takes)));
-                assert_eq!(word_at(program, false, watching, takes), None);
+            for per_pixel in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    assert_eq!(
+                        word_at(program, true, watching, takes, per_pixel),
+                        Some(given(program, watching, takes, per_pixel))
+                    );
+                    assert_eq!(word_at(program, false, watching, takes, per_pixel), None);
+                }
             }
         }
-        assert_eq!([0, 1, 2].map(|program| word_at(program, true, true, true)), [Some(ON), Some(0), Some(ON)]);
+        let each: [usize; PROGRAMS.len()] = std::array::from_fn(|program| program);
+        assert_eq!(each.map(|program| word_at(program, true, true, true, false)), given_while_it_takes(false).map(Some));
+        assert_eq!(each.map(|program| word_at(program, true, true, true, true)), [Some(ON); PROGRAMS.len()]);
     }
 
     #[test]
-    fn the_resolves_weight_shifted_by_what_it_is_given_is_the_titles() {
-        let resolve = PROGRAMS.binary_search(&crate::rrhit::RESOLVE).unwrap();
-        for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-            let word = given(resolve, watching, takes);
-            for weight in [0.25f32, 0.5, 0.75, 0.9375, 0.98] {
-                assert_eq!(f32::from_bits(weight.to_bits() >> (word & 31)), weight, "{watching} {takes}");
+    fn the_resolves_weight_is_the_titles_unless_each_pixel_has_a_reflection_of_its_own() {
+        for resolve in [crate::rrhit::RESOLVE, crate::rrhit::ULTRA_RESOLVE].map(at) {
+            for per_pixel in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let word = given(resolve, watching, takes, per_pixel);
+                    let raw = per_pixel && watching && takes;
+                    for weight in [0.25f32, 0.5, 0.75, 0.9375, 0.98] {
+                        let want = if raw { 0.0 } else { weight };
+                        assert_eq!(
+                            f32::from_bits(weight.to_bits() >> (word & 31)),
+                            want,
+                            "{resolve} {watching} {takes} {per_pixel}"
+                        );
+                    }
+                }
             }
         }
-        for filter in [0, 2] {
-            assert_eq!(16u32 >> (given(filter, true, true) & 31), 0);
-            assert_eq!(16u32 >> (given(filter, true, false) & 31), 16);
+        for per_pixel in [false, true] {
+            for filter in ["63381c3250b287fa", "ff6fdf23ce0b9048"].map(at) {
+                assert_eq!(16u32 >> (given(filter, true, true, per_pixel) & 31), 0);
+                assert_eq!(16u32 >> (given(filter, true, false, per_pixel) & 31), 16);
+            }
+            let blur = at("dce085c07b9414b6");
+            for packed in [0u32, 3, 4, 0x8000_0001] {
+                assert_ne!((packed & 4) | given(blur, true, true, per_pixel), 0);
+                assert_eq!((packed & 4) | given(blur, true, false, per_pixel), packed & 4);
+            }
         }
     }
 

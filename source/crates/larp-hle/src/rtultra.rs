@@ -29,6 +29,22 @@ const LIVE_ROUGH: [usize; 3] = [0x06B4_DF70, 0x06B4_DF80, 0x06B4_DF90];
 const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const GI_TIER: usize = 0x06B4_DEF4;
 const SR_UPSCALE: usize = 0x06B4_DF58;
+// The ray-tracing quality table, low to ultra (stride 0x100), with the reflections' three
+// resolution shifts (i32: 1 half the screen's resolution, 0 the screen's) at +0x20. With Ray
+// Reconstruction asked for, the low, medium and high rows' shifts are made 0, as Ultra ships
+// them, so every tier traces its reflections per pixel and Ray Reconstruction's raw reflections
+// (`larp_gpu::rr_raw`) run at every tier (Fidelity/Foxhound's beer 0.13.0 "full grid").
+const ROWS: usize = 0x06B4_D760;
+const ROW: usize = 0x100;
+const SHIFTS: usize = 0x20;
+const HALF_GRID: [i32; 3] = [1, 1, 1];
+const FULL_GRID: [i32; 3] = [0, 0, 0];
+// The opaque reflections' pick of their ray pre-pass with screen-space steps (`setae al`), made
+// `mov al, 0; nop` with Ray Reconstruction asked for: every opaque reflection ray is traced in the
+// structure, whose hit words the guides read.
+const SCREEN_SPACE: usize = 0x0359_2879;
+const SCREEN_SPACE_BYTES: [u8; 3] = [0x0f, 0x93, 0xc0];
+const NO_SCREEN_SPACE: [u8; 3] = [0xb0, 0x00, 0x90];
 const PROBE_CLAMP: usize = 0x06B4_DC88;
 const TILE_BUF_A: usize = 0x0876_E640;
 const TILE_VIEW_A: usize = 0x0876_E660;
@@ -375,8 +391,12 @@ unsafe fn sync_upscale(base: usize) {
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
-            larp_gpu::rrhit::set_full_res_reflections(tier == 3);
+            // Direct where the active tier traces on the full grid (Ultra as shipped, every tier
+            // after `full_grid`), through the title's 2x upscaler elsewhere.
+            let full = tier == 3
+                || ((0..3).contains(&tier) && read::<[i32; 3]>(base, ROWS + tier as usize * ROW + SHIFTS) == FULL_GRID);
+            write(base, SR_UPSCALE, u8::from(!full));
+            larp_gpu::rrhit::set_full_res_reflections(full);
         }
     }
 }
@@ -449,8 +469,44 @@ unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
 }
 
 /// Installs always-on Q3 guards, SR_RESET/SR_DESTROY hooks, and optional Experimental RT / live preset.
+/// Every tier's reflections on the full grid and the opaque ones without screen-space steps
+/// (see [`ROWS`], [`SCREEN_SPACE`]), each only where the title's bytes are as shipped.
+///
+/// # Safety
+/// `base` is the mapped retail image; no title code runs yet.
+unsafe fn full_grid(base: usize) {
+    let mut tiers = Vec::new();
+    for tier in 0..3usize {
+        let rva = ROWS + tier * ROW + SHIFTS;
+        // SAFETY: the image's data, compared with the title's before anything is written.
+        let was = unsafe { read::<[i32; 3]>(base, rva) };
+        if was == HALF_GRID {
+            unsafe { write(base, rva, FULL_GRID) };
+            tiers.push(tier);
+        } else {
+            tracing::warn!(?was, "RT Ultra: the reflections of tier {tier} stay as the title has them");
+        }
+    }
+    // SAFETY: whole instructions of the same length, compared before they are written.
+    let steps = match unsafe { larp_loader::callhook::patch_bytes(base + SCREEN_SPACE, &SCREEN_SPACE_BYTES, &NO_SCREEN_SPACE) } {
+        Ok(()) => "the opaque ones without screen-space steps",
+        Err(e) => {
+            tracing::warn!("RT Ultra: the opaque reflections' screen-space pick not changed: {e}");
+            "the opaque ones still with screen-space steps"
+        }
+    };
+    tracing::info!(
+        "RT Ultra: Ray Reconstruction asked for: the reflections of tiers {tiers:?} traced at the screen's resolution \
+         and resolved directly, as Ultra's, and {steps}; its raw reflections run at each such tier"
+    );
+}
+
 pub fn install(base: usize) {
     BASE.store(base, Relaxed);
+    if larp_gpu::dlss::rr_asked() && std::env::var("LARP_RR_FULL_GRID").map_or(true, |v| v.trim() != "0") {
+        // SAFETY: as `install`'s caller promises.
+        unsafe { full_grid(base) };
+    }
     let guarded = unsafe { guard_q3(base) };
     let upscale = unsafe { read::<u8>(base, SR_UPSCALE) };
     UPSCALE_OK.store(upscale == 1, Relaxed);

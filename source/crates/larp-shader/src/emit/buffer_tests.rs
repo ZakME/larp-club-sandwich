@@ -1120,6 +1120,15 @@ mod gpu {
     }
 
     #[test]
+    fn raw_table_uav_reads_live_slot_shift() {
+        // The helper ends with a raw store through a descriptor from t252.
+        // Its byte adjustment must read t253 even when all descriptors come from tables.
+        let shader = build_valu_cs(&[vop1(0x001, 0, vgpr(1))]);
+        assert!(shader.root_srvs.contains(&super::super::SLOT_TABLES));
+        assert!(shader.root_srvs.contains(&super::super::SLOT_SHIFTS));
+    }
+
+    #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
 

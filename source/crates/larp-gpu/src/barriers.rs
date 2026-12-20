@@ -846,6 +846,28 @@ fn s3_prior_layout_sync_access(layout: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether the title's barrier groups `(count, groups)` have a texture
+/// barrier on title texture `resource` (one the layer could not read
+/// counts as one): where a run of the skin guide ends (`crate::rr_skin`).
+pub(crate) fn names(count: u32, groups: *const u8, resource: usize) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return true;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().any(|group| {
+        if group.kind != GROUP_TEXTURE || group.count == 0 {
+            return false;
+        }
+        if group.records.is_null() || group.count > MOST_RECORDS {
+            return true;
+        }
+        // SAFETY: the group holds `count` texture barriers.
+        let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+        records.iter().any(|r| r.resource == resource)
+    })
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -4806,6 +4828,31 @@ mod s3_fastclear_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_texture_is_named_by_texture_groups_only() {
+        let record = |resource| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub: [0; 6],
+            flags: 0,
+            _pad: 0,
+        };
+        let textures = [record(0x2000), record(0x1000)];
+        let buffer = BufferRecord { sync: [SYNC_ALL; 2], access: [ACCESS_COMMON; 2], resource: 0x3000, offset: 0, size: 0 };
+        let groups = [
+            Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&buffer).cast() },
+            Group { kind: GROUP_TEXTURE, count: 2, records: textures.as_ptr().cast() },
+        ];
+        let at = groups.as_ptr().cast();
+        assert!(names(2, at, 0x1000));
+        assert!(!names(2, at, 0x3000));
+        assert!(!names(1, at, 0x1000));
+        // Groups it cannot read name everything.
+        assert!(names(MOST_GROUPS + 1, at, 0x1000));
+    }
 
     #[test]
     fn promoted_alias_discard_keeps_metadata_initialization_and_restores_shader_layout() {

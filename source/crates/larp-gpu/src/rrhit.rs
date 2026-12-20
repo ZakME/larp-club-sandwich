@@ -16,9 +16,21 @@
 //!
 //! Ported from rickestrickster/larp v1.3.0-rr-release (GPL-3.0-or-later, `crates/larp-gpu/src/dlssrr.rs`
 //! `snapshot_hit_distance`), its camera and specular motion vector parts left out.
+//!
+//! At GI Ultra, with the reflections traced at the screen's resolution and resolved directly, neither
+//! that resolve nor the filters run: `CS_TemporalResolveOpaque_FrameStatistics` ([`ULTRA_RESOLVE`]) runs
+//! in their place, and no hit distance is stored. What it reads at each pixel instead is the view depth
+//! of the reflected point's mirror image: `.x` of the texture in its table 1 at dword 40
+//! ([`MIRROR_VIEW`]), below 0 where the pixel has a ray this frame and 0 where it has no reflection
+//! (`larp-shader` `code.rs`, "Raw reflections at GI Ultra"). That is copied in the same way
+//! ([`Kind::MirrorDepth`]), whole and in the texture's own float format, and the guide pass makes the
+//! hit distance of it with the pixel's depth (Fidelity `convert.hlsl`'s `mirror_distance`): the length
+//! of the view ray from the surface to the mirror image. That the depth is the exact mirror image's is
+//! read from how the resolve uses it, not seen. (Foxhound's RR improvements, from Fidelity's
+//! `rr/hit.rs`.)
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -34,6 +46,55 @@ pub(crate) const VIEW: (usize, u64) = (1, 16);
 pub(crate) const REFL_CBV: (usize, u64) = (0, 1032);
 /// Size in bytes of one console view descriptor record (`crate::descriptor` view slot stride; >= 12 B read by `read_record::<3>`).
 pub(crate) const VIEW_DESCRIPTOR_BYTES: u64 = 32;
+/// `CS_TemporalResolveOpaque_FrameStatistics`, which runs in [`RESOLVE`]'s place at GI Ultra.
+pub(crate) const ULTRA_RESOLVE: &str = "4031c6c05fa7ec48";
+/// Its view of the mirror image's view depth: the second root table, 40 dwords (+160 bytes) in.
+pub(crate) const MIRROR_VIEW: (usize, u64) = (1, 40);
+
+/// What a snapshot holds: which resolve's view it is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// [`RESOLVE`]'s: the hit distance itself (red), in the active reflection region.
+    Distance = 0,
+    /// [`ULTRA_RESOLVE`]'s: the view depth of the reflection's mirror image (`.x`), at each pixel:
+    /// below 0 where the pixel has a ray this frame, 0 where it has no reflection.
+    MirrorDepth = 1,
+}
+
+/// For the compute program `hash`: if it is one of the two resolves, the kind of snapshot taken of it
+/// and the view (root slot, dwords into its table) it is taken of.
+pub(crate) fn resolve_of(hash: &str) -> Option<(Kind, (usize, u64))> {
+    match hash {
+        RESOLVE => Some((Kind::Distance, VIEW)),
+        ULTRA_RESOLVE => Some((Kind::MirrorDepth, MIRROR_VIEW)),
+        _ => None,
+    }
+}
+
+/// The format a copy of [`ULTRA_RESOLVE`]'s view is made and read in, for the title's texture's: a
+/// float format of one, two or four channels (the first is read), a typeless one as its float format;
+/// none for any other (no sign, or not a float: not the depth, which is below 0 where a pixel has a ray).
+fn mirror_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match format {
+        DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R16_TYPELESS => Some(DXGI_FORMAT_R16_FLOAT),
+        DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => Some(DXGI_FORMAT_R16G16_FLOAT),
+        DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32G32_TYPELESS => Some(DXGI_FORMAT_R32G32_FLOAT),
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        _ => None,
+    }
+}
+
+/// The format a snapshot of kind `kind` is made and read in, for the title's texture's, if it is one
+/// that kind is copied from: RGBA16F for the hit distance; [`mirror_format`]'s for the mirror depth.
+fn copy_format(kind: Kind, format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match kind {
+        Kind::Distance => (format == DXGI_FORMAT_R16G16B16A16_FLOAT).then_some(format),
+        Kind::MirrorDepth => mirror_format(format),
+    }
+}
+
 /// Snapshots in turn, none written while an earlier frame's decode may read it.
 const RING: usize = 4;
 /// The snapshots' state between their copies: compute shader read only (legal on both Direct and Compute lists).
@@ -46,6 +107,10 @@ pub(crate) struct Snapshot {
     pub(crate) texture: ID3D12Resource,
     pub(crate) size: [u32; 2],
     pub(crate) lease: Arc<()>,
+    /// What the texture holds: the hit distance (red) or the mirror image's view depth (`.x`).
+    pub(crate) kind: Kind,
+    /// The texture's format (RGBA16F for [`Kind::Distance`]; a float format for [`Kind::MirrorDepth`]).
+    pub(crate) format: DXGI_FORMAT,
 }
 
 struct Published {
@@ -90,11 +155,27 @@ struct RingState<T> {
     seq: u64,
     latest_frame: u64,
     ring: Option<Ring<T>>,
+    /// The format the ring's textures are made in (`DXGI_FORMAT.0`; 0 before the first).
+    format: i32,
 }
 
 impl<T: Clone> RingState<T> {
     const fn new() -> Self {
-        Self { generation: 0, seq: 0, latest_frame: 0, ring: None }
+        Self { generation: 0, seq: 0, latest_frame: 0, ring: None, format: 0 }
+    }
+
+    /// The textures are to be made in `format` from here: where the ring's are of another, the next
+    /// acquisition reallocates it (its old textures retired through the recording list, as on a
+    /// resize) and nothing published so far is read.
+    fn set_format(&mut self, format: i32, frame: u64) {
+        if self.format == format {
+            return;
+        }
+        self.format = format;
+        if let Some(ring) = self.ring.as_mut() {
+            ring.size = [0, 0];
+        }
+        self.invalidate_for_frame(frame);
     }
 
     /// Invalidates any published snapshot for `frame` or earlier (ignoring stale older-frame calls)
@@ -266,8 +347,16 @@ impl<T: Clone> RingState<T> {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for RingState<ID3D12Resource> {}
 
-static RINGS: Mutex<RingState<ID3D12Resource>> = Mutex::new(RingState::new());
+/// The snapshot rings, by [`Kind`]: the hit distance's and the mirror depth's (one or the other
+/// resolve runs, by the GI tier).
+static RINGS: [Mutex<RingState<ID3D12Resource>>; 2] = [Mutex::new(RingState::new()), Mutex::new(RingState::new())];
+/// The [`Kind`] last published (`Kind as u8`): which ring [`newest`] reads first.
+static LAST_KIND: AtomicU8 = AtomicU8::new(Kind::Distance as u8);
 static FULL_RES_REFL: AtomicBool = AtomicBool::new(false);
+
+fn rings(kind: Kind) -> std::sync::MutexGuard<'static, RingState<ID3D12Resource>> {
+    RINGS[kind as usize].lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Updates whether the title's stochastic reflections run at full render resolution
 /// (`true` for GI-Ultra / tier 3; `false` for GI-High and below, where reflections
@@ -411,9 +500,11 @@ pub(crate) fn copy_box(active: [u32; 2]) -> D3D12_BOX {
     }
 }
 
+/// Invalidates both kinds' snapshots for `frame` (one or the other resolve runs in a frame).
 pub(crate) fn invalidate_for_frame(frame: u64) {
-    let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-    rings.invalidate_for_frame(frame);
+    for kind in [Kind::Distance, Kind::MirrorDepth] {
+        rings(kind).invalidate_for_frame(frame);
+    }
 }
 
 #[allow(dead_code)]
@@ -421,14 +512,14 @@ pub(crate) fn invalidate() {
     invalidate_for_frame(crate::frame::current());
 }
 
-fn snapshot_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+fn snapshot_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
         Height: size[1],
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         ..Default::default()
     };
@@ -444,7 +535,27 @@ fn snapshot_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resou
 /// At the resolve's dispatch on `list`: copies the active guide region of its hit-distance
 /// texture (`source`, a title texture) into the next ring snapshot.
 pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f32; 2]>, frame: u64) {
+    snapshot_of(list, Kind::Distance, source, cbv_refl_size, frame);
+}
+
+/// At the dispatch of either resolve ([`resolve_of`]) on `list`: copies its view of kind `kind`
+/// (`source`, a title texture) into the next snapshot of that kind's ring. [`Kind::Distance`]: the
+/// active guide region, as [`snapshot`]. [`Kind::MirrorDepth`]: the whole texture, in its own float
+/// format, only with the reflections at full resolution (the Ultra resolve reads it at each pixel,
+/// not at `pixel >> shift`); `cbv_refl_size` is not read for it.
+pub(crate) fn snapshot_of(list: &HostList, kind: Kind, source: usize, cbv_refl_size: Option<[f32; 2]>, frame: u64) {
     if !wanted() || !crate::dlss::rr_active() {
+        return;
+    }
+    if kind == Kind::MirrorDepth && !FULL_RES_REFL.load(Relaxed) {
+        invalidate_for_frame(frame);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "DLSS Ray Reconstruction: the Ultra resolve ran with the reflections at half resolution; its mirror \
+                 image's depth is not copied (said once)"
+            );
+        }
         return;
     }
     if source == 0 {
@@ -465,25 +576,35 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
     };
     // SAFETY: a live texture's description.
     let desc = unsafe { texture.GetDesc() };
-    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
-        || desc.DepthOrArraySize != 1
-        || desc.SampleDesc.Count != 1
-        || desc.Width < 1
-        || desc.Width > u64::from(u32::MAX)
-        || desc.Height < 1
-    {
+    let format = copy_format(kind, desc.Format);
+    let Some(format) = format.filter(|_| {
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.DepthOrArraySize == 1
+            && desc.SampleDesc.Count == 1
+            && desc.Width >= 1
+            && desc.Width <= u64::from(u32::MAX)
+            && desc.Height >= 1
+    }) else {
         invalidate_for_frame(frame);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
+        static SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+        if !SAID[kind as usize].swap(true, Relaxed) {
+            let what = match kind {
+                Kind::Distance => "the reflections' hit distance is not where it was looked for",
+                Kind::MirrorDepth => "the Ultra resolve's mirror image depth view is not a float texture",
+            };
             tracing::info!(format = desc.Format.0, width = desc.Width, height = desc.Height,
-                "DLSS Ray Reconstruction: the reflections' hit distance is not where it was looked for (no guide)");
+                "DLSS Ray Reconstruction: {what} (no guide)");
         }
         return;
-    }
+    };
     let source_size = [desc.Width as u32, desc.Height];
     let render_size = crate::dlss::live_sizes().map(|(render, _)| render);
-    let Some(active) = resolve_active_size_for_tier(source_size, cbv_refl_size, render_size, FULL_RES_REFL.load(Relaxed)) else {
+    let active = match kind {
+        Kind::Distance => resolve_active_size_for_tier(source_size, cbv_refl_size, render_size, FULL_RES_REFL.load(Relaxed)),
+        // Read at each pixel: the whole texture (Fidelity copies it whole, too).
+        Kind::MirrorDepth => Some(source_size),
+    };
+    let Some(active) = active else {
         invalidate_for_frame(frame);
         static AMBIG: AtomicBool = AtomicBool::new(false);
         if !AMBIG.swap(true, Relaxed) {
@@ -499,7 +620,8 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
         return;
     };
     let step = {
-        let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rings = rings(kind);
+        rings.set_format(format.0, frame);
         rings.try_acquire_existing(active, frame)
     };
     let (acquired, unused) = match step {
@@ -509,11 +631,11 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
             // Allocate candidate ring completely outside `RINGS.lock()` so neither
             // `CreateCommittedResource` nor partial-failure drops run under the mutex (P3-1).
             let Some(candidate): Option<Vec<ID3D12Resource>> =
-                (0..RING).map(|_| snapshot_texture(&host.device, active)).collect()
+                (0..RING).map(|_| snapshot_texture(&host.device, active, format)).collect()
             else {
                 return;
             };
-            let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rings = rings(kind);
             rings.install_and_acquire(active, frame, generation, candidate)
         }
     };
@@ -552,25 +674,36 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
     }
     list.keep(&snap);
     list.hold(Box::new(copy));
-    {
-        let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-        rings.publish(generation, seq, i, frame);
+    if rings(kind).publish(generation, seq, i, frame) {
+        LAST_KIND.store(kind as u8, Relaxed);
     }
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
+    static SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    if !SAID[kind as usize].swap(true, Relaxed) {
         tracing::info!(
             active = format_args!("{}x{}", active[0], active[1]),
             source = format_args!("{}x{}", source_size[0], source_size[1]),
+            format = format.0,
+            ?kind,
             "DLSS Ray Reconstruction: the reflections' hit distance is taken at their temporal resolve (LARP_RR_HIT_DISTANCE)"
         );
     }
 }
 
-/// The newest snapshot paired with its active guide dimensions if captured in the current frame.
+/// The newest snapshot paired with its active guide dimensions if captured in the current frame: of
+/// the kind published last, else of the other (one or the other resolve runs, by the GI tier). The
+/// guide pass must read [`Snapshot::kind`]: a [`Kind::MirrorDepth`] snapshot holds the mirror image's
+/// view depth, not the hit distance.
 pub(crate) fn newest() -> Option<Snapshot> {
     let frame = crate::frame::current();
-    let rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-    rings.newest_for_frame(frame).map(|(texture, size, lease)| Snapshot { texture, size, lease })
+    let first = if LAST_KIND.load(Relaxed) == Kind::MirrorDepth as u8 { Kind::MirrorDepth } else { Kind::Distance };
+    let second = if first == Kind::Distance { Kind::MirrorDepth } else { Kind::Distance };
+    [first, second].into_iter().find_map(|kind| {
+        let rings = rings(kind);
+        let format = DXGI_FORMAT(rings.format);
+        rings
+            .newest_for_frame(frame)
+            .map(|(texture, size, lease)| Snapshot { texture, size, lease, kind, format })
+    })
 }
 
 #[cfg(test)]
@@ -969,6 +1102,45 @@ mod tests {
         assert!(acq_a.is_none(), "stale resize attempt must be rejected after same-frame invalidation");
         assert_eq!(unused_a, vec![10, 11, 12, 13], "rejected candidate must be returned to drop outside lock");
         assert!(state.newest_for_frame(11).is_none());
+    }
+
+    #[test]
+    fn each_resolve_is_copied_from_its_own_view_in_a_float_format() {
+        assert_eq!(resolve_of(RESOLVE), Some((Kind::Distance, VIEW)));
+        assert_eq!(resolve_of(ULTRA_RESOLVE), Some((Kind::MirrorDepth, MIRROR_VIEW)));
+        assert_eq!(resolve_of("dce085c07b9414b6"), None, "the blur after the Ultra resolve");
+        let rgba16f = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert_eq!(copy_format(Kind::Distance, rgba16f), Some(rgba16f));
+        assert_eq!(copy_format(Kind::Distance, DXGI_FORMAT_R32_FLOAT), None);
+        for (title, copy) in [
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_FLOAT),
+            (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT),
+            (rgba16f, rgba16f),
+        ] {
+            assert_eq!(copy_format(Kind::MirrorDepth, title), Some(copy), "{title:?}");
+        }
+        for title in [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT] {
+            assert_eq!(copy_format(Kind::MirrorDepth, title), None, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn a_format_change_reallocates_the_ring_and_drops_what_was_published() {
+        let mut state: RingState<([u32; 2], usize)> = RingState::new();
+        let make = |sz: [u32; 2]| Some((0..RING).map(|i| (sz, i)).collect::<Vec<_>>());
+        state.set_format(DXGI_FORMAT_R32_FLOAT.0, 1);
+        let a = state.acquire([3440, 1440], 1, make).unwrap();
+        assert!(state.publish(a.generation, a.seq, a.index, 1));
+        drop(a);
+        // The same format: the ring is kept.
+        state.set_format(DXGI_FORMAT_R32_FLOAT.0, 2);
+        assert!(state.acquire([3440, 1440], 2, |_| panic!("must not reallocate")).is_some());
+        // Another: what was published is not read, and the next acquisition reallocates.
+        state.set_format(DXGI_FORMAT_R16_FLOAT.0, 3);
+        assert!(state.newest_for_frame(3).is_none());
+        let b = state.acquire([3440, 1440], 3, make).unwrap();
+        assert_eq!(b.retired.len(), RING);
     }
 
     #[test]

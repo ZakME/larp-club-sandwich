@@ -14,7 +14,9 @@
 //
 // What this adds: three more rays of the same pixel, from its own origin, toward three other points of the
 // sun's disc: the directions the next three active lanes of the wave drew for their own pixels (each a
-// point of the same disc by the group's own construction, picked by that lane's blue noise). Each is
+// point of the same disc by the group's own construction, picked by that lane's blue noise); or, in the
+// programs that take sun_rr.hlsli while Ray Reconstruction takes the frames, the pixel's own point turned a
+// quarter, a half and three quarters round the disc's centre (sun_rr_turn there). Each is
 // traced as the group traces the pixel's ray, with the group's own bodies, so the sun's alpha test
 // (sun_leaf_alpha.hlsli) decides its candidates at level 0 as it does the pixel's: the near walk, the
 // continuation, the far walk, or the far walk alone. The pixel's visibility at the group's decision is
@@ -52,6 +54,13 @@
 
 #ifndef LARP_SUN_SUPERSAMPLE_INCLUDED
 #define LARP_SUN_SUPERSAMPLE_INCLUDED
+
+// LarpSandwich: extra rays per pixel (Fidelity traced 3). 0 by default: in play the 4-ray mean, fed to a
+// denoiser made for one 0/1 ray, left sun shadows faint and blurred at RT High. Build with
+// -DLARP_SUN_SS_EXTRA=3u for Fidelity's 4x. The alpha test (sun_leaf_alpha.hlsli) is kept either way.
+#ifndef LARP_SUN_SS_EXTRA
+#define LARP_SUN_SS_EXTRA 0u
+#endif
 
 // The lane's extra rays in the group it traced last: how many were traced, and how many reached the sun.
 // Set at the group's first site (sun_ss_reset, sun_ss_add), taken at its decision (sun_ss_mix).
@@ -123,6 +132,22 @@ float3 sun_ss_direction(float3 direction, uint4 lanes, uint k)
 {
     return WaveReadLaneAt(direction, sun_ss_donor(lanes, k));
 }
+
+#ifdef LARP_SUN_RR_INCLUDED
+// The same in the eight full-rate programs, which take sun_rr.hlsli (and the two half-rate ones that run
+// their code): while Ray Reconstruction takes the frames, the pixel's own point of the disc turned round the
+// disc's centre (sun_rr_turn), not a neighbour's, so that no two pixels share a ray. `word`: user-data dword
+// 0, the same in every lane; `base`: the direction to the disc's centre as the program scales it for the
+// pixel's point (the part of the ray's direction along the light's axis).
+float3 sun_ss_direction(uint word, float3 base, float3 direction, uint4 lanes, uint k)
+{
+    [branch] if (sun_rr(word))
+    {
+        return sun_rr_turn(base, direction, k);
+    }
+    return sun_ss_direction(direction, lanes, k);
+}
+#endif
 
 // Whether a near walk's hit on a back face nearer than 0.4 is walked past (the continuation site): bit 13 of
 // the record R[r], r = the hit's geometry index (low 24 bits) + its contribution (low 14 bits), read as the

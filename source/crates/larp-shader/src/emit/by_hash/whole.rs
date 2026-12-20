@@ -33,13 +33,30 @@
     (0xd7db57731ada919b, Rule::LanePairs),
     // CSVegetationPtFxOBBGpuSpawn. One console wave, with no group memory.
     (0xe75ab410050ae3e0, Rule::LanePairs),
-    (0xf0c91b4d2578f5bf, Rule::LanePairs),
+    // Local-light shadow tiles, with 0xf0c91b4d2578f5bf among the WaveWide rules: run as the
+    // console runs them, two console lanes per host thread, so the tile's 64 lanes are one host
+    // wave. As WaveWide (and this one's sibling as LanePairs) the ray-traced local shadows above
+    // Low showed black squares on NVIDIA. Mapping from Fidelity (808squigg, GPL-3.0), whose
+    // WaveWide lines credit Affluentlizard. Ported from Amelo32/larp larp-more-better 1.6.6-pre.4.
+    (0x2620618869072a85, Rule::LanePairs),
     (0xfd46520032208bed, Rule::LanePairs),
+    // indirect_light_probes:CS_IrradianceCache_IntegrateIrradianceSH, and shadowmask:
+    // CS_TraceShadowRays_Full / _Fullres. On a host of 32-lane waves every exact form refused
+    // them and they ran in the last, approximate form (`larp translate --list`, LARP_HOST_MAX_WAVE=32):
+    // each half-wave its own wave-wide values. For the probe integration that is half of a
+    // probe's samples in its SH sum (probe-to-probe blotches in GI and in the fog's ambient
+    // light); for the full-size RT shadow traces, half-tile shadow results. As the console runs
+    // them instead, two console lanes per host thread.
+    (0x0a5d4f9047b3dce4, Rule::LanePairs),
+    (0x4e816e1ef600ddcf, Rule::LanePairs),
+    (0x07c93bfb77fecebb, Rule::LanePairs),
     (0x1aa247ed3653b616, Rule::LocalWaves),
     (0x0903802745985664, Rule::WaveWide),
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     (0x12b0005a30bc18a9, Rule::WaveWide),
-    (0x2620618869072a85, Rule::WaveWide),
+    // Local-light shadow tiles (with 0x2620618869072a85 above): the two host waves of a tile
+    // exchange its wave-wide values. From Fidelity (Affluentlizard's line).
+    (0xf0c91b4d2578f5bf, Rule::WaveWide),
     (0x6f225b641c5b0708, Rule::WaveWide),
     (0x7168dd781ca7efb9, Rule::WaveWide),
     (0xa53a7977fe762268, Rule::WaveWide),

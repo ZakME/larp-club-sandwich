@@ -12,8 +12,26 @@
 //! The math is here twice: in the shader, and in Rust (test only) to check
 //! it against the title's encoding as its pixel shaders do it. Keep the two
 //! alike.
+//!
+//! Foxhound's Ray Reconstruction improvements (beer 0.13, via Fidelity's
+//! `rr/convert`), each taken only where [`record_with`] is given what it
+//! needs, else the pass is as before ([`record`] gives it nothing):
+//! - the specular motion vectors (DLSS-RR guide 3.4.8, `GBuffer.SpecularMvec`),
+//!   in the units of the title's motion vectors: the title's vector plus how
+//!   far the reflection's mirror image (along the view ray, the hit distance
+//!   beyond the surface, taken toward the surface as far as it is rough:
+//!   Frostbite's dominant direction factor) moved on the last frame's screen
+//!   from the surface. Needs the depth, the title's motion vectors at the
+//!   render size and the last frame's camera (kept here, frame to frame);
+//!   a flat mirror only (Fidelity's curvature, Gauss-Newton solve, history and
+//!   reflected-instance motion are not ported);
+//! - the water and the glass (`crate::rr_layers`): where either is in front of
+//!   the G-buffer's surface its depth, normal, roughness, F0 (0.02, 0.04) and
+//!   its own rays' distance are the guides', the room behind glass darkened;
+//! - the hit distance snapshot read in its own format, and at GI Ultra as the
+//!   mirror image's view depth (`HitKind::mirror`) turned into a distance.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,22 +43,48 @@ const GROUP: u32 = 8;
 /// Descriptor heaps in turn: one per evaluation, none rewritten while a
 /// frame in flight may still read it.
 const HEAPS: usize = 16;
-/// Views in a heap: the three targets, the hit distance snapshot and the depth, then the four outputs.
-const VIEWS: u32 = 9;
+/// Shader resource views in a heap: the three targets, the hit distance
+/// snapshot, the depth, the title's motion vectors, the water's surface,
+/// depth, rays' distances and words, the glass layer and its rays' distances
+/// and words.
+const SRVS: u32 = 13;
+/// Views in a heap: the shader resource views, then the five outputs and
+/// the reflection trace's hit words and the instances' pairs of transforms
+/// (`crate::rr_objects`; null views where they are not read).
+const VIEWS: u32 = SRVS + 7;
+/// Root constants (`Constants` in [`SOURCE`]).
+const CONSTANTS: usize = 40;
+
+// The pass's flags (constant 2; `SOURCE`).
+const HIT: u32 = 1;
+const DEPTH_INVERTED: u32 = 2;
+const DEPTH: u32 = 4;
+/// With [`HIT`]: the snapshot holds the mirror image's view depth (GI Ultra).
+const HIT_MIRROR: u32 = 8;
+/// Write the specular motion vectors (set only with the depth, the motion
+/// vectors at the render size and the last frame's camera).
+const SPECULAR_MV: u32 = 16;
+
+// The layers' bits (constant 36; `SOURCE`), as Fidelity's `layer_words`.
+const LAYER_WATER: u32 = 1;
+const LAYER_WATER_RAYS: u32 = 2;
+const LAYER_GLASS: u32 = 4;
+const LAYER_GLASS_RAYS: u32 = 8;
 
 /// The state the outputs are in between passes and when handed over.
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))";
+const ROOT: &str = "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=13), UAV(u0, numDescriptors=7))";
 
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
 {
     uint width;
     uint height;
-    // bit 0: a hit distance snapshot is bound; bit 1: depth is inverted (1 near); bit 2: depth is bound
+    // HIT 1: a hit distance snapshot is bound; DEPTH_INVERTED 2: 1 near; DEPTH 4: depth is bound;
+    // HIT_MIRROR 8: the snapshot holds the mirror image's view depth; SPECULAR_MV 16: write them
     uint flags;
     float near_plane;
     float far_plane;
@@ -52,24 +96,84 @@ cbuffer Constants : register(b0)
     float3 camera_up;
     float projection_y;
     float3 camera_forward;
+    float padding2;
+    // SPECULAR_MV: the last frame's camera axes in the world, w: this frame's eye along each
+    // (a point x from this frame's eye is at dot(axis, x) + w in the last frame's view).
+    float4 previous_right;
+    float4 previous_up;
+    float4 previous_forward;
+    float2 previous_projection; // the last frame's view-to-clip [0][0] and [1][1]
+    float2 mv_scale;            // a motion vector's value to render pixels (MV.Scale)
+    uint layers;                // the LAYER_ bits (crate::rr_layers)
+    float water_bias;           // the water's roughness bias of the frame
+    uint words_pitch;           // the reflection trace's hit words' texels across (0: not bound; crate::rr_objects)
+    uint words_shift;           // and a pixel's texel is pixel >> words_shift
 };
+
+#define HIT 1u
+#define DEPTH_INVERTED 2u
+#define DEPTH 4u
+#define HIT_MIRROR 8u
+#define SPECULAR_MV 16u
+#define LAYER_WATER 1u      // water_in, water_depth_in and water_hit_in are bound
+#define LAYER_WATER_RAYS 2u // with LAYER_WATER: water_rays_in too
+#define LAYER_GLASS 4u      // glass_in and glass_hit_in are bound
+#define LAYER_GLASS_RAYS 8u // with LAYER_GLASS: glass_rays_in too
+
+static const float FAR = 65504.0;
+
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> specular_in : register(t2);
+// The reflections' hit distance (`crate::rrhit`): active guide size (half at GI-High, full at GI-Ultra), signed metres in red
+// (with HIT_MIRROR the mirror image's view depth, signed).
+Texture2D<float4> hit_in : register(t3);
+Texture2D<float> depth_in : register(t4);
+// The title's motion vectors at the render size (SPECULAR_MV).
+Texture2D<float4> vectors_in : register(t5);
+// The water (crate::rr_layers): its surface (normal in rgb, roughness bits in alpha), depth, rays' distances and words.
+Texture2D<float4> water_in : register(t6);
+Texture2D<float> water_depth_in : register(t7);
+Texture2D<float2> water_hit_in : register(t8);
+Texture2D<uint> water_rays_in : register(t9);
+// The glass: its layer (normal bits, roughness, depth), rays' distances and words.
+Texture2D<uint2> glass_in : register(t10);
+Texture2D<float2> glass_hit_in : register(t11);
+Texture2D<uint> glass_rays_in : register(t12);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> normal_roughness_out : register(u1);
 RWTexture2D<float4> specular_out : register(u2);
-// The reflections' hit distance (`crate::rrhit`): active guide size (half at GI-High, full at GI-Ultra), signed metres in red.
-Texture2D<float4> hit_in : register(t3);
-Texture2D<float> depth_in : register(t4);
 RWTexture2D<float> hit_distance_out : register(u3);
+RWTexture2D<float2> specular_mv_out : register(u4);
+// The reflection trace's hit words (three a texel) and the instances' pairs of transforms (crate::rr_objects):
+// read only, null where words_pitch is 0.
+RWStructuredBuffer<uint> hit_words : register(u5);
+RWStructuredBuffer<uint> instance_pairs : register(u6);
+
+// Depth as rz: 1 at the near plane, 0 at the far one.
+float rz_of(float d)
+{
+    return (flags & DEPTH_INVERTED) != 0u ? d : 1.0 - d;
+}
+
+// The distance along the view of rz; 0 at the far plane (the sky) and for no number.
+float view_distance(float rz)
+{
+    bool ok = rz > 1e-6 && isfinite(rz);
+    // Finite for an infinite far plane too (near/far = 0); planes come ordered from Rust.
+    return ok ? near_plane / (rz + (1.0 - rz) * (near_plane / far_plane)) : 0.0;
+}
 
 float linear_depth(float d)
 {
-    float rz = (flags & 2u) != 0u ? d : 1.0 - d;
-    if (!(rz > 1e-6) || !isfinite(rz))
-        return 0.0;
-    return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
+    return view_distance(rz_of(d));
+}
+
+// From the eye through the point `at` (pixels) of the screen: one along the view.
+float3 ray_at(float2 at)
+{
+    float2 ndc = (at / float2(width, height) * 2.0 - 1.0) * float2(1.0, -1.0);
+    return ndc.x / projection_x * camera_right + ndc.y / projection_y * camera_up + camera_forward;
 }
 
 // The title's 24-bit octahedral normal: green, blue, alpha bytes; 12 bits
@@ -85,6 +189,18 @@ float3 oct24(float4 t)
     n.x += n.x >= 0.0 ? -f : f;
     n.y += n.y >= 0.0 ? -f : f;
     return normalize(n);
+}
+
+// The same 24 bits as one word (the glass's), safe for a zero vector.
+float3 oct_bits(uint p)
+{
+    float2 e = float2(p & 0xfffu, (p >> 12) & 0xfffu) * (2.0 / 4095.0) - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x += n.x >= 0.0 ? -t : t;
+    n.y += n.y >= 0.0 ? -t : t;
+    float l = dot(n, n);
+    return l > 1e-8 ? n * rsqrt(l) : float3(0.0, 0.0, 1.0);
 }
 
 float valid_sample(float value, float fallback)
@@ -109,16 +225,299 @@ float3 environment_brdf(float3 f0, float alpha, float n_dot_v)
     return f0 * max(0.0, scale) + max(0.0, bias);
 }
 
+// Water or glass in front of a pixel's G-buffer surface (crate::rr_layers):
+// its depth as rz, its normal, roughness and reflectance (F0).
+struct Layer
+{
+    bool on;
+    bool glass;
+    float rz;
+    float3 normal;
+    float roughness;
+    float f0;
+};
+
+// The water surface's roughness bits: alpha's low six.
+uint water_mask(float4 w)
+{
+    return (uint)(saturate(w.a) * 255.0 + 0.5) & 63u;
+}
+
+// The water's normal: 24 bits over red, green and blue, as the G-buffer's.
+float3 water_normal(float4 w)
+{
+    uint3 b = (uint3)(saturate(w.rgb) * 255.0 + 0.5);
+    return oct_bits(b.x | (b.y << 8) | (b.z << 16));
+}
+
+Layer no_layer(float rz)
+{
+    Layer l;
+    l.on = false;
+    l.glass = false;
+    l.rz = rz;
+    l.normal = float3(0.0, 0.0, 1.0);
+    l.roughness = 1.0;
+    l.f0 = 0.04;
+    return l;
+}
+
+// The layer in front of pixel p's G-buffer surface at rz (0: the sky), if
+// one is: the water where its surface is drawn and its depth is in front,
+// the glass where its layer has a normal and its depth is in front; of the
+// two, the nearer (the glass, as near).
+Layer layer_at(int2 p, float rz)
+{
+    Layer l = no_layer(rz);
+    int3 p3 = int3(p, 0);
+    [branch] if ((layers & LAYER_WATER) != 0u)
+    {
+        float4 w = water_in.Load(p3);
+        float wrz = rz_of(water_depth_in.Load(p3));
+        uint mask = water_mask(w);
+        if (any(w.rgb) && mask != 0u && wrz > 0.0 && wrz >= rz * 0.999)
+        {
+            l.on = true;
+            l.rz = wrz;
+            l.normal = water_normal(w);
+            l.roughness = saturate((float)mask / 63.0 + water_bias);
+            l.f0 = 0.02;
+        }
+    }
+    [branch] if ((layers & LAYER_GLASS) != 0u)
+    {
+        uint2 g = glass_in.Load(p3);
+        float grz = rz_of(asfloat(g.y));
+        if ((g.x & 0xffffffu) != 0u && grz > 0.0 && grz >= rz * 0.999 && (!l.on || grz >= l.rz))
+        {
+            l.on = true;
+            l.glass = true;
+            l.rz = grz;
+            l.normal = oct_bits(g.x & 0xffffffu);
+            l.roughness = (float)((g.x >> 24) & 31u) / 31.0;
+            l.f0 = 0.04;
+        }
+    }
+    return l;
+}
+
+// A layer's ray at texel t: its distance (below 0: it left the scene), and
+// whether it was traced this frame with a distance: by its word where the
+// words are bound (the water's: not all ones, bit 29 clear; the glass's: bit
+// 31 set, bit 29 clear), else by its distance not being 0.
+float layer_ray(int2 t, bool glass, out bool traced)
+{
+    float d;
+    uint word = 0u;
+    bool words;
+    [branch] if (glass)
+    {
+        d = glass_hit_in.Load(int3(t, 0)).x;
+        words = (layers & LAYER_GLASS_RAYS) != 0u;
+        if (words)
+            word = glass_rays_in.Load(int3(t, 0));
+        traced = !words || (word & 0xa0000000u) == 0x80000000u;
+    }
+    else
+    {
+        d = water_hit_in.Load(int3(t, 0)).x;
+        words = (layers & LAYER_WATER_RAYS) != 0u;
+        if (words)
+            word = water_rays_in.Load(int3(t, 0));
+        traced = !words || (word != 0xffffffffu && (word & 0x20000000u) == 0u);
+    }
+    traced = traced && d != 0.0 && (asuint(d) & 0x7f800000u) != 0x7f800000u;
+    return d;
+}
+
+// The 24 texels around a layer's ray texel, nearest first.
+static const int2 AROUND[24] = {
+    int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+    int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1),
+    int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+    int2(-2, -1), int2(-2, 1), int2(2, -1), int2(2, 1),
+    int2(-1, -2), int2(1, -2), int2(-1, 2), int2(1, 2),
+    int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
+};
+
+// A layer's rays' distance at pixel p (normal n): its texel's where its ray
+// was traced this frame, else the nearest of the 24 texels around whose ray
+// was, at a pixel of the layer (glass: facing within 18 degrees of n); FAR
+// for a ray that left the scene, 0 for none (Beer's search).
+float layer_distance(int2 p, bool glass, float3 n)
+{
+    uint2 size = uint2(width, height);
+    uint2 grid = uint2(0u, 0u);
+    [branch] if (glass)
+        glass_hit_in.GetDimensions(grid.x, grid.y);
+    else
+        water_hit_in.GetDimensions(grid.x, grid.y);
+    grid = max(grid, uint2(1u, 1u)); // (unbound: a null view reads 0, its distance 0, none)
+    int2 centre = (int2)min((uint2)p * grid / size, grid - 1u);
+    // A texel's pixels across: 1 at the render size, 2 at half of it.
+    int2 step = (int2)max((size + grid / 2u) / grid, uint2(1u, 1u));
+    bool own;
+    float d = layer_ray(centre, glass, own);
+    [branch] if (!own)
+    {
+        d = 0.0;
+        [loop] for (uint i = 0u; i < 24u; ++i)
+        {
+            int2 t = centre + AROUND[i];
+            int2 q = p + AROUND[i] * step;
+            if (any(t < 0) || any(t >= (int2)grid) || any(q < 0) || any(q >= (int2)size))
+                continue;
+            bool traced;
+            float o = layer_ray(t, glass, traced);
+            [branch] if (traced)
+            {
+                bool of_layer;
+                [branch] if (glass)
+                {
+                    uint2 g = glass_in.Load(int3(q, 0));
+                    of_layer = (g.x & 0xffffffu) != 0u && rz_of(asfloat(g.y)) > 0.0;
+                    if (of_layer)
+                        of_layer = dot(n, oct_bits(g.x & 0xffffffu)) > 0.95;
+                }
+                else
+                {
+                    float4 w = water_in.Load(int3(q, 0));
+                    of_layer = any(w.rgb) && water_mask(w) != 0u;
+                }
+                if (of_layer)
+                {
+                    d = o;
+                    break;
+                }
+            }
+        }
+    }
+    return d < 0.0 ? FAR : d;
+}
+
+// Where a point (from this frame's eye, world axes) was on the last frame's
+// screen had it kept its place, in pixels; false behind that frame's eye.
+bool previous_pixel(float3 x, out float2 at)
+{
+    float z = dot(previous_forward.xyz, x) + previous_forward.w;
+    bool ahead = z > 1e-4;
+    float2 ndc = float2(dot(previous_right.xyz, x) + previous_right.w, dot(previous_up.xyz, x) + previous_up.w)
+                 * previous_projection / max(z, 1e-4);
+    at = ahead ? float2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y) * float2(width, height) : float2(0.0, 0.0);
+    return ahead;
+}
+
+// The last frame's eye, from this frame's (in the world's axes): the rows
+// hold this frame's eye along the last frame's axes.
+float3 previous_eye()
+{
+    return -(previous_right.w * previous_right.xyz + previous_up.w * previous_up.xyz
+             + previous_forward.w * previous_forward.xyz);
+}
+
+// Four words of the instances' pairs from word i.
+float4 pair_row(uint i)
+{
+    return asfloat(uint4(instance_pairs[i], instance_pairs[i + 1u], instance_pairs[i + 2u], instance_pairs[i + 3u]));
+}
+
+// What the thing at h (from the eye) that pixel p's reflection ray hit moved
+// by itself, from its place now to the last frame's: the motion of the
+// ray-tracing instance the trace's hit words name at p's texel, between its
+// transform now and the last frame's (crate::rr_objects; Fidelity's
+// instance_motion). 0 where the words are not bound, the ray hit nothing, or
+// the move is none or beyond 4 m.
+float3 instance_motion(int2 p, float3 h)
+{
+    float3 moved = float3(0.0, 0.0, 0.0);
+    [branch] if (words_pitch != 0u)
+    {
+        // (A texel past the words' rows reads 0: no hit.)
+        uint2 t = (uint2)p >> words_shift;
+        uint at = 3u * (t.y * words_pitch + min(t.x, words_pitch - 1u));
+        uint instance = hit_words[at + 1u] >> 17;
+        uint marks = hit_words[at + 2u];
+        [branch] if ((marks & 0xa0000000u) == 0x80000000u && instance < instance_pairs[0])
+        {
+            uint i = 4u + 24u * instance;
+            float4 n0 = pair_row(i);
+            float4 n1 = pair_row(i + 4u);
+            float4 n2 = pair_row(i + 8u);
+            float4 b0 = pair_row(i + 12u);
+            float4 b1 = pair_row(i + 16u);
+            float4 b2 = pair_row(i + 20u);
+            // The point in the instance's own space: the transform's inverse
+            // (its rows' cofactors) of h less its translation.
+            float3 c0 = cross(n1.xyz, n2.xyz);
+            float volume = dot(n0.xyz, c0);
+            float3 offset = h - float3(n0.w, n1.w, n2.w);
+            float3 local = (c0 * offset.x + cross(n2.xyz, n0.xyz) * offset.y + cross(n0.xyz, n1.xyz) * offset.z) / volume;
+            float3 was = float3(dot(b0.xyz, local) + b0.w, dot(b1.xyz, local) + b1.w, dot(b2.xyz, local) + b2.w);
+            float3 step = was + previous_eye() - h;
+            float reach = length(step);
+            if (abs(volume) > 1e-12 && reach > 1e-4 * (1.0 + length(h)) && reach <= 4.0)
+                moved = step;
+        }
+    }
+    return moved;
+}
+
+// The specular motion vector at pixel p, in the units of the title's motion
+// vectors: its own vector there plus how far the reflection's mirror image
+// (on the view ray `ray`, one along the view, `hit` metres beyond the surface
+// at view distance z, taken toward the surface as far as it is rough:
+// Frostbite's specular dominant direction factor) moved on the last frame's
+// screen from the surface itself; where the reflected thing is a moving
+// ray-tracing instance (not under a layer: `plane`), with its motion mirrored
+// across the surface (normal n). A flat mirror; the title's vector where
+// that is not known (no surface, behind the last eye).
+float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, float roughness, float hit)
+{
+    float2 mv = vectors_in.Load(int3(p, 0)).xy;
+    float alpha = roughness * roughness;
+    float smooth = saturate(1.0 - alpha);
+    float follow = smooth * (sqrt(smooth) + alpha);
+    float2 r = mv;
+    [branch] if (z > 0.0 && follow > 0.0 && hit > 0.0)
+    {
+        float3 surface = z * ray;
+        float3 dir = normalize(ray);
+        float3 mirrored = float3(0.0, 0.0, 0.0);
+        [branch] if (!layer && hit < FAR && roughness < 0.5 && dot(n, dir) < 0.0)
+        {
+            float3 thing = instance_motion(p, surface + reflect(dir, n) * hit);
+            mirrored = thing - 2.0 * dot(thing, n) * n;
+        }
+        float3 image = surface + follow * (dir * min(hit, FAR) + mirrored);
+        float2 from;
+        float2 to;
+        bool known = previous_pixel(surface, from);
+        known = previous_pixel(image, to) && known;
+        float2 moved = mv + (to - from) / mv_scale;
+        if (known && all(isfinite(moved)))
+            r = moved;
+    }
+    return r;
+}
+
 [RootSignature(LARP_RR_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_rr_decode(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
+    bool smv = (flags & SPECULAR_MV) != 0u;
+    bool has_depth = (flags & DEPTH) != 0u;
+    float raw_depth = has_depth ? depth_in[id.xy] : 0.0;
     float3 alb = albedo_in[id.xy].rgb;
     float4 t = normals_in[id.xy];
     float3 s = specular_in[id.xy].rgb;
-    if (!any(alb) && !any(t) && !any(s))
+    bool clear = !any(alb) && !any(t) && !any(s);
+    // Water or glass in front of the G-buffer's surface or the sky: the pixel's surface is the layer's.
+    Layer layer = no_layer(0.0);
+    [branch] if (has_depth && (layers & (LAYER_WATER | LAYER_GLASS)) != 0u)
+        layer = layer_at(int2(id.xy), rz_of(raw_depth));
+    if (clear && !layer.on)
     {
         // A clear texel has no surface. Use neutral diffuse albedo and no
         // specular or normal guide, also when these textures were used last frame.
@@ -126,35 +525,67 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
         normal_roughness_out[id.xy] = 0.0;
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         hit_distance_out[id.xy] = 64.0;
+        // Nothing reflects there: the sky's own motion.
+        if (smv)
+            specular_mv_out[id.xy] = vectors_in.Load(int3(id.xy, 0)).xy;
         return;
     }
     alb = float3(valid_sample(alb.x, 0.0), valid_sample(alb.y, 0.0), valid_sample(alb.z, 0.0));
-    albedo_out[id.xy] = float4(alb, 1.0);
     if (!all(isfinite(t)) || any(t < 0.0))
         t = float4(0.0, 0.0, 8.0 / 255.0, 128.0 / 255.0); // Rough surface, normal near +Z.
     float3 normal = oct24(t);
     float rough = saturate(1.0 - t.x); // Red holds smoothness.
-    normal_roughness_out[id.xy] = float4(normal, rough);
     s = saturate(float3(valid_sample(s.x, 0.0), valid_sample(s.y, 0.0), valid_sample(s.z, 0.0)));
     float3 squared = s * s;
     float3 f0 = squared * (2.0 - squared);
-    float2 ndc = ((float2(id.xy) + 0.5) / float2(width, height) * 2.0 - 1.0) * float2(1.0, -1.0);
-    float3 ray = normalize(ndc.x / projection_x * camera_right + ndc.y / projection_y * camera_up + camera_forward);
-    specular_out[id.xy] = float4(environment_brdf(f0, rough * rough, dot(normal, -ray)), 1.0);
+    if (layer.on)
+    {
+        normal = layer.normal;
+        rough = layer.roughness;
+        f0 = (float3)layer.f0;
+        // Over the sky, the sky's albedo.
+        if (clear)
+            alb = float3(0.5, 0.5, 0.5);
+    }
+    float3 view_ray = ray_at(float2(id.xy) + 0.5);
+    float3 ray = normalize(view_ray);
+    float3 specular = environment_brdf(f0, rough * rough, dot(normal, -ray));
+    // Behind a reflecting pane the room's diffuse albedo darkened (beer), so that Ray
+    // Reconstruction is less likely to rebuild the room's edges over the reflection.
+    if (layer.glass)
+    {
+        float fresnel = saturate(max(specular.r, max(specular.g, specular.b)));
+        alb *= saturate(1.0 - saturate(fresnel * 2.5 + 0.35 * (1.0 - rough)));
+    }
+    albedo_out[id.xy] = float4(alb, 1.0);
+    normal_roughness_out[id.xy] = float4(normal, rough);
+    specular_out[id.xy] = float4(specular, 1.0);
 
     // The hit distance (after rickestrickster/larp's `DLSSD.SpecularHitDistance` fill, GPL-3.0): rough
     // surfaces (roughness 0.48 and up) hold a steady 64 m, so wide stochastic rays shimmer no history away;
     // glossy ones take a 5x5 harmonic mean of the active hit-distance snapshot around them, neighbours on another
-    // depth left out (a linear-depth step over 4 %), faded in from 0.48 to 0.36.
+    // depth left out (a linear-depth step over 4 %), faded in from 0.48 to 0.36. A layer takes its own rays'
+    // distance, faded alike. The specular motion vectors take the mean unfaded (FAR beyond 64 m or unknown).
     float hit = 64.0;
-    if ((flags & 1u) != 0u && rough < 0.48 && hit_width > 0u && hit_height > 0u)
+    float mirror_hit = 0.0;
+    float zc = has_depth ? linear_depth(raw_depth) : 0.0;
+    [branch] if (layer.on)
     {
+        float d = layer_distance(int2(id.xy), layer.glass, normal);
+        if (d > 0.0)
+        {
+            hit = lerp(64.0, clamp(d, 0.12, 64.0), saturate((0.48 - rough) / 0.12));
+            mirror_hit = d;
+        }
+        zc = view_distance(layer.rz);
+    }
+    else if ((flags & HIT) != 0u && (rough < 0.48 || smv) && hit_width > 0u && hit_height > 0u)
+    {
+        bool mirror = (flags & HIT_MIRROR) != 0u;
         int2 hit_max = int2(int(hit_width) - 1, int(hit_height) - 1);
         int2 full_max = int2(int(width) - 1, int(height) - 1);
         float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
         int2 hc = clamp(int2(floor(uv * float2(hit_width, hit_height))), int2(0, 0), hit_max);
-        bool has_depth = (flags & 4u) != 0u;
-        float zc = has_depth ? linear_depth(depth_in[id.xy]) : 0.0;
         float eps = zc > 0.0 ? max(zc * 0.04, 0.08) : 1e9;
         float inv_sum = 0.0;
         float w_sum = 0.0;
@@ -168,21 +599,42 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
                 if (!isfinite(raw) || d <= 0.001)
                     continue;
                 float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
-                if (has_depth && zc > 0.0 && (dx != 0 || dy != 0))
+                bool tested = has_depth && zc > 0.0 && (dx != 0 || dy != 0);
+                [branch] if (tested || mirror)
                 {
                     int2 dq = clamp(int2(((2u * uint2(q) + 1u) * uint2(width, height) - 1u) / (2u * uint2(hit_width, hit_height))), int2(0, 0), full_max);
-                    float zq = linear_depth(depth_in.Load(int3(dq, 0)));
-                    if (zq <= 0.0 || abs(zq - zc) > eps)
+                    float zq = has_depth ? linear_depth(depth_in.Load(int3(dq, 0))) : 0.0;
+                    if (tested && (zq <= 0.0 || abs(zq - zc) > eps))
                         continue;
+                    // GI Ultra: the mirror image's view depth; the hit distance is the stretch of
+                    // the view ray beyond the surface (Fidelity's mirror_distance).
+                    [branch] if (mirror)
+                    {
+                        if (d >= FAR)
+                            d = FAR;
+                        else if (zq > 0.0)
+                            d = (d - zq) * length(ray_at(float2(dq) + 0.5));
+                        else
+                            d = 0.0;
+                        if (!(d > 1e-3))
+                            continue;
+                    }
                 }
                 inv_sum += w / clamp(d, 0.12, 64.0);
                 w_sum += w;
             }
         }
         if (inv_sum > 0.0)
-            hit = lerp(64.0, clamp(w_sum / inv_sum, 0.12, 64.0), saturate((0.48 - rough) / 0.12));
+        {
+            float mean = clamp(w_sum / inv_sum, 0.12, 64.0);
+            if (rough < 0.48)
+                hit = lerp(64.0, mean, saturate((0.48 - rough) / 0.12));
+            mirror_hit = mean >= 63.9 ? FAR : mean;
+        }
     }
     hit_distance_out[id.xy] = hit;
+    [branch] if (smv)
+        specular_mv_out[id.xy] = specular_motion(int2(id.xy), zc, view_ray, normal, layer.on, rough, mirror_hit > 0.0 ? mirror_hit : FAR);
 }
 "#;
 
@@ -244,6 +696,7 @@ pub(crate) fn clear() {
     if let Some(old) = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
         crate::host::retire(old);
     }
+    forget_camera();
 }
 
 fn make() -> Option<Pass> {
@@ -295,6 +748,10 @@ pub(crate) struct Outputs {
     pub specular: ID3D12Resource,
     /// The reflections' hit distance in metres (R16F; `DLSSD.SpecularHitDistance`, `crate::rrhit`).
     pub hit_distance: ID3D12Resource,
+    /// The specular motion vectors (RG16F, in the title's motion vectors'
+    /// units; `GBuffer.SpecularMvec`), written only where
+    /// [`Recorded::specular_mv`] says so.
+    pub specular_mv: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Outputs {}
@@ -358,11 +815,44 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
     }
 }
 
+/// The title's motion vectors as the specular motion vectors take them: the
+/// dispatch's texture (its host copy, readable: `dlss::input_resource`), its
+/// `MV.Scale` (a value's render pixels) and whether it is at the output's
+/// size (`FFX_DISPLAY_RESOLUTION_MV`: then none are made).
+pub(crate) struct Vectors<'a> {
+    pub texture: &'a ID3D12Resource,
+    pub scale: [f32; 2],
+    pub at_output: bool,
+}
+
+/// What [`record_with`] may also take; each part absent leaves the pass as
+/// [`record`] runs it.
+#[derive(Default)]
+pub(crate) struct Extra<'a> {
+    /// For the specular motion vectors.
+    pub vectors: Option<Vectors<'a>>,
+    /// The water and the glass of this dispatch (`crate::rr_layers::found`).
+    pub layers: Option<&'a crate::rr_layers::Found>,
+    /// The upscaler's history restarts this frame (a cut): no last camera.
+    pub reset: bool,
+}
+
+/// What a recorded pass made.
+pub(crate) struct Recorded {
+    pub outputs: Arc<Outputs>,
+    /// A hit distance snapshot was read (`DLSSD.SpecularHitDistance` may be bound).
+    pub has_hit: bool,
+    /// The specular motion vectors were written (`GBuffer.SpecularMvec` may be bound).
+    pub specular_mv: bool,
+}
+
 /// Records the decode of `inputs` (host textures of the albedo, normals and
 /// specular targets, in a state a compute shader reads) into `list` for a
 /// `size` scene. Leaves the list's heaps, root signature and pipeline
 /// changed: the caller restores the title's state. The outputs are in
-/// [`READ`] and held by `list`.
+/// [`READ`] and held by `list`. As before Foxhound's improvements: no
+/// specular motion vectors, no layers (see [`record_with`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     list: &crate::host::HostList,
     inputs: [&ID3D12Resource; 3],
@@ -373,6 +863,30 @@ pub(crate) fn record(
     depth_inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
 ) -> Result<(Arc<Outputs>, bool), &'static str> {
+    record_with(list, inputs, albedo_srgb, size, depth, planes, depth_inverted, camera, &Extra::default())
+        .map(|r| (r.outputs, r.has_hit))
+}
+
+/// Evaluations given the specular motion vectors, and those that asked for
+/// them (motion vectors given) without (for the log).
+static SPECULAR_MV_MADE: AtomicU64 = AtomicU64::new(0);
+static SPECULAR_MV_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// As [`record`], with what `extra` gives: the specular motion vectors
+/// (with the motion vectors, the depth and this frame's camera and the last
+/// one's), the water and glass layers, the snapshot's kind.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_with(
+    list: &crate::host::HostList,
+    inputs: [&ID3D12Resource; 3],
+    albedo_srgb: bool,
+    size: [u32; 2],
+    depth: Option<&ID3D12Resource>,
+    planes: [f32; 2],
+    depth_inverted: bool,
+    camera: &[[[f32; 4]; 4]; 2],
+    extra: &Extra<'_>,
+) -> Result<Recorded, &'static str> {
     let pass = pass().ok_or("the guide decode pass is not made (yet)")?;
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
@@ -387,6 +901,7 @@ pub(crate) fn record(
                     normal_roughness: output(device, size)?,
                     specular: output(device, size)?,
                     hit_distance: output_as(device, size, DXGI_FORMAT_R16_FLOAT)?,
+                    specular_mv: output_as(device, size, DXGI_FORMAT_R16G16_FLOAT)?,
                 });
                 // The old ones go once the lists that named them have run.
                 *slot = Some(made.clone());
@@ -414,8 +929,13 @@ pub(crate) fn record(
     };
     // The reflections' hit distance (`crate::rrhit`), newest snapshot, and the depth it is filtered by.
     let hit = crate::rrhit::newest().filter(|h| h.size[0] > 0 && h.size[1] > 0);
-    let hit_size = hit.as_ref().map_or([0, 0], |h| h.size);
     let has_hit = hit.is_some();
+    // GI Ultra: the mirror image's view depth at each pixel (`crate::rrhit::Kind`), read a texel a pixel.
+    let mirror = hit.as_ref().is_some_and(|h| matches!(h.kind, crate::rrhit::Kind::MirrorDepth));
+    let hit_size = hit.as_ref().map_or([0, 0], |h| {
+        if mirror { [h.size[0].min(size[0]), h.size[1].min(size[1])] } else { h.size }
+    });
+    let hit_format = hit.as_ref().map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |h| h.format);
     let depth_format = depth.and_then(|d| {
         // SAFETY: a live texture's description.
         let desc = unsafe { d.GetDesc() };
@@ -430,29 +950,100 @@ pub(crate) fn record(
         }
         depth_view_format(desc.Format)
     });
-    let depth = depth.filter(|_| depth_format.is_some());
-    let flags = u32::from(has_hit) | (u32::from(depth_inverted) << 1) | (u32::from(depth.is_some()) << 2);
-    let mut words = [0; 20];
+    // The title can pass its two planes reversed along with its depth (Amelo32/larp's fix).
+    let ordered_planes = depth_planes(planes);
+    let depth = depth.filter(|_| depth_format.is_some() && ordered_planes.is_some());
+    let [near, far] = ordered_planes.unwrap_or([1.0, 1.0]);
+    // The last frame's camera: kept every frame whatever else is given.
+    let previous = previous_camera(crate::frame::current(), camera, extra.reset);
+    // The motion vectors at the render size, readable, with a usable scale.
+    let vectors = extra.vectors.as_ref().and_then(|v| {
+        let scale = v.scale.map(|s| if s == 0.0 { 1.0 } else { s });
+        if v.at_output || !scale.iter().all(|s| s.is_finite()) {
+            return None;
+        }
+        // SAFETY: a live texture's description.
+        let desc = unsafe { v.texture.GetDesc() };
+        let fits = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.SampleDesc.Count == 1
+            && desc.Width >= u64::from(size[0])
+            && desc.Height >= size[1];
+        let format = vectors_view_format(desc.Format).filter(|_| fits)?;
+        Some((v.texture, format, scale))
+    });
+    let previous_words = previous.and_then(|before| previous_constants(camera, &before));
+    let specular_mv = specular_motion(depth.is_some(), vectors.is_some(), previous_words.is_some());
+    if extra.vectors.is_some() {
+        let counter = if specular_mv { &SPECULAR_MV_MADE } else { &SPECULAR_MV_MISSED };
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        if n == 0 {
+            tracing::info!(
+                made = specular_mv,
+                depth = depth.is_some(),
+                vectors = vectors.is_some(),
+                last_camera = previous_words.is_some(),
+                "DLSS Ray Reconstruction: specular motion vectors (GBuffer.SpecularMvec) {} (said once each way)",
+                if specular_mv { "made" } else { "not made this frame" }
+            );
+        }
+    }
+    let layers = extra.layers;
+    let water = layers.and_then(|l| l.water.as_ref());
+    let glass = layers.and_then(|l| l.glass.as_ref());
+    // The layers are read only with the depth (`layer_at` compares theirs with it).
+    let (water, glass) = if depth.is_some() { (water, glass) } else { (None, None) };
+    let flags = (u32::from(has_hit) * HIT)
+        | (u32::from(depth_inverted) * DEPTH_INVERTED)
+        | (u32::from(depth.is_some()) * DEPTH)
+        | (u32::from(mirror) * HIT_MIRROR)
+        | (u32::from(specular_mv) * SPECULAR_MV);
+    let mut words = [0u32; CONSTANTS];
     words[..7].copy_from_slice(&[
         size[0],
         size[1],
         flags,
-        planes[0].to_bits(),
-        planes[1].to_bits(),
+        near.to_bits(),
+        far.to_bits(),
         hit_size[0],
         hit_size[1],
     ]);
-    words[8..].copy_from_slice(&camera_constants(camera));
+    words[8..20].copy_from_slice(&camera_constants(camera));
+    if specular_mv && let (Some(rows), Some((_, _, scale))) = (previous_words, vectors) {
+        words[20..34].copy_from_slice(&rows);
+        words[34..36].copy_from_slice(&scale.map(f32::to_bits));
+    }
+    words[36..38].copy_from_slice(&layer_words(
+        water.map(|w| (w.rays.is_some(), w.bias)),
+        glass.map(|g| g.rays.is_some()),
+    ));
+    // The reflected objects' motion, for the specular motion vectors: its
+    // passes run here, ahead of the pass (they set the list's compute
+    // bindings: ours are set after).
+    let objects = specular_mv
+        .then(|| {
+            let step = previous.map(|before| eye_step(camera, &before));
+            crate::rr_objects::prepare(list, size, crate::frame::current(), crate::rr_core::generation(), step)
+        })
+        .flatten();
+    words[38..40].copy_from_slice(&objects.as_ref().map_or([0, 0], |b| [b.pitch, b.shift]));
     let outs = [
         &outputs.albedo,
         &outputs.normal_roughness,
         &outputs.specular,
         &outputs.hit_distance,
+        &outputs.specular_mv,
+    ];
+    let out_formats = [
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R16G16_FLOAT,
     ];
     let l = &list.list;
-    // SAFETY: an open list; views of live textures in a heap no frame in
-    // flight reads (taken in turn); the outputs go from READ to unordered
-    // access and back around the dispatch.
+    // SAFETY: an open list; views of live textures (or null views, which
+    // read zero) in a heap no frame in flight reads (taken in turn); the
+    // outputs go from READ to unordered access and back around the dispatch.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
             as usize;
@@ -474,18 +1065,30 @@ pub(crate) fn record(
             };
             device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
         }
-        // t3 the hit distance snapshot, t4 the depth (null views when absent: they read zero).
         let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
         };
-        device.CreateShaderResourceView(hit.as_ref().map(|h| &h.texture), Some(&srv(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(3));
-        device.CreateShaderResourceView(depth, Some(&srv(depth_format.unwrap_or(DXGI_FORMAT_R32_FLOAT))), at(4));
-        for (i, out) in outs.iter().enumerate() {
+        let view = |resource: Option<&ID3D12Resource>, format: DXGI_FORMAT, i: usize| {
+            device.CreateShaderResourceView(resource, Some(&srv(format)), at(i));
+        };
+        // t3 the hit distance snapshot, t4 the depth, t5 the motion vectors.
+        view(hit.as_ref().map(|h| &h.texture), hit_format, 3);
+        view(depth, depth_format.unwrap_or(DXGI_FORMAT_R32_FLOAT), 4);
+        view(vectors.map(|(t, _, _)| t), vectors.map_or(DXGI_FORMAT_R16G16_FLOAT, |(_, f, _)| f), 5);
+        // t6-t12 the layers (held by the list: `crate::rr_layers::found`).
+        view(water.map(|w| &w.surface), DXGI_FORMAT_R8G8B8A8_UNORM, 6);
+        view(water.map(|w| &w.depth), water.map_or(DXGI_FORMAT_R32_FLOAT, |w| w.depth_format), 7);
+        view(water.map(|w| &w.distance), DXGI_FORMAT_R16G16_FLOAT, 8);
+        view(water.and_then(|w| w.rays.as_ref()), DXGI_FORMAT_R32_UINT, 9);
+        view(glass.map(|g| &g.layer), DXGI_FORMAT_R32G32_UINT, 10);
+        view(glass.map(|g| &g.distance), DXGI_FORMAT_R16G16_FLOAT, 11);
+        view(glass.and_then(|g| g.rays.as_ref()), DXGI_FORMAT_R32_UINT, 12);
+        for (i, (out, format)) in outs.iter().zip(out_formats).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: if i == 3 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT },
+                Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_UAV {
@@ -498,8 +1101,31 @@ pub(crate) fn record(
                 Some(*out),
                 None::<&ID3D12Resource>,
                 Some(&desc),
-                at(5 + i),
+                at(SRVS as usize + i),
             );
+        }
+        // u5 the hit words, u6 the pairs: words of structured buffers (a
+        // null view of one word where not read). The words' host copy is a
+        // buffer the title's trace writes, in a state a UAV reads
+        // (`crate::shadow`); the pairs rest as UAVs (`crate::rr_objects`).
+        let words_view = objects.as_ref().map(|b| (&b.words.0, b.words.1, b.words.2));
+        let pairs_view = objects.as_ref().map(|b| (&b.pairs, 0u64, crate::rr_objects::PAIR_WORDS));
+        for (i, buffer) in [(SRVS as usize + 5, words_view), (SRVS as usize + 6, pairs_view)] {
+            let (first, count) = buffer.map_or((0, 1), |(_, first, count)| (first, count));
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: first,
+                        NumElements: count,
+                        StructureByteStride: 4,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(buffer.map(|(b, ..)| b), None::<&ID3D12Resource>, Some(&desc), at(i));
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, READ, uav)));
@@ -516,11 +1142,144 @@ pub(crate) fn record(
         list.keep(&hit.texture);
         list.hold(Box::new(hit.lease));
     }
-    Ok((outputs, has_hit))
+    if let Some(objects) = objects {
+        list.keep(&objects.pairs);
+    }
+    Ok(Recorded { outputs, has_hit, specular_mv })
+}
+
+/// Whether the pass can write the specular motion vectors: the depth, the
+/// title's motion vectors at the render size and the last frame's camera
+/// (Fidelity's `specular_motion` also asks for the hit distance: here a
+/// pixel without one takes the mirror image at FAR, the camera's turn).
+fn specular_motion(depth: bool, vectors: bool, last_camera: bool) -> bool {
+    depth && vectors && last_camera
+}
+
+/// The layers' constants (36 and 37): their bits and the water's roughness
+/// bias (Fidelity's `layer_words`).
+fn layer_words(water: Option<(bool, f32)>, glass: Option<bool>) -> [u32; 2] {
+    let bits = [
+        (water.is_some(), LAYER_WATER),
+        (water.is_some_and(|(rays, _)| rays), LAYER_WATER_RAYS),
+        (glass.is_some(), LAYER_GLASS),
+        (glass == Some(true), LAYER_GLASS_RAYS),
+    ];
+    let bits = bits.iter().filter(|(on, _)| *on).fold(0, |all, (_, bit)| all | bit);
+    [bits, water.map_or(0.0f32, |(_, bias)| bias).to_bits()]
+}
+
+/// A motion vector texture's format as the pass reads it.
+fn vectors_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        _ => return None,
+    })
+}
+
+type Camera = [[[f32; 4]; 4]; 2];
+
+/// This frame's camera and the last frame's, as the pass saw them.
+struct Cameras {
+    frame: u64,
+    now: Camera,
+    before: Option<(u64, Camera)>,
+}
+
+static CAMERAS: Mutex<Option<Cameras>> = Mutex::new(None);
+
+/// Drops the cameras kept (the upscaler contexts went: `clear`).
+fn forget_camera() {
+    *CAMERAS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Whether a world-to-view matrix is a camera's: finite, not the identity
+/// the dispatch's projection-only stand-in has (`dlss::rr_camera_matrices`).
+fn real_camera(to_view: &[[f32; 4]; 4]) -> bool {
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    to_view.iter().flatten().all(|v| v.is_finite()) && *to_view != identity
+}
+
+/// Keeps `camera` as frame `frame`'s and gives the last frame's: none after
+/// a reset (`reset`), a frame without one, a frame skipped, or where the
+/// render thread's frames are not counted (frame 0). A second pass in a
+/// frame gets the same last camera.
+fn previous_camera(frame: u64, camera: &Camera, reset: bool) -> Option<Camera> {
+    let mut slot = CAMERAS.lock().unwrap_or_else(|e| e.into_inner());
+    let real = real_camera(&camera[0]);
+    if !real || reset {
+        *slot = real.then(|| Cameras { frame, now: *camera, before: None });
+        return None;
+    }
+    match slot.as_mut() {
+        Some(c) if c.frame == frame => c.now = *camera,
+        Some(c) => {
+            let before = Some((c.frame, c.now));
+            *c = Cameras { frame, now: *camera, before };
+        }
+        None => *slot = Some(Cameras { frame, now: *camera, before: None }),
+    }
+    slot.as_ref()
+        .and_then(|c| c.before)
+        .filter(|(f, _)| frame > 0 && f.checked_add(1) == Some(frame))
+        .map(|(_, m)| m)
+}
+
+/// A world-to-view matrix's eye in the world, in double precision: the
+/// rotation's columns are the axes; the fourth row is minus the eye along each.
+fn eye_of(m: &[[f32; 4]; 4]) -> [f64; 3] {
+    let axis = |j: usize| [0, 1, 2].map(|i| f64::from(m[i][j]));
+    let t = [0, 1, 2].map(|j| f64::from(m[3][j]));
+    let a = [axis(0), axis(1), axis(2)];
+    [0, 1, 2].map(|k| -(t[0] * a[0][k] + t[1] * a[1][k] + t[2] * a[2][k]))
+}
+
+/// Where the last frame's eye is from this one's, in world axes
+/// (`crate::rr_objects::prepare`'s `eye_step`; the shader's `previous_eye`).
+fn eye_step(now: &Camera, before: &Camera) -> [f32; 3] {
+    let (here, there) = (eye_of(&now[0]), eye_of(&before[0]));
+    [0, 1, 2].map(|k| (there[k] - here[k]) as f32)
+}
+
+/// The last frame's camera for the pass (constants 20 to 33): its right, up
+/// and forward axes in the world, each with this frame's eye along it from
+/// the last one's (in double precision: the world's translations are large),
+/// then its view-to-clip `[0][0]` and `[1][1]`. None where it is no camera.
+fn previous_constants(now: &Camera, before: &Camera) -> Option<[u32; 14]> {
+    // The rotation's columns are the axes.
+    let axes = |m: &[[f32; 4]; 4]| -> [[f64; 3]; 3] {
+        [0, 1, 2].map(|j| [0, 1, 2].map(|i| f64::from(m[i][j])))
+    };
+    let (here, there) = (eye_of(&now[0]), eye_of(&before[0]));
+    let step = [0, 1, 2].map(|k| here[k] - there[k]);
+    let a = axes(&before[0]);
+    let mut words = [0u32; 14];
+    for (j, axis) in a.iter().enumerate() {
+        let along = axis[0] * step[0] + axis[1] * step[1] + axis[2] * step[2];
+        let row = [axis[0], axis[1], axis[2], along].map(|v| v as f32);
+        words[4 * j..4 * j + 4].copy_from_slice(&row.map(f32::to_bits));
+    }
+    let projection = [before[1][0][0], before[1][1][1]];
+    words[12..14].copy_from_slice(&projection.map(f32::to_bits));
+    let finite = words.iter().all(|w| f32::from_bits(*w).is_finite());
+    (finite && projection.iter().all(|&p| p > 0.0)).then_some(words)
 }
 
 /// The rotation of the row-vector world-to-view matrix is orthonormal.
 /// Its columns are the camera's right, up and forward vectors in world space.
+/// The near and far planes in order, if both are usable (positive, not NaN, distinct).
+fn depth_planes(planes: [f32; 2]) -> Option<[f32; 2]> {
+    if planes.iter().any(|&p| p.is_nan() || p <= 0.0) {
+        return None;
+    }
+    let [a, b] = planes;
+    let (near, far) = (a.min(b), a.max(b));
+    (near < far).then_some([near, far])
+}
+
 fn camera_constants([to_view, to_clip]: &[[[f32; 4]; 4]; 2]) -> [u32; 12] {
     [
         to_view[0][0], to_view[1][0], to_view[2][0], to_clip[0][0],
@@ -735,5 +1494,114 @@ mod tests {
             view_format(DXGI_FORMAT_R8G8B8A8_UNORM, true),
             DXGI_FORMAT_R8G8B8A8_UNORM
         );
+    }
+
+    #[test]
+    fn the_flags_layers_and_views_are_the_shaders() {
+        for (name, value) in [
+            ("HIT", HIT),
+            ("DEPTH_INVERTED", DEPTH_INVERTED),
+            ("DEPTH", DEPTH),
+            ("HIT_MIRROR", HIT_MIRROR),
+            ("SPECULAR_MV", SPECULAR_MV),
+            ("LAYER_WATER", LAYER_WATER),
+            ("LAYER_WATER_RAYS", LAYER_WATER_RAYS),
+            ("LAYER_GLASS", LAYER_GLASS),
+            ("LAYER_GLASS_RAYS", LAYER_GLASS_RAYS),
+        ] {
+            assert!(SOURCE.contains(&format!("#define {name} {value}u")), "{name}");
+        }
+        assert!(ROOT.contains(&format!("num32BitConstants={CONSTANTS}")));
+        assert!(ROOT.contains(&format!("SRV(t0, numDescriptors={SRVS})")));
+        assert!(ROOT.contains(&format!("UAV(u0, numDescriptors={})", VIEWS - SRVS)));
+        let inputs = [
+            "albedo_in", "normals_in", "specular_in", "hit_in", "depth_in", "vectors_in", "water_in",
+            "water_depth_in", "water_hit_in", "water_rays_in", "glass_in", "glass_hit_in", "glass_rays_in",
+        ];
+        assert_eq!(inputs.len(), SRVS as usize);
+        for (n, input) in inputs.iter().enumerate() {
+            assert!(SOURCE.contains(&format!("{input} : register(t{n});")), "{input}");
+        }
+        let outputs = [
+            "albedo_out", "normal_roughness_out", "specular_out", "hit_distance_out", "specular_mv_out", "hit_words",
+            "instance_pairs",
+        ];
+        assert_eq!(outputs.len(), (VIEWS - SRVS) as usize);
+        for (n, output) in outputs.iter().enumerate() {
+            assert!(SOURCE.contains(&format!("{output} : register(u{n});")), "{output}");
+        }
+    }
+
+    #[test]
+    fn the_layers_bits_say_which_layers_and_words_are_bound() {
+        assert_eq!(layer_words(None, None), [0, 0]);
+        assert_eq!(layer_words(Some((true, 0.25)), None), [LAYER_WATER | LAYER_WATER_RAYS, 0.25f32.to_bits()]);
+        assert_eq!(
+            layer_words(Some((false, -0.5)), Some(true)),
+            [LAYER_WATER | LAYER_GLASS | LAYER_GLASS_RAYS, (-0.5f32).to_bits()]
+        );
+        assert_eq!(layer_words(None, Some(false)), [LAYER_GLASS, 0]);
+    }
+
+    /// A world-to-view matrix (row vectors) of an eye at `eye` with the
+    /// world's axes, and a view-to-clip of the given scales.
+    fn camera_at(eye: [f32; 3]) -> Camera {
+        let mut to_view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        to_view[3] = [-eye[0], -eye[1], -eye[2], 1.0];
+        let mut to_clip = [[0.0; 4]; 4];
+        to_clip[0][0] = 1.25;
+        to_clip[1][1] = 2.5;
+        [to_view, to_clip]
+    }
+
+    #[test]
+    fn the_last_camera_is_given_from_this_eye() {
+        // The eye moved 2 m along x and 1 m up since the last frame.
+        let rows = previous_constants(&camera_at([1002.0, 1.0, 0.0]), &camera_at([1000.0, 0.0, 0.0])).unwrap();
+        let f = rows.map(f32::from_bits);
+        assert_eq!(f[..4], [1.0, 0.0, 0.0, 2.0]);
+        assert_eq!(f[4..8], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(f[8..12], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(f[12..], [1.25, 2.5]);
+        // The last eye from this one: back 2 m along x and 1 m down.
+        assert_eq!(eye_step(&camera_at([1002.0, 1.0, 0.0]), &camera_at([1000.0, 0.0, 0.0])), [-2.0, -1.0, 0.0]);
+        // No projection: none.
+        let mut flat = camera_at([0.0; 3]);
+        flat[1] = [[0.0; 4]; 4];
+        assert!(previous_constants(&camera_at([0.0; 3]), &flat).is_none());
+    }
+
+    #[test]
+    fn the_last_camera_is_the_frame_before_only() {
+        forget_camera();
+        let (a, b, c) = (camera_at([1.0, 0.0, 0.0]), camera_at([2.0, 0.0, 0.0]), camera_at([3.0, 0.0, 0.0]));
+        assert!(previous_camera(10, &a, false).is_none(), "the first frame");
+        assert_eq!(previous_camera(11, &b, false), Some(a));
+        assert_eq!(previous_camera(11, &b, false), Some(a), "a second pass in the frame");
+        assert!(previous_camera(13, &c, false).is_none(), "a frame skipped");
+        assert_eq!(previous_camera(14, &a, false), Some(c));
+        assert!(previous_camera(15, &b, true).is_none(), "a reset");
+        assert_eq!(previous_camera(16, &c, false), Some(b));
+        // The dispatch's projection-only stand-in is no camera.
+        let mut stand_in = camera_at([0.0; 3]);
+        stand_in[0][3] = [0.0, 0.0, 0.0, 1.0];
+        assert!(!real_camera(&stand_in[0]));
+        assert!(previous_camera(17, &stand_in, false).is_none());
+        assert!(previous_camera(18, &a, false).is_none(), "nothing kept from a stand-in");
+        // Frames not counted: never.
+        forget_camera();
+        assert!(previous_camera(0, &a, false).is_none());
+        assert!(previous_camera(0, &b, false).is_none());
+        forget_camera();
+    }
+
+    #[test]
+    fn the_specular_motion_vectors_are_made_only_with_everything_they_take() {
+        assert!(specular_motion(true, true, true));
+        assert!(!specular_motion(false, true, true), "no depth");
+        assert!(!specular_motion(true, false, true), "no motion vectors at the render size");
+        assert!(!specular_motion(true, true, false), "no last camera (a reset, a cut, the first frame)");
+        assert_eq!(vectors_view_format(DXGI_FORMAT_R16G16_TYPELESS), Some(DXGI_FORMAT_R16G16_FLOAT));
+        assert_eq!(vectors_view_format(DXGI_FORMAT_R8G8_UNORM), None);
     }
 }

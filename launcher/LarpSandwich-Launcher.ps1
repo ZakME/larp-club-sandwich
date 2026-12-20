@@ -22,6 +22,7 @@ $SettingsPath = Join-Path $Root "launcher-settings.json"
 $GameDirFile = Join-Path $Root "game-dir.txt"
 $HdrPeakOptions  = @("Auto", "400", "600", "800", "1000", "1500", "2000", "4000")
 $HdrPaperOptions = @("Auto", "80", "100", "150", "203", "250", "300", "400")
+$ResolutionOptions = @("1920x1080", "2560x1440", "3440x1440", "3840x2160")
 
 function Get-NativeResolution {
     try {
@@ -84,9 +85,148 @@ $CardBudgetMax = if ($script:VramMb -gt 0) { [int]([Math]::Min(32000, [Math]::Ma
 # The preset a new install starts on, by the card's memory: Optimized's ultra texture streaming
 # overflows 8 GB cards indoors (a 3070 went from ~24 to ~7 fps entering an interior).
 function Get-DefaultPreset {
-    if ($script:VramMb -gt 0 -and $script:VramMb -le 6656) { return "6GB Survival" }
-    if ($script:VramMb -gt 0 -and $script:VramMb -le 8704) { return "8GB Quality" }
+    if ($script:VramMb -gt 0 -and $script:VramMb -le 6656) { return "Low" }
+    if ($script:VramMb -gt 0 -and $script:VramMb -le 8704) { return "Medium" }
     return "Optimized"
+}
+
+# The graphics presets, lowest to highest (PS5 Pro last, outside the ladder): every value each one sets.
+# Launcher rows by key; Ini: the game's settings.ini keys the launcher has no row for (unset = the game's own);
+# Env: runtime options; StreamBudget: --stream-budget in MB (0: none); VramGb: card memory it is sized for at 1440p.
+# Each step up never lowers a value of the step below. Descriptions are built from these values (Get-PresetDescription).
+$GfxPresets = [ordered]@{
+    "Potato" = @{
+        Title = "POTATO — LOWEST SETTINGS, MOST FPS"
+        Intro = "For older and entry-level RTX cards: the most frames and the least memory, with lighting kept free of flicker."
+        VramGb = 6; StreamBudget = 0
+        Console = "series-s"; Dlss5Mode = "Off"; DlssPreset = "K"; GfxBvh = "low"; GfxDecals = "low"; GfxDirShadows = "low"
+        GfxGi = "medium"; GfxGrassLod = "0.25"; GfxGrassShadows = "low"; GfxImposters = "low"; GfxLighting = "medium"
+        GfxLocalShadows = "low"; GfxLodScale = "0.25"; GfxMirrors = "low"; GfxParticles = "low"; GfxPartShadows = "off"
+        GfxPom = "low"; GfxReflections = "low"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "low"; GfxSoftShadows = "low"; GfxSss = "low"
+        GfxTessellation = "low"; GfxTexStreaming = "low"; GfxTrees = "low"; GfxTreeTess = "off"; GfxVolumetrics = "low"
+        GfxWaterQuality = "low"; GfxWaterTess = "low"; GfxWaterWaves = "low"; RayReconstruction = "Off"; UpscalerScale = "performance"
+        Ini = @{ texture_detail = "2 levels down"; tex_lod_scale_global = "0.25"; ped_max_texture_quality = "low"; ped_prop_max_texture_quality = "low"; vehicle_max_texture_quality = "low"; vehicle_hd_count = "0"; weapon_max_texture_quality = "low"; volumetrics_lighting_quality = "low"; volumetrics_raymarch_resolution_unclamped = "off"; water_lighting_quality = "low"; water_simulation_quality = "low"; water_reflection_ssr = "off"; shadow_alpha_shadow_quality = "low"; shadow_alpha_tinted_shadows = "off"; ssro_sample_count = "1"; water_reflection_res_x = "256"; water_reflection_res_y = "128"; shadow_long_shadows = "off"; directional_screen_space_shadow_quality = "0"; world_height_shadow_quality = "0"; fur_display_quality = "low"; hair_gpu_memory_budget = "low"; hair_simulation_quality = "low"; deepsurface_quality = "low"; alpha_transmission = "low"; map_msaa = "off"; timecycle_quality = "low"; rt_lod_light_shadows = "off"; texture_quality = "low"; async_compute_enabled = "on"; damage_models_enabled = "off"; decoration_resolution_shift = "3"; lens_flares_screen_res_div_exponent = "4"; small_cull_threshold = "4"; max_tex_upgrades_per_frame = "2"; graphics_quality_preset = "0"; desired_fps = "60" }
+        Env = @{ LARP_DSP_CONVOLVE = "dry"; LARP_CROWD_DENSITY = "0.25"; LARP_TRAFFIC_DENSITY = "0.25" }
+    }
+    "Low" = @{
+        Title = "LOW — BUILT FOR 6 GB CARDS"
+        Intro = "Stays under a 6 GB card's memory without blurry textures, reflection speckles or flickering light. Picked automatically on 6 GB cards."
+        VramGb = 6; StreamBudget = 2560
+        CardBudget = 5200; Console = "series-s"; Dlss5Mode = "Off"; DlssPreset = "K"; GfxBvh = "low"
+        GfxDecals = "low"; GfxDirShadows = "low"; GfxGi = "medium"; GfxGrassLod = "0.25"; GfxGrassShadows = "low"
+        GfxImposters = "low"; GfxLighting = "medium"; GfxLocalShadows = "low"; GfxLodScale = "0.25"; GfxMirrors = "low"
+        GfxParticles = "low"; GfxPartShadows = "off"; GfxPom = "low"; GfxReflections = "low"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "low"
+        GfxSoftShadows = "low"; GfxSss = "low"; GfxTessellation = "low"; GfxTexStreaming = "medium"; GfxTrees = "low"
+        GfxTreeTess = "off"; GfxVolumetrics = "low"; GfxWaterQuality = "low"; GfxWaterTess = "low"; GfxWaterWaves = "low"
+        RayReconstruction = "Off"; UpscalerScale = "performance"
+        Ini = @{ texture_detail = "1 level down"; tex_lod_scale_global = "0.5"; ped_max_texture_quality = "low"; ped_prop_max_texture_quality = "low"; vehicle_max_texture_quality = "medium"; vehicle_hd_count = "0"; weapon_max_texture_quality = "low"; volumetrics_lighting_quality = "low"; volumetrics_raymarch_resolution_unclamped = "off"; water_lighting_quality = "low"; water_simulation_quality = "low"; water_reflection_ssr = "off"; shadow_alpha_shadow_quality = "low"; shadow_alpha_tinted_shadows = "off"; ssro_sample_count = "1"; water_reflection_res_x = "256"; water_reflection_res_y = "128"; shadow_long_shadows = "off"; directional_screen_space_shadow_quality = "0"; world_height_shadow_quality = "0"; fur_display_quality = "low"; hair_gpu_memory_budget = "low"; hair_simulation_quality = "low"; deepsurface_quality = "low"; alpha_transmission = "low"; map_msaa = "off"; timecycle_quality = "low"; rt_lod_light_shadows = "off"; texture_quality = "low"; async_compute_enabled = "on"; damage_models_enabled = "off"; decoration_resolution_shift = "3"; lens_flares_screen_res_div_exponent = "4"; small_cull_threshold = "4"; max_tex_upgrades_per_frame = "10"; graphics_quality_preset = "0"; desired_fps = "60" }
+        Env = @{ LARP_DSP_CONVOLVE = "dry"; LARP_CROWD_DENSITY = "0.25"; LARP_TRAFFIC_DENSITY = "0.25" }
+    }
+    "Medium" = @{
+        Title = "MEDIUM — BUILT FOR 8 GB CARDS"
+        Intro = "The most detail an 8 GB card can hold while leaving room for Windows, Discord and a browser. Picked automatically on 8 GB cards."
+        VramGb = 8; StreamBudget = 3584
+        CardBudget = 6800; Console = "series-s"; Dlss5Mode = "Off"; DlssPreset = "K"; GfxBvh = "high"
+        GfxDecals = "high"; GfxDirShadows = "medium"; GfxGi = "high"; GfxGrassLod = "default"; GfxGrassShadows = "high"
+        GfxImposters = "default"; GfxLighting = "high"; GfxLocalShadows = "low"; GfxLodScale = "default"; GfxMirrors = "medium"
+        GfxParticles = "medium"; GfxPartShadows = "off"; GfxPom = "high"; GfxReflections = "high"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "default"
+        GfxSoftShadows = "low"; GfxSss = "high"; GfxTessellation = "medium"; GfxTexStreaming = "medium"; GfxTrees = "default"
+        GfxTreeTess = "off"; GfxVolumetrics = "medium"; GfxWaterQuality = "medium"; GfxWaterTess = "default"; GfxWaterWaves = "high"
+        RayReconstruction = "On"; UpscalerScale = "balanced"
+        Ini = @{ ped_max_texture_quality = "high"; ped_prop_max_texture_quality = "medium"; vehicle_max_texture_quality = "high"; vehicle_hd_count = "2"; weapon_max_texture_quality = "medium"; volumetrics_lighting_quality = "medium"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_shadow_quality = "high"; shadow_alpha_tinted_shadows = "on"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; fur_display_quality = "high"; hair_gpu_memory_budget = "medium"; hair_simulation_quality = "medium"; deepsurface_quality = "high"; texture_quality = "high" }
+        Env = @{ LARP_CROWD_DENSITY = "0.75"; LARP_TRAFFIC_DENSITY = "0.75" }
+    }
+    "Optimized" = @{
+        Title = "OPTIMIZED — RECOMMENDED"
+        Intro = "The best balance of looks and frame rate: the console's own lighting with sharper sun shadows, textures and distant detail. The default on cards above 8 GB."
+        VramGb = 10; StreamBudget = 0
+        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "high"; GfxDecals = "high"; GfxDirShadows = "medium"
+        GfxGi = "default"; GfxGrassLod = "default"; GfxGrassShadows = "high"; GfxImposters = "high"; GfxLighting = "default"
+        GfxLocalShadows = "low"; GfxLodScale = "default"; GfxMirrors = "default"; GfxParticles = "default"; GfxPartShadows = "default"
+        GfxPom = "high"; GfxReflections = "high"; GfxRtDirShadows = "medium"; GfxRtLocalShadows = "default"; GfxSoftShadows = "low"; GfxSss = "high"
+        GfxTessellation = "default"; GfxTexStreaming = "ultra"; GfxTrees = "default"; GfxTreeTess = "off"; GfxVolumetrics = "medium"
+        GfxWaterQuality = "default"; GfxWaterTess = "default"; GfxWaterWaves = "high"; RayReconstruction = "On"; UpscalerScale = "quality"
+        Ini = @{ volumetrics_lighting_quality = "medium"; shadow_alpha_shadow_quality = "high"; water_reflection_res_x = "1024"; water_reflection_res_y = "512"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; fur_display_quality = "high"; ped_max_texture_quality = "high"; vehicle_max_texture_quality = "high"; vehicle_hd_count = "2"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_tinted_shadows = "on"; deepsurface_quality = "high"; texture_quality = "high" }
+        Env = @{  }
+    }
+    "High" = @{
+        Title = "HIGH — SHARPER RAY-TRACED SHADOWS"
+        Intro = "Optimized with ray-traced sun shadows at High (leaves and hair included, from Fidelity's shadow shaders), ray-traced local light shadows, and higher shadow maps."
+        VramGb = 12; StreamBudget = 0
+        CardBudget = 10500; Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "high"; GfxDecals = "high"
+        GfxDirShadows = "high"; GfxGi = "default"; GfxGrassLod = "default"; GfxGrassShadows = "high"; GfxImposters = "high"
+        GfxLighting = "default"; GfxLocalShadows = "high"; GfxLodScale = "default"; GfxMirrors = "default"; GfxParticles = "default"
+        GfxPartShadows = "default"; GfxPom = "high"; GfxReflections = "high"; GfxRtDirShadows = "high"; GfxRtLocalShadows = "medium"; GfxSoftShadows = "high"
+        GfxSss = "high"; GfxTessellation = "default"; GfxTexStreaming = "ultra"; GfxTrees = "default"; GfxTreeTess = "off"
+        GfxVolumetrics = "medium"; GfxWaterQuality = "default"; GfxWaterTess = "default"; GfxWaterWaves = "high"; RayReconstruction = "On"; UpscalerScale = "quality"
+        Ini = @{ volumetrics_lighting_quality = "medium"; shadow_alpha_shadow_quality = "high"; water_reflection_res_x = "1024"; water_reflection_res_y = "512"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; fur_display_quality = "high"; ped_max_texture_quality = "high"; vehicle_max_texture_quality = "high"; vehicle_hd_count = "2"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_tinted_shadows = "on"; deepsurface_quality = "high"; texture_quality = "high" }
+        Env = @{  }
+    }
+    "Ultra" = @{
+        Title = "ULTRA — FOR HIGH-END CARDS"
+        Intro = "Higher GI, lighting, shadows, mirrors and draw distance, with sharper character and vehicle textures."
+        VramGb = 12; StreamBudget = 0
+        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "high"; GfxDecals = "high"; GfxDirShadows = "high"
+        GfxGi = "high"; GfxGrassLod = "default"; GfxGrassShadows = "high"; GfxImposters = "ultra"; GfxLighting = "high"; GfxLocalShadows = "high"
+        GfxLodScale = "1.5"; GfxMirrors = "high"; GfxParticles = "high"; GfxPartShadows = "on"; GfxPom = "high"; GfxReflections = "high"
+        GfxRtDirShadows = "high"; GfxRtLocalShadows = "medium"; GfxSoftShadows = "high"; GfxSss = "high"; GfxTessellation = "high"; GfxTexStreaming = "ultra"
+        GfxTrees = "default"; GfxTreeTess = "off"; GfxVolumetrics = "default"; GfxWaterQuality = "default"; GfxWaterTess = "default"; GfxWaterWaves = "high"
+        RayReconstruction = "On"; UpscalerScale = "ultra_quality"
+        Ini = @{ ped_max_texture_quality = "high"; ped_prop_max_texture_quality = "high"; vehicle_max_texture_quality = "high"; shadow_alpha_shadow_quality = "high"; water_reflection_res_x = "1024"; water_reflection_res_y = "512"; fur_display_quality = "high"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; vehicle_hd_count = "2"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_tinted_shadows = "on"; deepsurface_quality = "high"; texture_quality = "high" }
+        Env = @{  }
+    }
+    "Cinematic" = @{
+        Title = "CINEMATIC — EVERYTHING MAXED"
+        Intro = "Every setting at its highest, including Ultra ray-traced GI and the longest draw distance. For screenshots and the fastest cards."
+        VramGb = 16; StreamBudget = 0
+        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "ultra"; GfxDecals = "ultra"; GfxDirShadows = "ultra"
+        GfxGi = "ultra"; GfxGrassLod = "1.5"; GfxGrassShadows = "ultra"; GfxImposters = "ultra"; GfxLighting = "high"; GfxLocalShadows = "high"
+        GfxLodScale = "1.5"; GfxMirrors = "high"; GfxParticles = "ultra"; GfxPartShadows = "on"; GfxPom = "ultra"; GfxReflections = "high"
+        GfxRtDirShadows = "ultra"; GfxRtLocalShadows = "high"; GfxSoftShadows = "ultra"; GfxSss = "ultra"; GfxTessellation = "ultra"; GfxTexStreaming = "ultra"
+        GfxTrees = "default"; GfxTreeTess = "off"; GfxVolumetrics = "default"; GfxWaterQuality = "default"; GfxWaterTess = "default"; GfxWaterWaves = "high"
+        RayReconstruction = "On"; UpscalerScale = "ultra_quality"
+        Ini = @{ texture_detail = "full"; tex_lod_scale_global = "2"; ped_max_texture_quality = "ultra"; ped_prop_max_texture_quality = "ultra"; vehicle_max_texture_quality = "ultra"; vehicle_hd_count = "4"; weapon_max_texture_quality = "ultra"; volumetrics_raymarch_resolution_unclamped = "on"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_shadow_quality = "ultra"; shadow_alpha_tinted_shadows = "on"; ssro_sample_count = "8"; water_reflection_res_x = "2048"; water_reflection_res_y = "1024"; fur_display_quality = "high"; hair_gpu_memory_budget = "high"; hair_simulation_quality = "high"; deepsurface_quality = "high"; rt_lod_light_shadows = "on"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; texture_quality = "high" }
+        Env = @{  }
+    }
+    "PS5 Pro" = @{
+        Title = "PS5 PRO — CONSOLE REFERENCE"
+        Intro = "A community recreation of the PS5 Pro's settings, kept for comparison. It sits outside the Potato → Cinematic ladder."
+        VramGb = 10; StreamBudget = 0
+        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "ultra"; GfxDecals = "high"; GfxDirShadows = "low"
+        GfxGi = "high"; GfxGrassLod = "default"; GfxGrassShadows = "high"; GfxImposters = "default"; GfxLighting = "high"
+        GfxLocalShadows = "low"; GfxLodScale = "default"; GfxMirrors = "high"; GfxParticles = "high"; GfxPartShadows = "on"
+        GfxPom = "high"; GfxReflections = "high"; GfxRtDirShadows = "medium"; GfxRtLocalShadows = "default"; GfxSoftShadows = "high"; GfxSss = "high"
+        GfxTessellation = "high"; GfxTexStreaming = "medium"; GfxTrees = "default"; GfxTreeTess = "off"; GfxVolumetrics = "high"
+        GfxWaterQuality = "high"; GfxWaterTess = "default"; GfxWaterWaves = "high"; RayReconstruction = "On"; UpscalerScale = "quality"
+        Ini = @{ ped_max_texture_quality = "high"; ped_prop_max_texture_quality = "high"; vehicle_max_texture_quality = "ultra"; vehicle_hd_count = "2"; weapon_max_texture_quality = "medium"; volumetrics_lighting_quality = "medium"; volumetrics_raymarch_resolution_unclamped = "on"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_shadow_quality = "high"; shadow_alpha_tinted_shadows = "on"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; fur_display_quality = "high"; hair_gpu_memory_budget = "high"; hair_simulation_quality = "high"; deepsurface_quality = "high"; map_msaa = "on"; timecycle_quality = "medium"; rt_lod_light_shadows = "on"; texture_quality = "high"; async_compute_enabled = "on"; damage_models_enabled = "on"; decoration_resolution_shift = "0"; graphics_quality_preset = "3"; desired_fps = "60" }
+        Env = @{  }
+    }
+}
+# The settings.ini keys presets may set beyond the launcher rows (written as "default" when a preset leaves them).
+$GfxPresetIniKeys = @("texture_detail", "tex_lod_scale_global", "ped_max_texture_quality", "ped_prop_max_texture_quality", "vehicle_max_texture_quality", "vehicle_hd_count", "weapon_max_texture_quality", "volumetrics_lighting_quality", "volumetrics_raymarch_resolution_unclamped", "water_lighting_quality", "water_simulation_quality", "water_reflection_ssr", "shadow_alpha_shadow_quality", "shadow_alpha_tinted_shadows", "ssro_sample_count", "water_reflection_res_x", "water_reflection_res_y", "shadow_long_shadows", "directional_screen_space_shadow_quality", "world_height_shadow_quality", "fur_display_quality", "hair_gpu_memory_budget", "hair_simulation_quality", "deepsurface_quality", "alpha_transmission", "vrs_enabled", "map_msaa", "timecycle_quality", "rt_lod_light_shadows", "rt_dynamic_shadows", "texture_quality", "async_compute_enabled", "damage_models_enabled", "decoration_resolution_shift", "lens_flares_screen_res_div_exponent", "small_cull_threshold", "max_tex_upgrades_per_frame", "graphics_quality_preset", "desired_fps")
+
+# Game settings every preset turns off unless it says otherwise: the console's own value is on, and
+# both break visuals here (ray-traced dynamic shadows drop character body shadows; variable rate
+# shading breaks up thin wires and leaves, worst with frame generation).
+$PresetIniOff = @("rt_dynamic_shadows", "vrs_enabled")
+
+# Keys in a preset that describe it rather than set a launcher row.
+$PresetMetaKeys = @("Title", "Intro", "VramGb", "StreamBudget", "Ini", "Env")
+
+# Launcher rows no preset sets: personal taste, kept when a preset is applied.
+$PresetFreeKeys = @("GfxMotionBlur", "GfxSharpening", "GfxMipBias", "GfxDof", "GfxVignette")
+
+# The preset whose values apply: the chosen one, or under Custom the last one applied (its hidden values stay).
+function Get-PresetBase($c) {
+    $name = if ($c.GfxPreset -eq "Custom") { $c.GfxBase } else { $c.GfxPreset }
+    if ($name -and $GfxPresets.Contains($name)) { return $GfxPresets[$name] }
+    return $null
+}
+
+function Get-PresetEnv($c, $key) {
+    $base = Get-PresetBase $c
+    if ($base -and $base.Env.ContainsKey($key)) { return $base.Env[$key] }
+    return ""
 }
 
 # 8 GB VRAM Guard: on cards of 8 GB or less, whatever the preset, keep texture streaming at medium
@@ -108,26 +248,26 @@ $Defaults = [ordered]@{
     FgMode            = "off"
     FgGenerator       = "dlss"
     FgBackend         = "streamline"
-    SlBuffers         = "2"
+    SlBuffers         = "3"
     Reflex            = "on"
     Dlss5Mode         = "Off"
-    Dlss5Scale        = "75%"
     Dlss5Preset       = "Default"
-    Dlss5Intensity    = 100
-    Dlss5Structure    = 100
-    Dlss5LocalTone    = 0
-    Dlss5Skin         = 100
+    Dlss5Scale        = "85%"
+    Dlss5Intensity    = 9
+    Dlss5Structure    = 26
+    Dlss5LocalTone    = 16
+    Dlss5Skin         = 18
     CardBudget        = (Get-RecommendedCardBudget)
     CacheDir          = ""
-    PlaceCapPct       = 40
-    CardCopyMb        = 384
-    AliasShare        = "On"
-    Workers           = (Get-RecommendedWorkers)
-    PreloadMode       = "smart"
-    CpuOptFlags       = "On"
+    AliasShare        = "Auto"
+    Workers           = "Auto"
+    PreloadMode       = "full"
     SendAsPrepared    = "Off"
     BackgroundFps     = "Off"
-    TlasFastTrace     = "On"
+    CaptureKey        = "F6"
+    TlasFastTrace     = "Off"
+    TreeFix           = "On"
+    RrJitter32        = "On"
     SkipIntro         = "On"
     PadFirstPerson    = "off"
     MouseSmooth       = "auto"
@@ -136,6 +276,9 @@ $Defaults = [ordered]@{
     DsPoliceRadio     = "Off"
     WeatherFix        = "Off"
     ModLoader         = "On"
+    VSync             = "Off"
+    NoTearing         = "Off"
+    WiredFix          = "pending"
     VramGuard         = "On"
     TreeTessFix       = "pending"
     HeatHaze          = "On"
@@ -146,12 +289,14 @@ $Defaults = [ordered]@{
     EnableLog         = "On"
     # Graphics tab (synced bidirectionally with data\7952987A\settings.ini)
     GfxPreset         = (Get-DefaultPreset)
+    GfxBase           = ""
+    PresetsV2         = "pending"
     GfxGi             = "default"
     GfxReflections    = "high"
     GfxLighting       = "default"
     GfxDirShadows     = "medium"
     GfxLocalShadows   = "low"
-    GfxRtDirShadows   = "default"
+    GfxRtDirShadows   = "low"
     GfxRtLocalShadows = "default"
     GfxVolumetrics    = "medium"
     GfxTexStreaming   = "ultra"
@@ -195,6 +340,105 @@ function Get-TitleSettingsIniPaths {
     return $paths
 }
 
+# The F10 menu keeps its own choices (VSync among them) in menu_style.ini beside settings.ini:
+# read at load and written back on save, so the launcher and F10 always agree.
+function Get-MenuStyleIniPaths {
+    return @(Get-TitleSettingsIniPaths | ForEach-Object { Join-Path (Split-Path $_ -Parent) "menu_style.ini" })
+}
+
+# F10's own choices the launcher also sets at launch (where the launcher's environment variable would win).
+# $only: when given, only these keys (the ones F10 changed since the launcher last read or wrote the file).
+function Read-MenuStyleIniIntoCfg($cfg, $only = $null) {
+    $path = Get-MenuStyleIniPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $path) { return }
+    foreach ($l in (Get-Content -LiteralPath $path -Encoding UTF8)) {
+        if ($l -notmatch '^\s*([a-z_]+)\s*=\s*(.*?)\s*$') { continue }
+        $k = $Matches[1].ToLowerInvariant(); $v = $Matches[2].ToLowerInvariant()
+        if ($null -ne $only -and -not $only.ContainsKey($k)) { continue }
+        $on = $v -in @("on", "1", "true", "yes")
+        switch ($k) {
+            "vsync"            { $cfg.VSync = if ($on) { "On" } else { "Off" } }
+            "hdr"              { $cfg.Hdr = if ($on) { "On" } else { "Off" } }
+            "display_mode"     { if ($v -in @("borderless", "fullscreen", "windowed")) { $cfg.DisplayMode = $v } }
+            "dlss_preset"      {
+                if ($v -eq "") { $cfg.DlssPreset = "default" }
+                elseif ($v -in @("j", "k", "l", "m", "e")) { $cfg.DlssPreset = $v.ToUpperInvariant() }
+            }
+            "depth_of_field"   { if ($v -in @("on", "off")) { $cfg.GfxDof = $v } }
+            "vignette"         { if ($v -ne "") { $cfg.GfxVignette = if ($on) { "on" } else { "off" } } }
+            "heatwave"         { if ($v -ne "") { $cfg.HeatHaze = if ($on) { "On" } else { "Off" } } }
+            "ds_haptics"       { if ($v -ne "") { $cfg.DsHaptics = if ($on) { "On" } else { "Off" } } }
+            "pad_first_person" { if ($v -in @("off", "stick_clicks", "steam_grip")) { $cfg.PadFirstPerson = $v } }
+            # The launcher sets these at launch, so F10's choice is taken over, but only when F10
+            # changed it (a full read would let an old value override the launcher every start).
+            "dlss_nr"          { if ($null -ne $only) { $cfg.Dlss5Mode = if ($on) { "Native" } else { "Off" } } }
+            "fg_backend"       { if ($null -ne $only) { $cfg.FgBackend = if ($v -eq "streamline") { "streamline" } else { "larp" } } }
+        }
+    }
+}
+
+# What settings.ini and menu_style.ini held when the launcher last read or wrote them, key by key.
+function Get-SyncSnapshot {
+    $snap = @{}
+    $files = @(
+        @{ Tag = "ini";  Path = (Get-TitleSettingsIniPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1) },
+        @{ Tag = "menu"; Path = (Get-MenuStyleIniPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1) }
+    )
+    foreach ($f in $files) {
+        if (-not $f.Path) { continue }
+        try {
+            foreach ($l in (Get-Content -LiteralPath $f.Path -Encoding UTF8 -ErrorAction Stop)) {
+                $t = $l.Trim()
+                if (-not $t -or $t.StartsWith(";") -or $t.StartsWith("#") -or $t.StartsWith("[")) { continue }
+                $i = $t.IndexOf("=")
+                if ($i -lt 1) { continue }
+                $snap["$($f.Tag)|$($t.Substring(0, $i).Trim().ToLowerInvariant())"] = ($t.Substring($i + 1) -split '[;#]', 2)[0].Trim()
+            }
+        } catch {}
+    }
+    return $snap
+}
+
+# Takes on what F10 changed in the game since the launcher last read or wrote its files, key by key,
+# so a launch never puts the launcher's older values back over them. Launcher edits to other keys stay.
+function Merge-F10Changes {
+    if ($null -eq $script:SyncSnapshot) { $script:SyncSnapshot = Get-SyncSnapshot; return $false }
+    $now = Get-SyncSnapshot
+    $ini = @{}; $menu = @{}
+    foreach ($key in $now.Keys) {
+        if ($script:SyncSnapshot[$key] -ceq $now[$key]) { continue }
+        $tag, $name = $key -split '\|', 2
+        if ($tag -eq "ini") { $ini[$name] = $true } else { $menu[$name] = $true }
+    }
+    $script:SyncSnapshot = $now
+    if ($ini.Count -eq 0 -and $menu.Count -eq 0) { return $false }
+    $gfxKeys = @($script:Cfg.Keys | Where-Object { $_ -like "Gfx*" -and $_ -notin $PresetFreeKeys -and $_ -notin @("GfxPreset", "GfxBase") })
+    $before = @{}; foreach ($k in $gfxKeys) { $before[$k] = $script:Cfg[$k] }
+    if ($ini.Count -gt 0) { Read-TitleSettingsIniIntoCfg $script:Cfg $ini }
+    if ($menu.Count -gt 0) { Read-MenuStyleIniIntoCfg $script:Cfg $menu }
+    if ($script:Cfg.GfxPreset -ne "Custom") {
+        foreach ($k in $gfxKeys) { if ($script:Cfg[$k] -ne $before[$k]) { $script:Cfg.GfxPreset = "Custom"; break } }
+    }
+    return $true
+}
+
+function Sync-MenuStyleIni {
+    $value = if ($script:Cfg.VSync -eq "On") { "on" } else { "off" }
+    foreach ($path in (Get-MenuStyleIniPaths)) {
+        $dir = Split-Path $path -Parent
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $lines = New-Object System.Collections.Generic.List[string]
+        if (Test-Path -LiteralPath $path) { foreach ($l in (Get-Content -LiteralPath $path -Encoding UTF8)) { $lines.Add($l) } }
+        $found = $false
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*vsync\s*=') { $lines[$i] = "vsync = $value"; $found = $true }
+        }
+        if (-not $found) { $lines.Add("vsync = $value") }
+        [System.IO.File]::WriteAllLines($path, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
+
 function Convert-IniScaleToLauncher($val) {
     switch ($val.Trim().ToLowerInvariant()) {
         "native"            { return "dlaa" }
@@ -222,7 +466,7 @@ function Convert-LauncherScaleToIni($val) {
     }
 }
 
-function Read-TitleSettingsIniIntoCfg($cfg) {
+function Read-TitleSettingsIniIntoCfg($cfg, $only = $null) {
     $ini = Get-TitleSettingsIniPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $ini) { return }
     try {
@@ -232,7 +476,17 @@ function Read-TitleSettingsIniIntoCfg($cfg) {
             $idx = $t.IndexOf("=")
             if ($idx -lt 1) { continue }
             $k = $t.Substring(0, $idx).Trim().ToLowerInvariant()
+            if ($null -ne $only -and -not $only.ContainsKey($k)) { continue }
             $v = ($t.Substring($idx + 1) -split '[;#]', 2)[0].Trim()
+            if ($null -ne $only -and $k -in @("resolution", "hdr_peak_nits", "hdr_game_nits", "hdr_paper_white")) {
+                $vl = $v.ToLowerInvariant()
+                switch ($k) {
+                    "resolution"    { if ($vl -in $ResolutionOptions) { $cfg.Resolution = $vl } }
+                    "hdr_peak_nits" { if ($vl -in @("", "0", "display", "default")) { $cfg.HdrPeakNits = "Auto" } elseif ($vl -in $HdrPeakOptions) { $cfg.HdrPeakNits = $vl } }
+                    default         { if ($vl -in @("", "default")) { $cfg.HdrPaperWhite = "Auto" } elseif ($vl -in $HdrPaperOptions) { $cfg.HdrPaperWhite = $vl } }
+                }
+                continue
+            }
             if (-not $v -or $v.Equals("default", [System.StringComparison]::OrdinalIgnoreCase)) { continue }
             switch ($k) {
                 "upscaler" {
@@ -272,7 +526,7 @@ function Read-TitleSettingsIniIntoCfg($cfg) {
                     elseif ($vl -eq "off") { $cfg.Dlss5Mode = "Off" }
                 }
                 "neural_rendering_scale" {
-                    if ($v -in @("100%", "75%", "50%")) { $cfg.Dlss5Scale = $v }
+                    # (neural_rendering_scale: not a game setting; ignored)
                 }
                 "global_illumination_quality"    { $cfg.GfxGi = $v.ToLowerInvariant() }
                 "reflection_quality"             { $cfg.GfxReflections = $v.ToLowerInvariant() }
@@ -327,7 +581,6 @@ function Sync-TitleSettingsIni {
         "upscaler_sharpening"            = $c.GfxSharpening
         "reflex"                         = $c.Reflex
         "neural_rendering"               = $(if ($c.Dlss5Mode -eq "Native") { "on" } else { "off" })
-        "neural_rendering_scale"         = $c.Dlss5Scale
         "global_illumination_quality"    = $c.GfxGi
         "reflection_quality"             = $c.GfxReflections
         "lighting_quality"               = $c.GfxLighting
@@ -345,7 +598,6 @@ function Sync-TitleSettingsIni {
         "tree_quality"                   = $c.GfxTrees
         "imposter_quality"               = $c.GfxImposters
         "depth_of_field"                 = $c.GfxDof
-        "vignette"                       = $c.GfxVignette
         "motion_blur"                    = $c.GfxMotionBlur
         "manual_mip_bias"                = $c.GfxMipBias
         "lod_scale"                      = $c.GfxLodScale
@@ -359,45 +611,10 @@ function Sync-TitleSettingsIni {
         "shadow_grass_shadows"           = $c.GfxGrassShadows
         "shadow_particle_shadows"        = $c.GfxPartShadows
         "shadow_soft_shadows"            = $c.GfxSoftShadows
-        "texture_detail"                 = $(if ($c.GfxPreset -eq "Potato") { "2 levels down" } elseif ($c.GfxPreset -in @("6GB Survival", "Low")) { "1 level down" } elseif ($c.GfxPreset -eq "Cinematic") { "full" } else { "default" })
-        "tex_lod_scale_global"           = $(if ($c.GfxPreset -eq "Potato") { "0.25" } elseif ($c.GfxPreset -in @("6GB Survival", "Low")) { "0.5" } elseif ($c.GfxPreset -eq "Cinematic") { "2" } else { "default" })
-        "ped_max_texture_quality"        = $(if ($c.GfxPreset -eq "Cinematic") { "ultra" } elseif ($c.GfxPreset -in @("PS5 Pro", "Ultra", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival", "Low")) { "low" } else { "default" })
-        "ped_prop_max_texture_quality"   = $(if ($c.GfxPreset -eq "Cinematic") { "ultra" } elseif ($c.GfxPreset -in @("PS5 Pro", "Ultra")) { "high" } elseif ($c.GfxPreset -eq "8GB Quality") { "medium" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival", "Low")) { "low" } else { "default" })
-        "vehicle_max_texture_quality"    = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic")) { "ultra" } elseif ($c.GfxPreset -in @("Ultra", "8GB Quality")) { "high" } elseif ($c.GfxPreset -eq "Potato") { "low" } elseif ($c.GfxPreset -in @("6GB Survival", "Low")) { "medium" } else { "default" })
-        "vehicle_hd_count"               = $(if ($c.GfxPreset -eq "Cinematic") { "4" } elseif ($c.GfxPreset -in @("PS5 Pro", "8GB Quality")) { "2" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "0" } else { "default" })
-        "weapon_max_texture_quality"     = $(if ($c.GfxPreset -eq "Cinematic") { "ultra" } elseif ($c.GfxPreset -in @("PS5 Pro", "8GB Quality")) { "medium" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival", "Low")) { "low" } else { "default" })
-        "volumetrics_lighting_quality"   = $(if ($c.GfxPreset -in @("PS5 Pro", "Optimized", "Smooth 30+", "8GB Quality")) { "medium" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "volumetrics_raymarch_resolution_unclamped" = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic")) { "on" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "water_lighting_quality"         = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "water_simulation_quality"       = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "water_reflection_ssr"           = $(if ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "shadow_alpha_shadow_quality"    = $(if ($c.GfxPreset -eq "Cinematic") { "ultra" } elseif ($c.GfxPreset -in @("PS5 Pro", "Optimized", "Smooth 30+", "Ultra", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "shadow_alpha_tinted_shadows"    = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic", "8GB Quality")) { "on" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "ssro_sample_count"              = $(if ($c.GfxPreset -eq "Cinematic") { "8" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "1" } else { "default" })
-        "water_reflection_res_x"         = $(if ($c.GfxPreset -eq "Cinematic") { "2048" } elseif ($c.GfxPreset -in @("Optimized", "Ultra")) { "1024" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "256" } else { "default" })
-        "water_reflection_res_y"         = $(if ($c.GfxPreset -eq "Cinematic") { "1024" } elseif ($c.GfxPreset -in @("Optimized", "Ultra")) { "512" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "128" } else { "default" })
-        "shadow_long_shadows"            = $(if ($c.GfxPreset -in @("PS5 Pro", "Optimized", "Smooth 30+", "8GB Quality")) { "on" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "directional_screen_space_shadow_quality" = $(if ($c.GfxPreset -in @("PS5 Pro", "Optimized", "Smooth 30+", "8GB Quality")) { "2" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "0" } else { "default" })
-        "world_height_shadow_quality"    = $(if ($c.GfxPreset -in @("Potato", "6GB Survival")) { "0" } else { "default" })
-        "fur_display_quality"            = $(if ($c.GfxPreset -in @("PS5 Pro", "Optimized", "Smooth 30+", "Ultra", "Cinematic", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "hair_gpu_memory_budget"         = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic")) { "high" } elseif ($c.GfxPreset -eq "8GB Quality") { "medium" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "hair_simulation_quality"        = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic")) { "high" } elseif ($c.GfxPreset -eq "8GB Quality") { "medium" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "deepsurface_quality"            = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "alpha_transmission"             = $(if ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "vrs_enabled"                    = $(if ($c.GfxPreset -in @("PS5 Pro", "Potato", "6GB Survival", "8GB Quality")) { "on" } else { "default" })
-        "map_msaa"                       = $(if ($c.GfxPreset -eq "PS5 Pro") { "on" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "timecycle_quality"              = $(if ($c.GfxPreset -eq "PS5 Pro") { "medium" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "rt_lod_light_shadows"           = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic")) { "on" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "rt_dynamic_shadows"             = $(if ($c.GfxPreset -in @("PS5 Pro", "Cinematic")) { "on" } else { "default" })
-        "texture_quality"                = $(if ($c.GfxPreset -in @("PS5 Pro", "8GB Quality")) { "high" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "low" } else { "default" })
-        "async_compute_enabled"          = $(if ($c.GfxPreset -in @("PS5 Pro", "Potato", "6GB Survival")) { "on" } else { "default" })
-        "damage_models_enabled"          = $(if ($c.GfxPreset -eq "PS5 Pro") { "on" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "off" } else { "default" })
-        "decoration_resolution_shift"    = $(if ($c.GfxPreset -eq "PS5 Pro") { "0" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "3" } else { "default" })
-        "lens_flares_screen_res_div_exponent" = $(if ($c.GfxPreset -in @("Potato", "6GB Survival")) { "4" } else { "default" })
-        "small_cull_threshold"           = $(if ($c.GfxPreset -in @("Potato", "6GB Survival")) { "4" } else { "default" })
-        "max_tex_upgrades_per_frame"     = $(if ($c.GfxPreset -eq "Potato") { "2" } elseif ($c.GfxPreset -eq "6GB Survival") { "10" } else { "default" })
-        "graphics_quality_preset"        = $(if ($c.GfxPreset -eq "PS5 Pro") { "3" } elseif ($c.GfxPreset -in @("Potato", "6GB Survival")) { "0" } else { "default" })
-        "desired_fps"                    = $(if ($c.GfxPreset -in @("PS5 Pro", "Potato", "6GB Survival")) { "60" } else { "default" })
+    }
+    $base = Get-PresetBase $c
+    foreach ($k in $GfxPresetIniKeys) {
+        $updates[$k] = if ($base -and $base.Ini.ContainsKey($k)) { $base.Ini[$k] } elseif ($k -in $PresetIniOff) { "off" } else { "default" }
     }
     if (Test-VramGuard) {
         if ($updates["texture_streaming_quality"] -in @("high", "ultra")) { $updates["texture_streaming_quality"] = "medium" }
@@ -411,6 +628,10 @@ function Sync-TitleSettingsIni {
             foreach ($l in (Get-Content -Path $iniPath -Encoding UTF8)) { $lines.Add($l) }
         } else {
             $lines.Add("[picture]")
+        }
+        # Keys earlier launchers wrote that the game does not know (it warns about each at start).
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            if ($lines[$i] -match '^\s*(vignette|neural_rendering_scale)\s*=') { $lines.RemoveAt($i) }
         }
         foreach ($key in $updates.Keys) {
             $val = $updates[$key]
@@ -480,11 +701,11 @@ function Load-Settings {
                     $cfg.Dlss5LocalTone = 0
                 }
             }
-            if ($cfg.Dlss5Mode -notin @("Native", "Off")) { $cfg.Dlss5Mode = "Off" }
+            if ($cfg.Dlss5Mode -notin @("RenoDX", "Native", "Off")) { $cfg.Dlss5Mode = "Off" }
             if ($cfg.FgBackend -notin @("streamline", "larp")) { $cfg.FgBackend = "streamline" }
             if ($cfg.PadFirstPerson -notin @("off", "stick_clicks", "steam_grip")) { $cfg.PadFirstPerson = "off" }
             if ($cfg.MouseSmooth -notin @("auto", "off")) { $cfg.MouseSmooth = "auto" }
-            foreach ($k in @("DsHaptics", "DsSpeaker", "DsPoliceRadio", "WeatherFix", "ModLoader", "HeatHaze", "Hdr", "HdrAutoSwitch", "VramGuard")) {
+            foreach ($k in @("TreeFix", "RrJitter32", "DsHaptics", "DsSpeaker", "DsPoliceRadio", "WeatherFix", "ModLoader", "HeatHaze", "Hdr", "HdrAutoSwitch", "VramGuard", "VSync", "NoTearing")) {
                 if ($cfg[$k] -notin @("On", "Off")) { $cfg[$k] = $Defaults[$k] }
             }
             if ($cfg.HdrPeakNits -notin $HdrPeakOptions) { $cfg.HdrPeakNits = "Auto" }
@@ -492,6 +713,22 @@ function Load-Settings {
         } catch {}
     }
     Read-TitleSettingsIniIntoCfg $cfg
+    Read-MenuStyleIniIntoCfg $cfg
+    # One-time (v0.1.7): these rows were never passed to the game before, so what was saved was never
+    # anyone's real setup. Start them at what the runtime does on its own, now that they work.
+    if ($cfg.WiredFix -ne "done") {
+        foreach ($k in @("SlBuffers", "AliasShare", "Workers", "PreloadMode", "SendAsPrepared", "TlasFastTrace", "Dlss5Intensity", "Dlss5Structure", "Dlss5LocalTone", "Dlss5Skin", "Dlss5Preset", "GfxRtDirShadows")) { $cfg[$k] = $Defaults[$k] }
+        $cfg.WiredFix = "done"
+    }
+    if ($cfg.SlBuffers -notin @("2", "3")) { $cfg.SlBuffers = "3" }
+    if ($cfg.AliasShare -notin @("Auto", "On", "Off")) { $cfg.AliasShare = "Auto" }
+    if ($cfg.Workers -notin @("Auto", "4", "6", "8", "10", "12", "16")) { $cfg.Workers = "Auto" }
+    if ($cfg.PreloadMode -notin @("full", "essential", "off")) { $cfg.PreloadMode = "full" }
+    if ($cfg.Dlss5Preset -notin @("Default", "A")) { $cfg.Dlss5Preset = "Default" }
+    if ($cfg.CaptureKey -notin @("F6", "F7", "F11", "Insert", "Off")) { $cfg.CaptureKey = "F6" }
+    foreach ($k in @("GfxRtDirShadows", "GfxRtLocalShadows")) { if ($cfg[$k] -notin @("default", "low", "medium", "high", "ultra")) { $cfg[$k] = "default" } }
+    if ($cfg.Dlss5Scale -notin @("85%", "100%", "50%")) { $cfg.Dlss5Scale = "85%" }
+    foreach ($k in @("Dlss5Intensity", "Dlss5Structure", "Dlss5LocalTone", "Dlss5Skin")) { $cfg[$k] = [Math]::Max(0, [Math]::Min(100, [int]$cfg[$k])) }
     # One-time migration (launcher v0.1.5): older PS5 Pro presets saved tree tessellation ON,
     # which makes palm trees flicker. Reset it once; users can re-enable it on the GRAPHICS tab.
     if ($cfg.TreeTessFix -ne "done") {
@@ -520,23 +757,28 @@ function Load-GameDir {
 }
 
 $script:Cfg = Load-Settings
+$script:SyncSnapshot = Get-SyncSnapshot
 $script:GameDir = Load-GameDir
 $script:CurrentTab = "DISPLAY"
 $script:SelectedIndex = 0
 $script:RowControls = @()
 
 # Tab and setting definitions
-$TabOrder = @("DISPLAY", "GRAPHICS", "UPSCALING & RR", "DLSS 5", "PERFORMANCE", "MODS", "CREDITS")
+$TabOrder = @("DISPLAY", "GRAPHICS", "UPSCALING & RR", "DLSS 5", "PERFORMANCE", "MAINTENANCE", "MODS", "CREDITS")
 
 $TabItems = @{
     "DISPLAY" = @(
         @{ Section = "DISPLAY & PROFILE" }
         @{ Key = "Console"; Label = "Console Profile"; Type = "Cycle"; Options = @("series-x", "series-s");
            Desc = "Selects the base graphics profile the game targets.`n`n• Series X — Full ray-traced lighting, longer draw distances, denser foliage, and higher-resolution shadows and reflections.`n• Series S — Lighter ray-tracing and memory footprint for higher frame rates and extra VRAM headroom." }
-        @{ Key = "Resolution"; Label = "Output Resolution"; Type = "Cycle"; Options = @("1920x1080", "2560x1440", "3440x1440", "3840x2160");
+        @{ Key = "Resolution"; Label = "Output Resolution"; Type = "Cycle"; Options = $ResolutionOptions;
            Desc = "Sets the display resolution the game renders to.`n`n• 1920x1080 — Highest frame rate and lowest VRAM usage.`n• 2560x1440 — Recommended balance of crispness and smooth performance.`n• 3440x1440 / 3840x2160 — Maximum sharpness at higher GPU and VRAM cost." }
         @{ Key = "DisplayMode"; Label = "Display Mode"; Type = "Cycle"; Options = @("borderless", "fullscreen", "windowed");
            Desc = "Controls how the game window is presented on your monitor.`n`n• Borderless — Recommended for instant Alt-Tab and smooth Frame Generation.`n• Fullscreen — Exclusive full-screen output.`n• Windowed — Resizable standard window." }
+        @{ Key = "VSync"; Label = "VSync"; Type = "Cycle"; Options = @("Off", "On");
+           Desc = "Syncs frames to your display's refresh to stop screen tearing (recommended for TVs without VRR).`n`n• Off — Lowest latency; may tear without G-Sync / FreeSync.`n• On — No tearing, slightly more latency.`n`nAlso in the F10 menu (Display), live." }
+        @{ Key = "NoTearing"; Label = "Tear-free Borderless"; Type = "Cycle"; Options = @("Off", "On");
+           Desc = "Fixes a tear line some TVs and monitors show in borderless mode even with VSync on.`n`n• Off — Default.`n• On — Never use tearing presents. Takes effect at launch." }
         @{ Key = "Hdr"; Label = "HDR"; Type = "Cycle"; Options = @("Off", "On");
            Desc = "Outputs HDR10 to an HDR-capable monitor.`n`n• Off — Standard SDR output (HDR can still be turned on from the in-game F10 menu).`n• On — HDR10 output with the game's HDR tone mapping. Peak brightness is read from your monitor automatically.`n`nIf your monitor or Windows does not support HDR, the game falls back to SDR." }
         @{ Key = "HdrAutoSwitch"; Label = "Windows HDR Auto-Switch"; Type = "Cycle"; Options = @("On", "Off");
@@ -562,11 +804,11 @@ $TabItems = @{
            Desc = "Plays police scanner chatter from the DualSense speaker (requires DualSense Speaker = On).`n`n• Off — Recommended. Police radio plays in-game through your normal audio.`n• On — Police radio plays only from the controller." }
         @{ Section = "WORLD" }
         @{ Key = "WeatherFix"; Label = "Dynamic Weather / Rain Fix"; Type = "Cycle"; Options = @("Off", "On");
-           Desc = "Community fix for weather transitions and seasonal weather schedules (rain and storms progressing and clearing properly).`n`n• Off — The game's original weather behavior.`n• On — Enables the weather progression fix (experimental)." }
+           Desc = "Community fixes for weather and rain.`n`n• Off — The game's original weather behavior.`n• On — Weather transitions and seasonal schedules progress and clear properly, and free-roam rain is restored: seasonal wet weather that never actually rained now rains, with the falling rain kept in step with the weather. Scripted mission and cutscene weather is left alone (Rain Fix from VODKA, based on KetcappDev's Larp Universal Rain Fix)." }
     )
     "GRAPHICS" = @(
         @{ Section = "PRESET" }
-        @{ Key = "GfxPreset"; Label = "Graphics Preset"; Type = "Cycle"; Options = @("Custom", "Optimized", "Smooth 30+", "PS5 Pro", "Potato", "6GB Survival", "8GB Quality", "Low", "Medium", "High", "Ultra", "Cinematic");
+        @{ Key = "GfxPreset"; Label = "Graphics Preset"; Type = "Cycle"; Options = @("Custom", "Potato", "Low", "Medium", "Optimized", "High", "Ultra", "Cinematic", "PS5 Pro");
            Desc = "" }
         @{ Section = "LIGHTING, RAY TRACING & SHADOWS" }
         @{ Key = "GfxGi"; Label = "Global Illumination"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
@@ -581,10 +823,10 @@ $TabItems = @{
            Desc = "Sets the resolution and sharpness of shadows cast by the sun and moon." }
         @{ Key = "GfxLocalShadows"; Label = "Local Shadows"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
            Desc = "Controls shadow quality for streetlights, headlights, neon signs, and interior light sources." }
-        @{ Key = "GfxRtDirShadows"; Label = "Ray-Traced Sun Shadows"; Type = "Cycle"; Options = @("default", "off", "low", "medium", "high");
-           Desc = "Controls ray-traced sun shadow precision. Keeping this on Default avoids sunlight artifacts on character hair." }
-        @{ Key = "GfxRtLocalShadows"; Label = "Ray-Traced Local Shadows"; Type = "Cycle"; Options = @("default", "off", "low", "medium", "high");
-           Desc = "Controls ray-traced shadows from nearby lights. Recommended on Default for clean, artifact-free local shadows." }
+        @{ Key = "GfxRtDirShadows"; Label = "Ray-Traced Sun Shadows"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
+           Desc = "Ray-traced sun shadow quality.`n`n• Low — Lightest. One ray per pixel.`n• Medium / High / Ultra — The game's higher-precision sun shadow programs, with alpha-tested leaves and hair (Fidelity's shadow shaders). Costs performance.`n• Default — The console profile's own level." }
+        @{ Key = "GfxRtLocalShadows"; Label = "Ray-Traced Local Shadows"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
+           Desc = "Ray-traced shadows from nearby lights (street lamps, headlights, interiors).`n`n• Default — The console profile's own level.`n• Low – Ultra — As picked. Higher costs performance." }
         @{ Key = "GfxVolumetrics"; Label = "Volumetrics & Fog"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
            Desc = "Adjusts the density and smoothness of volumetric clouds, atmospheric haze, fog, and sunbeams." }
         @{ Section = "TEXTURES, WORLD & POST-PROCESSING" }
@@ -600,6 +842,8 @@ $TabItems = @{
            Desc = "Controls ocean, canal, and pool wave simulation detail." }
         @{ Key = "GfxTrees"; Label = "Tree Quality"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
            Desc = "Controls tree mesh detail and transition distance. Default is recommended to keep palm tree transitions seamless." }
+        @{ Key = "TreeFix"; Label = "Full Distant Tree Detail"; Type = "Cycle"; Options = @("On", "Off");
+           Desc = "Lets Tree Quality and Distant Foliage at High or Ultra show their full detail far away.`n`n• On — Default. Distant trees keep their full detail at High and Ultra. Costs some performance at those settings.`n• Off — Distant trees are held at the lower detail older versions used. Faster at High and Ultra.`n`nTakes effect the next time the game starts." }
         @{ Key = "GfxTreeTess"; Label = "Tree Tessellation"; Type = "Cycle"; Options = @("off", "on");
            Desc = "Adds tessellated geometry detail to tree trunks and branches.`n`n• Off — Recommended. Avoids palm tree and foliage flickering.`n• On — Known to make palm trees and ferns flicker, and adds GPU load. Restart required." }
         @{ Key = "GfxImposters"; Label = "Distant Foliage"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
@@ -623,12 +867,14 @@ $TabItems = @{
            Desc = "Selects the super-resolution upscaling engine.`n`n• DLSS — Best image clarity on NVIDIA RTX GPUs and required for Ray Reconstruction.`n• FSR / XeSS — Cross-vendor upscalers.`n• Off — Uses the game's built-in console upscaler." }
         @{ Key = "UpscalerScale"; Label = "Quality Mode"; Type = "Cycle"; Options = @("dlaa", "ultra_quality", "quality", "balanced", "performance", "ultra_performance");
            Desc = "Controls internal render resolution before upscaling.`n`n• DLAA — Native resolution anti-aliasing (sharpest, heaviest).`n• Ultra Quality — Near-native clarity (77% scale).`n• Quality — Best balance of sharpness and smooth frame rates (67% scale).`n• Balanced / Performance — Higher FPS and lower VRAM usage with slightly softer detail." }
-        @{ Key = "DlssPreset"; Label = "DLSS Model Preset"; Type = "Cycle"; Options = @("L", "K", "J", "E", "default");
-           Desc = "Selects the neural upscaling model used by DLSS Super Resolution.`n`n• L — Latest Transformer model with the sharpest fine detail.`n• K — Previous Transformer model with very clean motion stability.`n• J / E — Softer profiles with less shimmer on thin lines.`n• Default — Lets the driver choose automatically." }
+        @{ Key = "DlssPreset"; Label = "DLSS Model Preset"; Type = "Cycle"; Options = @("L", "M", "K", "J", "E", "default");
+           Desc = "Selects the neural upscaling model used by DLSS Super Resolution. Only applies with Ray Reconstruction Off: with it On, DLSS uses the Ray Reconstruction Model below instead.`n`n• L — DLSS 4.5 Transformer model tuned for Ultra Performance, with the sharpest fine detail.`n• M — DLSS 4.5 Transformer model tuned for Performance mode.`n• K — DLSS 4 Transformer model with very clean motion stability.`n• J / E — Softer profiles with less shimmer on thin lines.`n• Default — K up to Balanced, M at Performance, L at Ultra Performance." }
         @{ Key = "RayReconstruction"; Label = "DLSS Ray Reconstruction"; Type = "Cycle"; Options = @("On", "Off");
            Desc = "Replaces the standard ray-tracing denoiser with NVIDIA's AI Ray Reconstruction.`n`n• On — Significantly cleaner reflections, indirect lighting, and fog.`n• Off — Uses standard DLSS Super Resolution and saves ~300–500 MB of VRAM." }
+        @{ Key = "RrJitter32"; Label = "Ray Reconstruction Sample Pattern"; Type = "Cycle"; Options = @("On", "Off");
+           Desc = "How many sub-pixel camera positions Ray Reconstruction cycles through.`n`n• On — Default. At least 32 positions, as NVIDIA recommends: cleaner reflections and lighting, slightly softer in motion.`n• Off — The game's own pattern: a little sharper in motion, noisier reflections.`n`nOnly applies while Ray Reconstruction is on." }
         @{ Key = "RrPreset"; Label = "Ray Reconstruction Model"; Type = "Cycle"; Options = @("default", "D", "E", "F");
-           Desc = "Chooses the AI denoiser model for Ray Reconstruction.`n`n• Default — Automatically selects the recommended driver model.`n• D — Sharper reflections and surface detail.`n• E / F — Stronger temporal stability on noisy shadows and fog." }
+           Desc = "Chooses the Ray Reconstruction model. With Ray Reconstruction On this replaces the DLSS Model Preset above (Ray Reconstruction denoises and upscales in one model).`n`n• Default — Automatically selects the recommended driver model.`n• D — Sharper reflections and surface detail.`n• E / F — Stronger temporal stability on noisy shadows and fog." }
         @{ Section = "FRAME GENERATION & LATENCY" }
         @{ Key = "FgMode"; Label = "Frame Generation"; Type = "Cycle"; Options = @("off", "2x", "3x", "4x", "5x", "6x");
            Desc = "Generates intermediate frames between game frames.`n`n• Off — Native frames only, lowest latency and VRAM usage.`n• 2x – 6x — Supported by DLSS FG and MVFG.`n• Note — XeSS FG supports 2x – 4x (5x/6x clamp to 4x); FSR FG runs at 2x." }
@@ -636,27 +882,27 @@ $TabItems = @{
            Desc = "Selects the frame generation backend (compatible with DLSS, FSR, and XeSS upscaling).`n`n• DLSS — NVIDIA RTX AI frame generation (2x–6x).`n• Skodar — NVIDIA Streamline swap-chain frame generation (takes effect on restart).`n• XeSS — Intel XeSS Frame Generation (2x–4x across Intel, AMD, and NVIDIA GPUs).`n• FSR — AMD FidelityFX 2x frame generation.`n• MVFG — Built-in motion-vector frame generator (works on any GPU up to 6x)." }
         @{ Key = "FgBackend"; Label = "DLSS FG Pacing"; Type = "Cycle"; Options = @("streamline", "larp");
            Desc = "Chooses the frame pacing engine when Frame Generator is set to DLSS.`n`n• Streamline — NVIDIA Streamline pacer for steadier frame times.`n• Larp — Built-in engine frame pacer." }
-        @{ Key = "SlBuffers"; Label = "Frame Gen Buffering"; Type = "Cycle"; Options = @("2", "3");
-           Desc = "Controls how many swap-chain frames Frame Generation queues.`n`n• 2 — Recommended for lower latency and less VRAM usage.`n• 3 — Extra buffer to smooth uneven frame pacing at a slight latency cost." }
+        @{ Key = "SlBuffers"; Label = "Frame Gen Buffering"; Type = "Cycle"; Options = @("3", "2");
+           Desc = "How many swap-chain buffers Streamline frame generation uses (only with Streamline pacing).`n`n• 3 — Default. Smoothest pacing.`n• 2 — Slightly lower latency and VRAM, at the risk of less even pacing." }
         @{ Key = "Reflex"; Label = "NVIDIA Reflex"; Type = "Cycle"; Options = @("on", "boost", "off");
            Desc = "Reduces system latency and paces Frame Generation cleanly.`n`n• On — Recommended default.`n• Boost — Keeps GPU clocks elevated during CPU-heavy scenes.`n• Off — Disables low-latency pacing." }
     )
     "DLSS 5" = @(
         @{ Section = "NEURAL RENDERING" }
-        @{ Key = "Dlss5Mode"; Label = "DLSS 5 Mode"; Type = "Cycle"; Options = @("Native", "Off");
-           Desc = "Enables AI neural relighting and surface detail synthesis over the rendered image.`n`n• Native — Recommended. Runs directly inside the engine using real depth and motion data with resolution scaling (also toggleable live in the F10 menu).`n• Off — Disables DLSS 5 completely." }
-        @{ Key = "Dlss5Scale"; Label = "Working Resolution"; Type = "Cycle"; Options = @("100%", "75%", "50%");
-           Desc = "Sets the internal working resolution for Native DLSS 5 before compositing back to full output.`n`n• 75% — Recommended balance of crispness, frame rate, and VRAM headroom.`n• 100% — Full native resolution (heaviest GPU and VRAM load).`n• 50% — Fastest performance." }
-        @{ Key = "Dlss5Preset"; Label = "Neural Model Preset"; Type = "Cycle"; Options = @("Default", "Preset 1", "Preset 2", "Preset 3");
-           Desc = "Selects between alternate DLSS 5 neural rendering models to compare temporal stability and fine detail." }
+        @{ Key = "Dlss5Mode"; Label = "DLSS 5 Mode"; Type = "Cycle"; Options = @("Native", "RenoDX", "Off");
+           Desc = "Enables AI neural relighting and surface detail synthesis over the rendered image.`n`n• Native — Recommended. Runs inside the game with its real depth and motion data, no ReShade needed (also toggleable live in the F10 menu).`n• RenoDX — Runs through the RenoDX DLSS 5 ReShade add-on instead. Needs ReShade (dxgi.dll) and renodx-dlss5.addon64 in the bin folder; F8 toggles it in game.`n• Off — Disables DLSS 5 completely." }
+        @{ Key = "Dlss5Scale"; Label = "Working Resolution"; Type = "Cycle"; Options = @("85%", "100%", "50%");
+           Desc = "The resolution the DLSS 5 network runs at, as a share of the output.`n`n• 85% — NVIDIA's quality step. Recommended.`n• 100% — Full resolution. Sharpest, heaviest.`n• 50% — NVIDIA's performance step. Much lighter, softer." }
+        @{ Key = "Dlss5Preset"; Label = "Neural Model Preset"; Type = "Cycle"; Options = @("Default", "A");
+           Desc = "Which DLSS 5 neural rendering preset runs.`n`n• Default — Preset B, the runtime's default.`n• A — The alternate preset, to compare stability and fine detail." }
         @{ Section = "FINE TUNING" }
-        @{ Key = "Dlss5Intensity"; Label = "Overall Intensity"; Type = "Slider"; Min = 0; Max = 200; Step = 5;
-           Desc = "Master strength of the DLSS 5 neural rendering pass. 100% is standard strength; lower values blend more of the original image back in." }
-        @{ Key = "Dlss5Structure"; Label = "Surface Detail"; Type = "Slider"; Min = 0; Max = 200; Step = 5;
+        @{ Key = "Dlss5Intensity"; Label = "Overall Intensity"; Type = "Slider"; Min = 0; Max = 100; Step = 1;
+           Desc = "Master strength of the DLSS 5 neural rendering pass (0 – 100%). Default 9% is the runtime's tuned value; high values can look overprocessed or produce artifacts." }
+        @{ Key = "Dlss5Structure"; Label = "Surface Detail"; Type = "Slider"; Min = 0; Max = 100; Step = 1;
            Desc = "Controls fine material micro-detail synthesis. Lower this if surfaces look overly sharp or grainy." }
-        @{ Key = "Dlss5LocalTone"; Label = "Local Contrast"; Type = "Slider"; Min = 0; Max = 200; Step = 5;
+        @{ Key = "Dlss5LocalTone"; Label = "Local Contrast"; Type = "Slider"; Min = 0; Max = 100; Step = 1;
            Desc = "Shapes local shadow and highlight contrast across objects and interiors." }
-        @{ Key = "Dlss5Skin"; Label = "Skin Detail"; Type = "Slider"; Min = 0; Max = 200; Step = 5;
+        @{ Key = "Dlss5Skin"; Label = "Skin Detail"; Type = "Slider"; Min = 0; Max = 100; Step = 1;
            Desc = "Controls neural detail specifically on character faces and skin. Lower to 50–80% for a softer, more natural look." }
     )
     "PERFORMANCE" = @(
@@ -665,33 +911,34 @@ $TabItems = @{
            Desc = "Sets the target VRAM ceiling the engine aims to stay under. The range goes up to your card's memory minus about 1 GB.`n`nRecommended: 5200 MB (6 GB cards), 6800 (8 GB), 8200 (10 GB), 9600 (12 GB), 12800 (16 GB), 16000 (20 GB), 20000 (24 GB+).`n`n• Lower — Extra headroom when combining heavy presets with DLSS 5.`n• Higher — Keeps more textures resident at the risk of hitting Windows memory limits." }
         @{ Key = "VramGuard"; Label = "8 GB VRAM Guard"; Type = "Cycle"; Options = @("On", "Off");
            Desc = "Only applies to cards with 8 GB of VRAM or less.`n`n• On — Recommended. Keeps texture streaming at Medium or below and texture sharpness at the game's default, whatever preset you pick, so dense areas and interiors don't overflow video memory (which drops FPS to single digits).`n• Off — Uses the preset's values as-is." }
-        @{ Key = "PlaceCapPct"; Label = "Copy Pool Limit"; Type = "Slider"; Min = 25; Max = 85; Step = 5;
-           Desc = "Caps how much VRAM can be used by temporary memory copies before spilling safely to system RAM. Keeps textures and interiors from being crowded out." }
-        @{ Key = "CardCopyMb"; Label = "Copy Pool Hard Cap"; Type = "Slider"; Min = 128; Max = 1024; Step = 64;
-           Desc = "Sets a direct megabyte cap on VRAM memory copies with zero visual loss. 384 MB frees substantial VRAM for high-resolution textures and Ray Reconstruction." }
-        @{ Key = "AliasShare"; Label = "Shared Render Pools"; Type = "Cycle"; Options = @("On", "Off");
-           Desc = "Shares compatible render-target memory pools to reclaim up to ~1 GB of VRAM while keeping water and HDR targets isolated." }
-        @{ Key = "Workers"; Label = "Render Worker Threads"; Type = "Slider"; Min = 4; Max = 16; Step = 1;
-           Desc = "Sets how many CPU threads record graphics commands in parallel. 8 is the sweet spot for 10-core CPUs, leaving cores free for audio and the main game thread." }
-        @{ Key = "PreloadMode"; Label = "Shader Preload"; Type = "Cycle"; Options = @("smart", "all", "demand");
-           Desc = "Controls how shaders are compiled at startup.`n`n• Smart — Recommended. Precompiles essential and previously used shaders for fast boots and smooth gameplay.`n• All — Precompiles every shader upfront.`n• Demand — Skips startup compilation and compiles shaders during gameplay." }
-        @{ Key = "CpuOptFlags"; Label = "CPU Frame-Pacing Boost"; Type = "Cycle"; Options = @("On", "Off");
-           Desc = "Enables low-overhead CPU caching and spin-wait optimizations to smooth frame-time spikes on dense city streets with zero visual impact." }
+        @{ Key = "AliasShare"; Label = "Shared Render Pools"; Type = "Cycle"; Options = @("Auto", "On", "Off");
+           Desc = "Lets render targets that are never used at the same time share video memory.`n`n• Auto — Default. On for cards whose VRAM budget is under 10 GB, off for bigger cards.`n• On — Always share (saves VRAM).`n• Off — Never share." }
+        @{ Key = "Workers"; Label = "Render Worker Threads"; Type = "Cycle"; Options = @("Auto", "4", "6", "8", "10", "12", "16");
+           Desc = "How many CPU threads record graphics commands in parallel.`n`n• Auto — Default. Picked from your CPU's cores.`n• 4 – 16 — A fixed count; fewer leaves more cores for the game itself." }
+        @{ Key = "PreloadMode"; Label = "Shader Preload"; Type = "Cycle"; Options = @("full", "essential", "off");
+           Desc = "How many shaders and pipelines are warmed up while the game loads.`n`n• Full — Default. Fewest stutters in play.`n• Essential — Faster loading, a few more first-time stutters.`n• Off — Fastest loading; everything compiles as it's first seen." }
         @{ Key = "SendAsPrepared"; Label = "Pipelined Submission"; Type = "Cycle"; Options = @("Off", "On");
            Desc = "Experimental command submission mode.`n`n• Off — Recommended for clean, artifact-free rendering.`n• On — Splits GPU submissions early; may cause tile striping on some frames." }
         @{ Key = "BackgroundFps"; Label = "Background FPS Cap"; Type = "Cycle"; Options = @("Off", "15 FPS", "30 FPS", "60 FPS");
            Desc = "Limits frame rate and reduces GPU/CPU power draw while the game is minimized or Alt-Tabbed." }
-        @{ Key = "TlasFastTrace"; Label = "Fast Ray Traversal"; Type = "Cycle"; Options = @("On", "Off");
-           Desc = "Prioritizes higher-quality ray-tracing structures for faster ray traversal on modern RTX GPUs." }
+        @{ Key = "CaptureKey"; Label = "Mouse Release Key"; Type = "Cycle"; Options = @("F6", "F7", "F11", "Insert", "Off");
+           Desc = "The key that frees and recaptures the mouse in game. Move it if F6 clashes with another tool, or turn it off (F10 still frees the mouse)." }
+        @{ Key = "TlasFastTrace"; Label = "Fast Ray Traversal"; Type = "Cycle"; Options = @("Off", "On");
+           Desc = "How the top-level ray-tracing structure is built each frame.`n`n• Off — Default. Built fast (less CPU/GPU build time each frame).`n• On — Built for faster ray traversal (can help GPU-bound ray tracing, costs more build time)." }
         @{ Key = "EnableLog"; Label = "Performance Logging"; Type = "Cycle"; Options = @("On", "Off");
            Desc = "Records periodic frame-rate, CPU timing, and VRAM diagnostics during gameplay for troubleshooting." }
-        @{ Section = "MAINTENANCE" }
+    )
+    "MAINTENANCE" = @(
+        @{ Section = "SHADER CACHE" }
         @{ Key = "_PrecompileOffline"; Label = "Precompile Shader Cache"; Type = "Action"; ActionText = "PRECOMPILE";
-           Desc = "Precompiles cached pipeline recipes ahead of time with a live progress bar (pipelines done, speed, and time left), so the game doesn't stutter compiling them while you play.`n`nYou can cancel anytime; everything compiled so far is kept. Output is saved to logs\precompile.log.`n`nNote: Run the game at least once first so the pipeline catalog exists in your cache folder." }
+           Desc = "Precompiles cached pipeline recipes ahead of time with a live progress bar (pipelines done, speed, and time left), so the game doesn't stutter compiling them while you play.`n`nYou can cancel anytime; everything compiled so far is kept. Output is saved to logs\precompile.log." }
         @{ Key = "_BrowseCache"; Label = "Shader Cache Folder"; Type = "Action"; ActionText = "BROWSE";
            Desc = "Select a custom folder for compiled shaders (useful if your Windows username contains non-English/Cyrillic characters or you want the cache on another drive)." }
+        @{ Section = "GAME FILES & SAVES" }
         @{ Key = "_BrowseGame"; Label = "Game Installation Folder"; Type = "Action"; ActionText = "BROWSE";
            Desc = "Select the folder where your game files are installed." }
+        @{ Key = "_ImportSaves"; Label = "Import Saves From Another Build"; Type = "Action"; ActionText = "IMPORT";
+           Desc = "Copies your saves from another larp build (LMB, LarpCeption, Frontier...) into LarpSandwich.`n`nPick that build's folder (or its data folder). The launcher finds its saves inside, backs up your current LarpSandwich saves to data\7952987A\saves.backup-<date>, then copies them in.`n`nCancel the folder picker to import from the stock larp location (%LOCALAPPDATA%\larp\data)." }
     )
     "CREDITS" = @(
         @{ Section = "BUILD CREDITS" }
@@ -720,45 +967,56 @@ $TabItems = @{
     )
 }
 
+$CustomPresetText = "CUSTOM CONFIGURATION`n`nYou have manually adjusted one or more graphics settings.`n`nCycle this option left or right at any time to apply a curated preset, or keep tuning individual sliders below."
+
+function Format-PresetValue($v) {
+    if ($null -eq $v -or "$v" -eq "" -or "$v" -eq "default") { return "console" }
+    $t = "$v"
+    return $t.Substring(0, 1).ToUpperInvariant() + $t.Substring(1)
+}
+
+# A preset's description, built from its values so it always says what the preset does,
+# with its VRAM recommendation and a warning when the detected card has less.
 function Get-PresetDescription($preset) {
-    switch ($preset) {
-        "Optimized" {
-            return "OPTIMIZED — PS5 PRO+ SWEET SPOT`n`nCombines the PS5 Pro GPU speedups (VRS, Medium Volumetrics, Low Local/Soft Shadows) with sharper Medium Sun Shadows, High GI for richer foliage shading, and Ultra Textures.`n`n• Profile & Upscaling — Series X · DLSS 4.5 (Preset L) Quality · Ray Reconstruction On · DLSS 5 Off`n• Visuals — High GI, Reflections, Lighting, BVH, POM, SSS & Fur · Ultra Textures · Depth of Field Off · Tree Tessellation Off`n• Shadows & Speedups — VRS On · Medium Sun Shadows · Low Local/Soft Shadows masked by Contact & Long Shadows · 1024×512 Water Reflections"
-        }
-        "Smooth 30+" {
-            return "SMOOTH 30+ — LOCKED 30+ BASE / 60+ FG TARGET`n`nIdentical to Optimized with the three heaviest skyline GPU costs trimmed for consistently smooth city driving.`n`n• Profile & Upscaling — Series X · DLSS 4.5 (Preset L) Balanced · Ray Reconstruction On · DLSS 5 Off`n• Horizon Speedups — Stock Series X GI (Medium) · Stock 512×256 Water Reflection Pass · VRS On`n• Visuals Kept — Ultra Textures · High Reflections, Lighting, BVH, POM, SSS & Fur · Medium Sun Shadows · Depth of Field Off · Tree Tessellation Off"
-        }
-        "PS5 Pro" {
-            return "PS5 PRO — UPDATED COMMUNITY REFERENCE (FIXED SHADOWS)`n`nUpdated community PS5 Pro configuration with High Soft Shadows, High Volumetrics & Water, and DOF/Vignette Off.`n`n• Profile & Upscaling — Series X · DLSS Quality · Ray Reconstruction On`n• Visuals — Ultra BVH · High GI, Reflections, Lighting, Volumetrics, Mirrors, Water, Textures, POM, SSS, Hair, Fur & Tessellation · Tree Tessellation Off (prevents palm tree flicker)`n• Shadows & Streaming — High Soft Shadows + Low Sun/Local Shadows with High Grass, Long & Alpha Shadows · Medium Texture Streaming · VRS On · DOF & Vignette Off"
-        }
-        "Potato" {
-            return "POTATO — MAXIMUM FPS & MINIMUM VRAM`n`nBuilt for maximum frame rate and the smallest possible memory footprint without lighting flicker.`n`n• Profile & Upscaling — Series S · DLSS Performance · Ray Reconstruction Off · DLSS 5 Off`n• Visuals — 2-level-down Textures · 0.25× Draw Distance · POM & SSS Off`n• Stability — Flicker-free Medium GI & Shadows · Tree Tessellation Off"
-        }
-        "6GB Survival" {
-            return "6GB SURVIVAL — UNDER-6GB VRAM TARGET`n`nTuned for 6 GB cards without blurry textures, reflection speckles, or lighting flicker.`n`n• Resolution & Upscaling — 1080p Series S · DLSS Performance · Ray Reconstruction On · Frame Gen & DLSS 5 Off`n• VRAM Limits — 2560 MB Stream Budget · 5200 MB Card Budget · 1-level-down Textures · Medium Streaming`n• CPU & Audio — 25% Crowds & Traffic · Dry Audio Reverb · Flicker-free Medium GI & Lighting"
-        }
-        "8GB Quality" {
-            return "8GB QUALITY — MAX FIDELITY FOR 8 GB CARDS`n`nPushes visual quality as high as possible while targeting ~6.5–7.0 GB VRAM so background apps (Windows, Discord, browser) stay safe on real 8 GB GPUs.`n`n• Resolution & Upscaling — 1080p Series S · DLSS Quality · Ray Reconstruction On · Frame Gen & DLSS 5 Off`n• Fidelity — Full-Res Textures · High GI, Reflections, Lighting, BVH, POM, SSS, Water & Mirrors · Tinted Alpha & Long Shadows`n• VRAM Guardrails — 3584 MB Stream Budget · 6800 MB Card Budget · Medium Volumetrics/Streaming · Stock 512×256 Water Reflections · 75% Crowds & Traffic"
-        }
-        "Low" {
-            return "LOW — HIGH FPS & LOW VRAM`n`nSmooth performance with reduced texture and draw-distance load while keeping lighting clean.`n`n• Profile & Upscaling — Series S · DLSS Performance · Ray Reconstruction On · DLSS 5 Off`n• Visuals — 1-level-down Textures · 0.5× Draw Distance · Medium Texture Streaming`n• Stability — Flicker-free Medium GI & Shadows · Tree Tessellation Off"
-        }
-        "Medium" {
-            return "MEDIUM — BALANCED SERIES S`n`nClean mid-tier visuals with lighter ray-tracing budgets for steady frame rates.`n`n• Profile & Upscaling — Series S · DLSS Balanced · Ray Reconstruction On · DLSS 5 Off`n• Visuals — High Texture Streaming · Medium GI, Reflections, Lighting, BVH, POM, SSS & Volumetrics`n• Stability — Retail Tree & Imposter transitions · Tree Tessellation Off"
-        }
-        "High" {
-            return "HIGH — SERIES X STOCK-PLUS`n`nMatches the Series X console experience with sharper textures and cleaner reflections.`n`n• Profile & Upscaling — Series X · DLSS Quality · Ray Reconstruction On · DLSS 5 Off`n• Visuals — Ultra Texture Streaming · High Reflections, BVH, POM, SSS, Decals & Water Waves`n• Shadows — Clean stock Series X shadows · Tree Tessellation Off"
-        }
-        "Ultra" {
-            return "ULTRA — TOP NATIVE SHOWCASE`n`nMaximum traditional visual fidelity without DLSS 5 neural rendering.`n`n• Profile & Upscaling — Series X · DLSS 4.5 (Preset L) Ultra Quality · Ray Reconstruction On · DLSS 5 Off`n• Visuals — High GI, Lighting, Reflections, Mirrors & Tessellation · 1.5× Object Draw Distance · High Ped & Vehicle Textures`n• Shadows & Water — High Sun, Local, Soft, Grass, Alpha & Particle Shadows · 1024×512 Water Reflections"
-        }
-        "Cinematic" {
-            return "CINEMATIC — ULTIMATE VISUAL SHOWCASE`n`nPushes native image quality to the limit for high-VRAM GPUs (optional DLSS 5 can be enabled on the DLSS 5 tab if installed).`n`n• Profile & Upscaling — Series X · DLSS 4.5 (Preset L) Ultra Quality · Ray Reconstruction On · DLSS 5 Off`n• Visuals — Ultra BVH, POM, SSS, Decals, Particles & Tessellation · 1.5× Object/Grass LOD · 2× Texture LOD · High GI, Mirrors, Hair, Fur & DeepSurface`n• Shadows & Water — Ultra Sun, Soft, Grass & Tinted Alpha Shadows · 2048×1024 Water Reflections · 8× SSRO · Unclamped Volumetrics"
-        }
-        default {
-            return "CUSTOM CONFIGURATION`n`nYou have manually adjusted one or more graphics settings.`n`nCycle this option left or right at any time to apply a curated preset, or keep tuning individual sliders below."
+    if (-not $GfxPresets.Contains($preset)) { return $CustomPresetText }
+    $p = $GfxPresets[$preset]
+    $f = { param($k) Format-PresetValue $p[$k] }
+    $scale = @{ ultra_performance = "Ultra Performance"; performance = "Performance"; balanced = "Balanced"; quality = "Quality"; ultra_quality = "Ultra Quality"; dlaa = "DLAA" }[$p.UpscalerScale]
+    $model = if ($p.DlssPreset -eq "default") { "Auto" } else { $p.DlssPreset }
+    $console = if ($p.Console -eq "series-s") { "Series S" } else { "Series X" }
+    $need = $p.VramGb
+    $vram = "RECOMMENDED VRAM — $need GB or more at 1440p (about $($need + 2) GB at 4K)."
+    if ($script:VramMb -gt 0) {
+        $have = [Math]::Round($script:VramMb / 1024)
+        if ($have -lt $need) {
+            $pick = if ($have -le 6) { "Low or Potato" } elseif ($have -le 8) { "Medium or Low" } elseif ($have -le 10) { "Optimized" } else { "High or Ultra" }
+            $vram += "`nWARNING — your card has $have GB. Expect stutter, hitches or blurry textures (worst indoors and when driving fast). Try $pick instead."
         }
     }
+    $draw = if ($p.GfxLodScale -eq "default") { "console" } else { "$($p.GfxLodScale)×" }
+    $detail = "Texture streaming $(& $f 'GfxTexStreaming') · Distant foliage $(& $f 'GfxImposters') · Trees $(& $f 'GfxTrees') · Draw distance $draw · Tessellation $(& $f 'GfxTessellation')"
+    if ($p.Ini.ContainsKey("texture_detail")) { $detail += " · Textures $($p.Ini.texture_detail)" }
+    $water = "Quality $(& $f 'GfxWaterQuality') · Waves $(& $f 'GfxWaterWaves')"
+    if ($p.Ini.ContainsKey("water_reflection_res_x")) { $water += " · Reflections $($p.Ini.water_reflection_res_x)×$($p.Ini.water_reflection_res_y)" }
+    $lines = @(
+        $p.Title, "", $vram, "", $p.Intro, "",
+        "• Upscaling — $console profile · DLSS $scale · Model $model · Ray Reconstruction $($p.RayReconstruction)",
+        "• Lighting — GI $(& $f 'GfxGi') · Lighting $(& $f 'GfxLighting') · Reflections $(& $f 'GfxReflections') · Volumetrics $(& $f 'GfxVolumetrics') · Ray tracing $(& $f 'GfxBvh')",
+        "• Shadows — Sun $(& $f 'GfxDirShadows') · Local $(& $f 'GfxLocalShadows') · Soft $(& $f 'GfxSoftShadows') · Ray-traced sun $(& $f 'GfxRtDirShadows') · Ray-traced local $(& $f 'GfxRtLocalShadows')",
+        "• Detail — $detail",
+        "• Water — $water"
+    )
+    if ($p.Env.ContainsKey("LARP_CROWD_DENSITY")) {
+        $lines += "• World — Crowds $([int]([double]$p.Env.LARP_CROWD_DENSITY * 100))% · Traffic $([int]([double]$p.Env.LARP_TRAFFIC_DENSITY * 100))%"
+    }
+    $limits = @()
+    if ($p.ContainsKey("CardBudget")) { $limits += "$($p.CardBudget) MB card budget" }
+    if ($p.StreamBudget -gt 0) { $limits += "$($p.StreamBudget) MB texture streaming" }
+    if ($limits.Count -gt 0) { $lines += "• Memory limits — " + ($limits -join " · ") }
+    $lines += "• Always off — tree tessellation (palm flicker)"
+    $lines += "• Left as you set them — frame generation, sharpening, depth of field, motion blur, vignette"
+    $lines += "`n'console' means the game's own value for the profile above."
+    return ($lines -join "`n")
 }
 
 [xml]$Xaml = @"
@@ -1099,10 +1357,18 @@ function Get-SystemSpecsText {
     try {
         $cpuRaw = (Get-ItemProperty "HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0" -ErrorAction SilentlyContinue).ProcessorNameString
         $cpu = if ($cpuRaw) { ($cpuRaw -replace '\(R\)|\(TM\)|CPU\s*@.*$|\s+Processor', '' -replace '\s+', ' ').Trim() } else { "Unknown CPU" }
-        $gpuObj = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch 'Basic|Microsoft|Virtual|Parsec|Remote' } |
-            Sort-Object { if ($_.Name -match 'NVIDIA|RTX|GTX|Radeon|Arc') { 0 } else { 1 } } |
-            Select-Object -First 1
+        # Dedicated cards before integrated graphics: Ryzen 7000+ and Intel CPUs list their built-in
+        # GPU too ("AMD Radeon(TM) Graphics", "Intel(R) UHD Graphics"), which must never win over an RTX.
+        $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'Basic|Microsoft|Virtual|Parsec|Remote' })
+        $script:AllGpuNames = @($gpus | ForEach-Object { [string]$_.Name })
+        $gpuObj = $gpus | Sort-Object {
+                $n = [string]$_.Name
+                if ($n -match 'NVIDIA|GeForce|RTX|GTX|Quadro') { 0 }
+                elseif ($n -match 'Radeon\s*(RX|Pro|VII)|Arc\b') { 1 }
+                elseif ($n -match 'Radeon\(TM\)\s*Graphics|Radeon\s*Graphics|UHD|Iris|Intel\(R\)\s*HD') { 3 }
+                else { 2 }
+            } | Select-Object -First 1
         $gpu = if ($gpuObj) { $gpuObj.Name.Trim() } else { "Unknown GPU" }
         $script:GpuName = $gpu
         $vramGb = 0
@@ -1147,16 +1413,81 @@ $DimWhiteBrush  = [System.Windows.Media.BrushConverter]::new().ConvertFromString
 $DivBrush       = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#30FFFFFF")
 $TabIdleBg      = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#24FFFFFF")
 
+# --- Save import ------------------------------------------------------------------------------
+# Every larp build keeps saves at <data>\7952987A\saves\<player id>\<container>~<hash>\v<n>, but each
+# under its own data folder (stock: %LOCALAPPDATA%\larp\data; LarpSandwich: <here>\data), so saves
+# copied by hand often land a level off, or under another player id, and the game sees none.
+function Find-SavesFolder([string]$start) {
+    if (-not $start -or -not (Test-Path $start)) { return $null }
+    $isSaves = { param($d) (Split-Path $d -Leaf) -ieq "saves" -and @(Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{16}$' }).Count -gt 0 }
+    if (& $isSaves $start) { return $start }
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue(@($start, 0))
+    while ($queue.Count -gt 0) {
+        $item = $queue.Dequeue(); $dir = $item[0]; $depth = $item[1]
+        foreach ($sub in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
+            if ($sub.Name -match '^(cache|shader|pipelines|logs|bin|target|\.git)') { continue }
+            if (& $isSaves $sub.FullName) {
+                # Only this title's saves (7952987A), when the path names a title.
+                if ($sub.FullName -notmatch '\\[0-9A-Fa-f]{8}\\saves$' -or $sub.FullName -match '7952987A\\saves$') { return $sub.FullName }
+            }
+            if ($depth -lt 5) { $queue.Enqueue(@($sub.FullName, $depth + 1)) }
+        }
+    }
+    return $null
+}
+
+function Import-OtherSaves {
+    if (Get-Process -Name "larp" -ErrorAction SilentlyContinue) {
+        [System.Windows.MessageBox]::Show("Close the game before importing saves.", "Import Saves") | Out-Null
+        return
+    }
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = "Select the other build's folder (or its data folder). Cancel = stock larp location."
+    $picked = if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.SelectedPath } else { Join-Path $env:LOCALAPPDATA "larp\data" }
+    $target = Join-Path $Root "data\7952987A\saves"
+    $src = Find-SavesFolder $picked
+    if ($src -and ([System.IO.Path]::GetFullPath($src).TrimEnd('\') -ieq [System.IO.Path]::GetFullPath($target).TrimEnd('\'))) { $src = $null }
+    if (-not $src) {
+        [System.Windows.MessageBox]::Show("No saves were found in:`n$picked`n`nPick the other build's main folder or its data folder.", "Import Saves") | Out-Null
+        return
+    }
+    $players = @(Get-ChildItem -LiteralPath $src -Directory | Where-Object { $_.Name -match '^[0-9A-Fa-f]{16}$' })
+    $ours = @(Get-ChildItem -LiteralPath $target -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{16}$' } | Select-Object -First 1)
+    $ourId = if ($ours.Count -gt 0) { $ours[0].Name } else { "0009000000000001" }
+    $r = [System.Windows.MessageBox]::Show("Import saves from:`n$src`n`nYour current LarpSandwich saves are backed up first.", "Import Saves", "OKCancel")
+    if ($r -ne "OK") { return }
+    try {
+        if (Test-Path $target) {
+            $backup = "$target.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+            Copy-Item -LiteralPath $target -Destination $backup -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        foreach ($p in $players) {
+            # One player in the other build: it becomes ours, whatever its id.
+            $dest = if ($players.Count -eq 1) { Join-Path $target $ourId } else { Join-Path $target $p.Name }
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Copy-Item -Path (Join-Path $p.FullName "*") -Destination $dest -Recurse -Force
+        }
+        $TxtStatus.Text = "Saves imported from $src" + $(if ($backup) { " (old saves backed up)" } else { "" })
+        [System.Windows.MessageBox]::Show("Saves imported.`n`nFrom: $src`nTo: $target" + $(if ($backup) { "`nBackup: $backup" } else { "" }), "Import Saves") | Out-Null
+    } catch {
+        [System.Windows.MessageBox]::Show("Import failed: $($_.Exception.Message)", "Import Saves") | Out-Null
+    }
+}
+
 function Save-Settings {
     $script:Cfg | ConvertTo-Json -Depth 3 | Set-Content -Path $SettingsPath -Encoding UTF8
     if ($script:GameDir) { Set-Content -Path $GameDirFile -Value $script:GameDir -NoNewline -Encoding UTF8 }
     Sync-TitleSettingsIni
+    Sync-MenuStyleIni
+    $script:SyncSnapshot = Get-SyncSnapshot
     $TxtStatus.Text = "Settings saved."
 }
 
 function Update-ExtraInfo {
     $c = $script:Cfg
-    $scaleSuffix = if ($c.Dlss5Mode -eq "Native") { " $($c.Dlss5Scale)" } else { "" }
+    $scaleSuffix = if ($c.Dlss5Mode -ne "Off") { " $($c.Dlss5Scale)" } else { "" }
     $dlss5Txt = if ($c.Dlss5Mode -eq "Off") { "DLSS 5 Off" } else { "DLSS 5 $($c.Dlss5Mode)$scaleSuffix" }
     $rrStatus = if ($c.RayReconstruction -eq "On") { "Ray Reconstruction On" } else { "Ray Reconstruction Off" }
     $upLabel = $c.UpscalerScale.Replace("_", " ")
@@ -1190,137 +1521,23 @@ function Select-Row($idx) {
         $TxtDescBody.Text = (Get-PresetDescription $script:Cfg.GfxPreset)
     } else {
         $TxtDescTitle.Text = $item.Label.ToUpper()
-        $TxtDescBody.Text = $item.Desc
+        $TxtDescBody.Text = if ($item.Key -eq "_PrecompileOffline" -and -not (Test-PipelineCatalog)) { $PrecompileNotReady + $item.Desc } else { $item.Desc }
     }
     $TxtCounter.Text = "$($idx + 1)  /  $($script:RowControls.Count)"
     Update-ExtraInfo
 }
 
 function Apply-GfxPreset($name) {
-    $presets = @{
-        "Optimized" = @{
-            Console = "series-x"; UpscalerScale = "quality"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"; GfxDof = "off"; GfxVignette = "off"; GfxMotionBlur = "off"
-            GfxGi = "default"; GfxReflections = "high"; GfxLighting = "default"; GfxBvh = "high"
-            GfxDirShadows = "medium"; GfxLocalShadows = "low"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "medium"; GfxTexStreaming = "ultra"; GfxPom = "high"; GfxSss = "high"
-            GfxDecals = "high"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "ultra"
-            GfxLodScale = "default"; GfxGrassLod = "default"; GfxTessellation = "default"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "default"; GfxParticles = "default"; GfxMirrors = "default"
-            GfxGrassShadows = "high"; GfxPartShadows = "default"; GfxSoftShadows = "low"
-        }
-        "Smooth 30+" = @{
-            Console = "series-x"; UpscalerScale = "balanced"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"; GfxDof = "off"; GfxVignette = "off"; GfxMotionBlur = "off"
-            GfxGi = "default"; GfxReflections = "high"; GfxLighting = "default"; GfxBvh = "high"
-            GfxDirShadows = "medium"; GfxLocalShadows = "low"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "medium"; GfxTexStreaming = "ultra"; GfxPom = "high"; GfxSss = "high"
-            GfxDecals = "high"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "ultra"
-            GfxLodScale = "default"; GfxGrassLod = "default"; GfxTessellation = "default"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "default"; GfxParticles = "default"; GfxMirrors = "default"
-            GfxGrassShadows = "high"; GfxPartShadows = "default"; GfxSoftShadows = "low"
-        }
-        "PS5 Pro" = @{
-            Console = "series-x"; UpscalerScale = "quality"; RayReconstruction = "On"; GfxDof = "off"; GfxVignette = "off"; GfxMotionBlur = "off"
-            GfxGi = "high"; GfxReflections = "high"; GfxLighting = "high"; GfxBvh = "ultra"
-            GfxDirShadows = "low"; GfxLocalShadows = "low"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "high"; GfxTexStreaming = "medium"; GfxPom = "high"; GfxSss = "high"
-            GfxDecals = "high"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "default"
-            GfxLodScale = "default"; GfxGrassLod = "default"; GfxTessellation = "high"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "high"; GfxParticles = "high"; GfxMirrors = "high"
-            GfxGrassShadows = "high"; GfxPartShadows = "on"; GfxSoftShadows = "high"
-        }
-        "Potato" = @{
-            Console = "series-s"; UpscalerScale = "performance"; DlssPreset = "L"; RayReconstruction = "Off"; Dlss5Mode = "Off"
-            GfxGi = "medium"; GfxReflections = "low"; GfxLighting = "medium"; GfxBvh = "low"
-            GfxDirShadows = "low"; GfxLocalShadows = "low"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "low"
-            GfxVolumetrics = "low"; GfxTexStreaming = "low"; GfxPom = "low"; GfxSss = "low"
-            GfxDecals = "low"; GfxWaterWaves = "low"; GfxTrees = "low"; GfxImposters = "low"
-            GfxLodScale = "0.25"; GfxGrassLod = "0.25"; GfxTessellation = "low"; GfxTreeTess = "off"
-            GfxWaterTess = "low"; GfxWaterQuality = "low"; GfxParticles = "low"; GfxMirrors = "low"
-            GfxGrassShadows = "low"; GfxPartShadows = "off"; GfxSoftShadows = "low"
-            GfxDof = "off"; GfxVignette = "off"; GfxMotionBlur = "off"
-        }
-        "6GB Survival" = @{
-            Console = "series-s"; Resolution = "1920x1080"; UpscalerScale = "performance"; DlssPreset = "L"
-            RayReconstruction = "On"; FgMode = "off"; Dlss5Mode = "Off"; CardBudget = 5200
-            GfxGi = "medium"; GfxReflections = "low"; GfxLighting = "medium"; GfxBvh = "low"
-            GfxDirShadows = "low"; GfxLocalShadows = "low"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "low"
-            GfxVolumetrics = "low"; GfxTexStreaming = "medium"; GfxPom = "low"; GfxSss = "low"
-            GfxDecals = "low"; GfxWaterWaves = "low"; GfxTrees = "low"; GfxImposters = "low"
-            GfxLodScale = "0.25"; GfxGrassLod = "0.25"; GfxTessellation = "low"; GfxTreeTess = "off"
-            GfxWaterTess = "low"; GfxWaterQuality = "low"; GfxParticles = "low"; GfxMirrors = "low"
-            GfxGrassShadows = "low"; GfxPartShadows = "off"; GfxSoftShadows = "low"
-            GfxDof = "off"; GfxVignette = "off"; GfxMotionBlur = "off"; GfxSharpening = "off"
-        }
-        "8GB Quality" = @{
-            Console = "series-s"; Resolution = "1920x1080"; UpscalerScale = "quality"; DlssPreset = "L"
-            RayReconstruction = "On"; FgMode = "off"; Dlss5Mode = "Off"; CardBudget = 6800
-            GfxGi = "high"; GfxReflections = "high"; GfxLighting = "high"; GfxBvh = "high"
-            GfxDirShadows = "medium"; GfxLocalShadows = "low"; GfxRtDirShadows = "low"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "medium"; GfxTexStreaming = "medium"; GfxPom = "high"; GfxSss = "high"
-            GfxDecals = "high"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "default"
-            GfxLodScale = "default"; GfxGrassLod = "default"; GfxTessellation = "high"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "high"; GfxParticles = "high"; GfxMirrors = "high"
-            GfxGrassShadows = "high"; GfxPartShadows = "off"; GfxSoftShadows = "medium"
-            GfxDof = "off"; GfxVignette = "off"; GfxMotionBlur = "off"; GfxSharpening = "off"
-        }
-        "Low" = @{
-            Console = "series-s"; UpscalerScale = "performance"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"
-            GfxGi = "medium"; GfxReflections = "low"; GfxLighting = "medium"; GfxBvh = "low"
-            GfxDirShadows = "medium"; GfxLocalShadows = "medium"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "low"; GfxTexStreaming = "medium"; GfxPom = "off"; GfxSss = "off"
-            GfxDecals = "low"; GfxWaterWaves = "low"; GfxTrees = "low"; GfxImposters = "low"
-            GfxLodScale = "0.5"; GfxGrassLod = "0.5"; GfxTessellation = "low"; GfxTreeTess = "off"
-            GfxWaterTess = "low"; GfxWaterQuality = "low"; GfxParticles = "low"; GfxMirrors = "low"
-            GfxGrassShadows = "low"; GfxPartShadows = "off"; GfxSoftShadows = "low"
-        }
-        "Medium" = @{
-            Console = "series-s"; UpscalerScale = "balanced"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"
-            GfxGi = "medium"; GfxReflections = "medium"; GfxLighting = "medium"; GfxBvh = "medium"
-            GfxDirShadows = "medium"; GfxLocalShadows = "medium"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "medium"; GfxTexStreaming = "high"; GfxPom = "medium"; GfxSss = "medium"
-            GfxDecals = "medium"; GfxWaterWaves = "medium"; GfxTrees = "default"; GfxImposters = "default"
-            GfxLodScale = "default"; GfxGrassLod = "default"; GfxTessellation = "default"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "default"; GfxParticles = "default"; GfxMirrors = "default"
-            GfxGrassShadows = "default"; GfxPartShadows = "default"; GfxSoftShadows = "default"
-        }
-        "High" = @{
-            Console = "series-x"; UpscalerScale = "quality"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"
-            GfxGi = "default"; GfxReflections = "high"; GfxLighting = "default"; GfxBvh = "high"
-            GfxDirShadows = "default"; GfxLocalShadows = "default"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "default"; GfxTexStreaming = "ultra"; GfxPom = "high"; GfxSss = "high"
-            GfxDecals = "high"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "ultra"
-            GfxLodScale = "default"; GfxGrassLod = "default"; GfxTessellation = "default"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "default"; GfxParticles = "default"; GfxMirrors = "default"
-            GfxGrassShadows = "default"; GfxPartShadows = "default"; GfxSoftShadows = "default"
-        }
-        "Ultra" = @{
-            Console = "series-x"; UpscalerScale = "ultra_quality"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"
-            GfxGi = "high"; GfxReflections = "high"; GfxLighting = "high"; GfxBvh = "high"
-            GfxDirShadows = "high"; GfxLocalShadows = "high"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "default"; GfxTexStreaming = "ultra"; GfxPom = "high"; GfxSss = "high"
-            GfxDecals = "high"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "ultra"
-            GfxLodScale = "1.5"; GfxGrassLod = "default"; GfxTessellation = "high"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "default"; GfxParticles = "high"; GfxMirrors = "high"
-            GfxGrassShadows = "high"; GfxPartShadows = "on"; GfxSoftShadows = "high"
-        }
-        "Cinematic" = @{
-            Console = "series-x"; UpscalerScale = "ultra_quality"; DlssPreset = "L"; RayReconstruction = "On"; Dlss5Mode = "Off"
-            GfxGi = "high"; GfxReflections = "high"; GfxLighting = "high"; GfxBvh = "ultra"
-            GfxDirShadows = "ultra"; GfxLocalShadows = "high"; GfxRtDirShadows = "default"; GfxRtLocalShadows = "default"
-            GfxVolumetrics = "default"; GfxTexStreaming = "ultra"; GfxPom = "ultra"; GfxSss = "ultra"
-            GfxDecals = "ultra"; GfxWaterWaves = "high"; GfxTrees = "default"; GfxImposters = "ultra"
-            GfxLodScale = "1.5"; GfxGrassLod = "1.5"; GfxTessellation = "ultra"; GfxTreeTess = "off"
-            GfxWaterTess = "default"; GfxWaterQuality = "default"; GfxParticles = "ultra"; GfxMirrors = "high"
-            GfxGrassShadows = "ultra"; GfxPartShadows = "on"; GfxSoftShadows = "ultra"
-        }
+    if (-not $GfxPresets.Contains($name)) { return }
+    $p = $GfxPresets[$name]
+    foreach ($k in $p.Keys) {
+        if ($k -in $PresetMetaKeys) { continue }
+        $script:Cfg[$k] = $p[$k]
     }
-    if ($presets.ContainsKey($name)) {
-        $p = $presets[$name]
-        foreach ($k in $p.Keys) { $script:Cfg[$k] = $p[$k] }
-        if (-not $p.ContainsKey("Resolution")) { $script:Cfg.Resolution = $Defaults.Resolution }
-        if (-not $p.ContainsKey("CardBudget")) { $script:Cfg.CardBudget = $Defaults.CardBudget }
-        $script:Cfg.GfxPreset = $name
-    }
+    if (-not $p.ContainsKey("Resolution")) { $script:Cfg.Resolution = $Defaults.Resolution }
+    if (-not $p.ContainsKey("CardBudget")) { $script:Cfg.CardBudget = $Defaults.CardBudget }
+    $script:Cfg.GfxPreset = $name
+    $script:Cfg.GfxBase = $name
 }
 
 # Sets a slider row's value (snapped to its step, clamped to its range) and redraws its bar.
@@ -1358,10 +1575,10 @@ function Step-Selected($delta) {
         $rc.ValueText.Text = $opts[$next]
         $rc.IndexText.Text = "$($next + 1) / $($opts.Count)"
         if ($item.Key -eq "Dlss5Mode") {
-            $TxtStatus.Text = if ($opts[$next] -eq "Native") {
-                "DLSS 5 set to Native ($($script:Cfg.Dlss5Scale))."
-            } else {
-                "DLSS 5 disabled."
+            $TxtStatus.Text = switch ($opts[$next]) {
+                "RenoDX" { "DLSS 5 set to RenoDX (ReShade add-on)." }
+                "Native" { "DLSS 5 set to Native." }
+                default { "DLSS 5 disabled." }
             }
             Update-ExtraInfo
         } elseif ($item.Key -eq "GfxPreset") {
@@ -1375,7 +1592,7 @@ function Step-Selected($delta) {
                 $TxtDescBody.Text = (Get-PresetDescription "Custom")
                 Update-ExtraInfo
             }
-        } elseif ($item.Key -like "Gfx*" -and $item.Key -notin @("GfxMotionBlur", "GfxSharpening", "GfxMipBias")) {
+        } elseif ($item.Key -like "Gfx*" -and $item.Key -notin $PresetFreeKeys) {
             if ($script:Cfg.GfxPreset -ne "Custom") {
                 $script:Cfg.GfxPreset = "Custom"
                 if ($script:RowControls.Count -gt 0 -and $script:RowControls[0].Item.Key -eq "GfxPreset") {
@@ -1411,6 +1628,8 @@ function Run-RowAction($item) {
             Save-Settings
             $TxtStatus.Text = "Shader cache folder set: $($script:Cfg.CacheDir)"
         }
+    } elseif ($item.Key -eq "_ImportSaves") {
+        Import-OtherSaves
     } elseif ($item.Key -eq "_PrecompileOffline") {
         & $LaunchOfflinePrecompile
     } elseif ($item.Key -eq "_OpenMods") {
@@ -1733,11 +1952,16 @@ function Render-Rows {
         } elseif ($item.Type -eq "Action") {
             $actBtn = New-Object System.Windows.Controls.Button
             $actBtn.Content = $item.ActionText
+            if ($item.Key -eq "_PrecompileOffline" -and -not (Test-PipelineCatalog)) {
+                $actBtn.Content = "PLAY ONCE FIRST"
+                $actBtn.Opacity = 0.4
+                $actBtn.Cursor = [System.Windows.Input.Cursors]::No
+            }
             $actBtn.Tag = $myIdx
             $actBtn.Padding = New-Object System.Windows.Thickness(12, 4, 12, 4)
             $actBtn.FontWeight = "Bold"; $actBtn.FontSize = 11.5
             $actBtn.BorderThickness = New-Object System.Windows.Thickness(0)
-            $actBtn.Cursor = [System.Windows.Input.Cursors]::Hand
+            if ($actBtn.Opacity -eq 1) { $actBtn.Cursor = [System.Windows.Input.Cursors]::Hand }
             $actBtn.Add_Click({
                 param($s,$e)
                 $ix = [int]$s.Tag
@@ -1781,20 +2005,81 @@ $BtnLog.Add_Click({
 # DLSS / Skodar frame generation need an RTX 40- or 50-series card (NVIDIA's DLSS FG hardware).
 # Returns $true when the detected GPU cannot run them.
 function Test-NoDlssFg {
-    $n = [string]$script:GpuName
-    if (-not $n -or $n -eq "Unknown GPU") { return $false }
-    if ($n -match 'RTX\s*(PRO\s*)?\d*\s*(40|50)\d\d|RTX\s*[456]000\s*Ada|RTX\s*PRO\s*\d{4}\s*Blackwell') { return $false }
+    $names = @($script:AllGpuNames) + @([string]$script:GpuName) | Where-Object { $_ -and $_ -ne "Unknown GPU" }
+    if ($names.Count -eq 0) { return $false }
+    # Any RTX 40/50 in the PC can run DLSS FG (a second, integrated GPU never stops it).
+    foreach ($n in $names) {
+        if ($n -match 'RTX\s*(PRO\s*)?\d*\s*(40|50)\d\d|RTX\s*[456]000\s*Ada|RTX\s*PRO\s*\d{4}\s*Blackwell') { return $false }
+    }
+    return $true
+}
+
+# DLSS 5 through the RenoDX ReShade add-on. Turns the add-on on or off to match DLSS 5 Mode and writes the
+# launcher's DLSS 5 values into its [RenoDX.DLSS5] section of bin\ReShade.ini. Returns $false to cancel launch.
+function Set-RenoDxDlss5($c) {
+    $on = $c.Dlss5Mode -eq "RenoDX"
+    $addon = Join-Path $Bin "renodx-dlss5.addon64"
+    $addonOff = "$addon.disabled"
+    $ini = Join-Path $Bin "ReShade.ini"
+    try {
+        if ($on) {
+            if (-not (Test-Path -LiteralPath $addon) -and (Test-Path -LiteralPath $addonOff)) { Rename-Item -LiteralPath $addonOff "renodx-dlss5.addon64" }
+            $missing = @()
+            if (-not (Test-Path -LiteralPath (Join-Path $Bin "dxgi.dll"))) { $missing += "ReShade (bin\dxgi.dll)" }
+            if (-not (Test-Path -LiteralPath $addon)) { $missing += "the RenoDX DLSS 5 add-on (bin\renodx-dlss5.addon64)" }
+            if ($missing.Count -gt 0) {
+                $r = [System.Windows.MessageBox]::Show("DLSS 5 Mode is RenoDX, but this is missing:`n`n- $($missing -join "`n- ")`n`nInstall ReShade with add-on support into the bin folder and put the RenoDX DLSS 5 add-on next to it.`n`nLaunch without DLSS 5?", "DLSS 5 Add-on Not Found", "YesNo")
+                return ($r -eq "Yes")
+            }
+        } elseif (Test-Path -LiteralPath $addon) {
+            if (Test-Path -LiteralPath $addonOff) { Remove-Item -LiteralPath $addonOff -Force }
+            Rename-Item -LiteralPath $addon "renodx-dlss5.addon64.disabled"
+        }
+        if (-not $on -and -not (Test-Path -LiteralPath $ini)) { return $true }
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $vals = [ordered]@{
+            "EnableHooks"       = $(if ($on) { "1" } else { "0" })
+            "NRPreset"          = $(if ($c.Dlss5Preset -eq "A") { "1" } else { "0" })
+            "NRResolutionScale" = $(switch ($c.Dlss5Scale) { "100%" { "1.00" } "50%" { "0.50" } default { "0.85" } })
+            "NRIntensity"       = ([double]$c.Dlss5Intensity / 100.0).ToString("0.00", $inv)
+            "NRLocalStructure"  = ([double]$c.Dlss5Structure / 100.0).ToString("0.00", $inv)
+            "NRLocalTone"       = ([double]$c.Dlss5LocalTone / 100.0).ToString("0.00", $inv)
+            "NRSkinStructure"   = ([double]$c.Dlss5Skin / 100.0).ToString("0.00", $inv)
+            "NRToggleKey"       = "119"
+        }
+        $lines = New-Object System.Collections.Generic.List[string]
+        if (Test-Path -LiteralPath $ini) { foreach ($l in [System.IO.File]::ReadAllLines($ini)) { $lines.Add($l) } }
+        $start = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -eq "[RenoDX.DLSS5]") { $start = $i; break } }
+        if ($start -lt 0) {
+            if ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim() -ne "") { $lines.Add("") }
+            $lines.Add("[RenoDX.DLSS5]"); $start = $lines.Count - 1
+        }
+        $end = $lines.Count
+        for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i].TrimStart().StartsWith("[")) { $end = $i; break } }
+        foreach ($k in $vals.Keys) {
+            $found = $false
+            for ($i = $start + 1; $i -lt $end; $i++) {
+                if ($lines[$i] -match ('^\s*' + [regex]::Escape($k) + '\s*=')) { $lines[$i] = "$k=$($vals[$k])"; $found = $true; break }
+            }
+            if (-not $found) { $lines.Insert($end, "$k=$($vals[$k])"); $end++ }
+        }
+        [System.IO.File]::WriteAllLines($ini, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        [System.Windows.MessageBox]::Show("Could not set up the RenoDX DLSS 5 add-on:`n`n$($_.Exception.Message)", "DLSS 5") | Out-Null
+        return (-not $on)
+    }
     return $true
 }
 
 $LaunchAction = {
     if ($script:Cfg.FgMode -ne "off" -and $script:Cfg.FgGenerator -in @("dlss", "skodar") -and (Test-NoDlssFg)) {
-        $r = [System.Windows.MessageBox]::Show("Frame Generation is set to '$($script:Cfg.FgGenerator)', but DLSS Frame Generation only runs on RTX 40- and 50-series cards.`n`nDetected GPU: $($script:GpuName)`n`nSwitch Frame Generator to XeSS (works on your card, 2x-4x)?`n`nYes = switch to XeSS and launch`nNo = launch without frame generation", "Frame Generation Not Supported", "YesNoCancel")
+        $r = [System.Windows.MessageBox]::Show("Frame Generation is set to '$($script:Cfg.FgGenerator)', but DLSS Frame Generation only runs on RTX 40- and 50-series cards.`n`nDetected GPU: $($script:GpuName)`n`nSwitch Frame Generator to XeSS (works on your card, 2x-4x)?`n`nYes = switch to XeSS and launch`nNo = keep my settings and launch (pick this if your card is RTX 40/50)`nCancel = don't launch", "Frame Generation Not Supported", "YesNoCancel")
         if ($r -eq "Cancel") { return }
         if ($r -eq "Yes") { $script:Cfg.FgGenerator = "xess"; if ($script:Cfg.FgMode -in @("5x", "6x")) { $script:Cfg.FgMode = "4x" } }
-        else { $script:Cfg.FgMode = "off" }
         Render-Rows
     }
+    if (Merge-F10Changes) { Render-Rows }
     if (Test-PcRunning) {
         $PcOverlay.Visibility = "Visible"
         [System.Windows.MessageBox]::Show("The shader precompile is still running.`n`nWait for it to finish (or cancel it) before launching the game.", "Precompile Running") | Out-Null
@@ -1805,6 +2090,7 @@ $LaunchAction = {
         [System.Windows.MessageBox]::Show("larp.exe is already running.`n`nClose the running game or end larp.exe in Task Manager before launching again.", "Already Running") | Out-Null
         return
     }
+    if (-not (Set-RenoDxDlss5 $script:Cfg)) { return }
     $gameExe = Join-Path $script:GameDir "game_scarlett_master.exe"
     if (-not (Test-Path $gameExe)) {
         [System.Windows.MessageBox]::Show("Could not find game_scarlett_master.exe in:`n$($script:GameDir)`n`nGo to PERFORMANCE -> Game Installation Folder to select it.", "Game Not Found") | Out-Null
@@ -1832,10 +2118,10 @@ $LaunchAction = {
         "LARP_DLSS_PRESET"          = $c.DlssPreset
         "LARP_TEXTURE_BIAS"         = "auto"
         "LARP_UNFOCUSED_FPS"        = $(switch ($c.BackgroundFps) { "15 FPS" { "15" } "30 FPS" { "30" } "60 FPS" { "60" } default { "0" } })
-        "LARP_RR"                   = $(if ($c.RayReconstruction -eq "On") { "1" } else { "0" })
         "LARP_DLSS_RR_PRESET"       = $c.RrPreset
         "LARP_DLSS_NR"              = $(if ($c.Dlss5Mode -eq "Native") { "1" } else { "" })
-        "LARP_DLSS_NR_PRESET"       = $c.Dlss5Preset
+        "LARP_DLSS_NR_PRESET"       = $(if ($c.Dlss5Preset -eq "A") { "a" } else { "default" })
+        "LARP_DLSS_NR_SCALE"        = $(switch ($c.Dlss5Scale) { "100%" { "1.0" } "50%" { "0.5" } default { "0.85" } })
         "LARP_DLSS_NR_INTENSITY"    = ([double]$c.Dlss5Intensity / 100.0).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
         "LARP_DLSS_NR_STRUCTURE"    = ([double]$c.Dlss5Structure / 100.0).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
         "LARP_DLSS_NR_TONE"         = ([double]$c.Dlss5LocalTone / 100.0).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
@@ -1853,10 +2139,17 @@ $LaunchAction = {
         "LARP_CARD_CLOCK"           = "1"   # GPU busy % for the F9 overlay (fence clock per queue submit)
         # Tree/distant-foliage quality stays at the title's own level: above it trees vanish and pop (runtime note).
         "LARP_TREES_ABOVE_RETAIL"   = "0"
-        "LARP_DSP_CONVOLVE"         = $(if ($c.GfxPreset -in @("Potato", "6GB Survival", "Low")) { "dry" } else { "" })
-        "LARP_CROWD_DENSITY"        = $(if ($c.GfxPreset -eq "6GB Survival") { "0.25" } elseif ($c.GfxPreset -eq "Potato") { "0.50" } elseif ($c.GfxPreset -eq "8GB Quality") { "0.75" } else { "" })
-        "LARP_TRAFFIC_DENSITY"      = $(if ($c.GfxPreset -eq "6GB Survival") { "0.25" } elseif ($c.GfxPreset -eq "Potato") { "0.50" } elseif ($c.GfxPreset -eq "8GB Quality") { "0.75" } else { "" })
+        "LARP_CAPTURE_KEY"          = $(if ($c.CaptureKey -eq "F6") { "" } else { $c.CaptureKey.ToLowerInvariant() })
+        # The picked RT shadow levels run as picked (launcher and F10 alike): the runtime's holds
+        # (sun at Low, local at retail) predate the Fidelity RT shadow replacements, whose above-Low
+        # sun programs add the alpha test hair and leaves need. Presets pick Low where they want it.
+        "LARP_RT_SUN_ABOVE_LOW"     = "1"
+        "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL" = "1"
+        "LARP_DSP_CONVOLVE"         = (Get-PresetEnv $c "LARP_DSP_CONVOLVE")
+        "LARP_CROWD_DENSITY"        = (Get-PresetEnv $c "LARP_CROWD_DENSITY")
+        "LARP_TRAFFIC_DENSITY"      = (Get-PresetEnv $c "LARP_TRAFFIC_DENSITY")
         "LARP_WEATHER_FIX"          = $(if ($c.WeatherFix -eq "On") { "1" } else { "0" })
+        "LARP_RAIN_FIX"             = $(if ($c.WeatherFix -eq "On") { "1" } else { "0" })
         "LARP_DS_HAPTICS"           = $(if ($c.DsHaptics -eq "Off") { "0" } else { "" })
         "LARP_DS_SPEAKER"           = $(if ($c.DsSpeaker -eq "On") { "1" } else { "0" })
         "LARP_DS_POLICE_RADIO"      = $(if ($c.DsSpeaker -eq "On" -and $c.DsPoliceRadio -eq "On") { "1" } else { "0" })
@@ -1864,10 +2157,18 @@ $LaunchAction = {
         "LARP_MOVIE_GATE"           = "0"
         "LARP_MENU_FG_PAUSE"        = "0"
         "LARP_PAD_FIRST_PERSON"     = $c.PadFirstPerson
-        "LARP_OPUS"                 = "lib"
-        "LARP_QOS"                  = "high"
         "LARP_MOUSE_SMOOTH"         = $c.MouseSmooth
         "LARP_NO_MODS"              = $(if ($c.ModLoader -eq "Off") { "1" } else { "" })
+        "LARP_VSYNC"                = $(if ($c.VSync -eq "On") { "1" } else { "0" })
+        "LARP_NO_TEARING"           = $(if ($c.NoTearing -eq "On") { "1" } else { "" })
+        "LARP_SL_BUFFERS"           = $c.SlBuffers
+        "LARP_ALIAS_SHARE"          = $(switch ($c.AliasShare) { "On" { "1" } "Off" { "0" } default { "" } })
+        "LARP_SUBRENDER_WORKERS"    = $(if ($c.Workers -ne "Auto") { $c.Workers } else { "" })
+        "LARP_PREWARM_TIER"         = $c.PreloadMode
+        "LARP_SENDPREP"             = $(if ($c.SendAsPrepared -eq "On") { "1" } else { "" })
+        "LARP_RT_FAST_BUILD_TLAS"   = $(if ($c.TlasFastTrace -eq "On") { "0" } else { "" })
+        "LARP_TREE_FIX"             = $(if ($c.TreeFix -eq "Off") { "0" } else { "" })
+        "LARP_RR_JITTER_32"         = $(if ($c.RrJitter32 -eq "Off") { "0" } else { "" })
         # Fixed frame cap: one owner (the runtime), phase-locked so a late frame never causes a catch-up burst.
         # LARP_FRAME_CAP counts shown frames, so with frame generation it is the cap x the multiplier (base = cap).
         "LARP_FRAME_CAP"            = $(if ($c.FrameRate -match '^\d+$') { $mult = if ($c.FgMode -match '^(\d)x$') { [int]$Matches[1] } else { 1 }; [string]([int]$c.FrameRate * $mult) } else { "" })
@@ -1886,11 +2187,25 @@ $LaunchAction = {
         "LARP_LOG_OUT"              = $logFile
     }
 
-    $streamArg = if ($c.GfxPreset -eq "6GB Survival") { " --stream-budget 2560" } elseif ($c.GfxPreset -eq "8GB Quality") { " --stream-budget 3584" } else { "" }
+    $presetBase = Get-PresetBase $c
+    $streamMb = if ($presetBase) { [int]$presetBase.StreamBudget } else { 0 }
+    # A card with less memory than the preset is sized for gets the matching cap, so the streamer drops
+    # far textures first instead of the character's (uncapped, 8 GB cards blurred faces on Optimized).
+    if ($streamMb -le 0 -and $script:VramMb -gt 0 -and $presetBase -and $script:VramMb -lt ([int]$presetBase.VramGb * 1024 - 512)) {
+        $streamMb = if ($script:VramMb -le 6656) { 2560 } elseif ($script:VramMb -le 8704) { 3584 } else { 5120 }
+    }
+    $streamArg = if ($streamMb -gt 0) { " --stream-budget $streamMb" } else { "" }
     $TxtStatus.Text = "Launching LarpSandwich (cache: $cacheDir)..."
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
-    $psi.Arguments = "/d /c `"`"%LARP_BIN_EXE%`" run `"%LARP_GAME_EXE%`" --execute --console $($c.Console) --card-budget $($c.CardBudget)$streamArg -- -skipToIIS 1>`"%LARP_LOG_OUT%`" 2>&1`""
+    # Paths written straight into the command line: a player's report showed cmd leaving
+    # %LARP_GAME_EXE% unexpanded ("reading %LARP_GAME_EXE%: file not found"). The variable form is
+    # kept only for a path with a % in it, which cmd would mangle.
+    $q = { param($path, $var) if ([string]$path -match '%') { "%$var%" } else { [string]$path } }
+    $binArg = & $q $envMap["LARP_BIN_EXE"] "LARP_BIN_EXE"
+    $exeArg = & $q $gameExe "LARP_GAME_EXE"
+    $logArg = & $q $envMap["LARP_LOG_OUT"] "LARP_LOG_OUT"
+    $psi.Arguments = "/d /c `"`"$binArg`" run `"$exeArg`" --execute --console $($c.Console) --card-budget $($c.CardBudget)$streamArg -- -skipToIIS 1>`"$logArg`" 2>&1`""
     $psi.WorkingDirectory = $Bin
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $psi.CreateNoWindow = $true
@@ -2028,7 +2343,17 @@ $PcBtnLog.Add_Click({
     if (Test-Path $f) { Start-Process notepad.exe -ArgumentList "`"$f`"" }
 })
 
+# The pipeline catalog precompile reads: written by the game while it plays, so it exists only after a first run.
+function Test-PipelineCatalog {
+    return (Test-Path -LiteralPath (Join-Path (Get-EffectiveCacheDir) "pipelines\created-pipelines.bin"))
+}
+$PrecompileNotReady = "NOT AVAILABLE YET — play the game once first.`n`nPrecompiling reads the list of shaders your game has used (pipelines\created-pipelines.bin in your shader cache folder). The game writes that list while you play, so it doesn't exist until you've launched the game and played for a few minutes.`n`nAfter that, come back here and this button turns on.`n`n"
+
 $LaunchOfflinePrecompile = {
+    if (-not (Test-PipelineCatalog)) {
+        $TxtStatus.Text = "Precompile needs one play session first (no pipeline list in the shader cache yet)."
+        return
+    }
     if (Test-PcRunning) { $PcOverlay.Visibility = "Visible"; return }
     Save-Settings
     if (Get-Process -Name "larp" -ErrorAction SilentlyContinue) {
@@ -2080,6 +2405,8 @@ $Window.Add_Closing({
         $r = [System.Windows.MessageBox]::Show("The shader precompile is still running.`n`nStop it and close the launcher? (Pipelines compiled so far are kept.)", "Precompile Running", "YesNo")
         if ($r -eq "Yes") { Stop-Pc } else { $e.Cancel = $true }
     }
+    # Changes are kept on close too, not only on Save / Launch.
+    if (-not $e.Cancel) { try { Save-Settings } catch {} }
 })
 
 $BtnLaunch.Add_Click($LaunchAction)
@@ -2108,4 +2435,20 @@ $Window.Add_PreviewKeyDown({
 
 Render-Tabs
 Render-Rows
+# One-time (preset overhaul): old preset names move to their replacements, and a saved preset is applied
+# again so its fixed values (DLSS model, foliage, Ray Reconstruction, native output) take effect.
+if ($script:Cfg.PresetsV2 -ne "done") {
+    $renamed = @{ "Fidelity" = "High"; "Smooth 30+" = "Optimized"; "6GB Survival" = "Low"; "8GB Quality" = "Medium" }
+    if ($renamed.ContainsKey($script:Cfg.GfxPreset)) { $script:Cfg.GfxPreset = $renamed[$script:Cfg.GfxPreset] }
+    if ($script:Cfg.GfxPreset -ne "Custom") {
+        if (-not $GfxPresets.Contains($script:Cfg.GfxPreset)) { $script:Cfg.GfxPreset = Get-DefaultPreset }
+        Apply-GfxPreset $script:Cfg.GfxPreset
+    }
+    $script:Cfg.PresetsV2 = "done"
+    try { Save-Settings; Render-Rows } catch {}
+}
+
+# Coming back to the launcher after playing: show what F10 changed in the game.
+$Window.Add_Activated({ try { if ((Merge-F10Changes) -or $script:CurrentTab -eq "MAINTENANCE") { Render-Rows } } catch {} })
+
 $Window.ShowDialog() | Out-Null

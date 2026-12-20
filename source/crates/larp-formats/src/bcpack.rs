@@ -112,6 +112,9 @@ pub fn old_bc7_reading() -> bool {
 
 /// The format's constant tables.
 pub struct Tables {
+    /// The same tables for Sergey Aksenov's fast-bcpack 0.2.0 (via VODKA #470): byte-identical
+    /// output, faster than ours on BC1 to BC6H (BC7 stays ours, which is faster there).
+    fast: Option<fast_bcpack::Tables>,
     #[cfg(target_arch = "x86_64")]
     packed_bc7: std::sync::OnceLock<(Vec<bc7_fast::Control>, Vec<bc7_fast::History>)>,
     /// Each bucket's first slot; 65536 past the model's last, and one more
@@ -312,6 +315,7 @@ impl Tables {
             })
             .collect();
         Ok(Tables {
+            fast: if fast_bcpack_on() { fast_bcpack::Tables::parse(bytes).ok() } else { None },
             #[cfg(target_arch = "x86_64")]
             packed_bc7: std::sync::OnceLock::new(),
             start,
@@ -338,7 +342,20 @@ impl Tables {
 /// lanes need are ignored, a stream that runs out is an error. After an
 /// error `dst` holds some of the blocks.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    // fast-bcpack for BC1 to BC6H; a stream it turns down is decoded by ours, so errors and
+    // their partial output are ours exactly.
+    if bc != 7
+        && let Some(fast) = &tables.fast
+        && fast_bcpack::decode(bc, src, dst, fast).is_ok()
+    {
+        return Ok(());
+    }
     decode_with(bc, src, dst, tables, avx2::usable())
+}
+
+/// Whether fast-bcpack decodes BC1 to BC6H (`LARP_FAST_BCPACK=0` turns it off).
+fn fast_bcpack_on() -> bool {
+    std::env::var_os("LARP_FAST_BCPACK").is_none_or(|v| v != "0")
 }
 
 /// [`decode`], with the lanes stepped 16 at a time (AVX2) or one at a time.

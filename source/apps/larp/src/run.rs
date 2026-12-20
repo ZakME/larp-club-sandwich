@@ -280,6 +280,13 @@ pub fn run(
     }
     drop(original);
     larp_loader::report_crashes();
+    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -360,6 +367,15 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    // `LARP_TREE_FIX=0` leaves the patch out: distant trees are then held as in older builds.
+    if std::env::var("LARP_TREE_FIX").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("tree quality: off (LARP_TREE_FIX=0), distant trees held as before");
+    } else {
+        // SAFETY: the loaded image is live and no title thread has started.
+        if let Err(error) = unsafe { crate::tree_quality::install(&hash, &image) } {
+            tracing::warn!("tree quality: not installed ({error})");
+        }
+    }
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::rt_ultra(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
@@ -370,7 +386,10 @@ pub fn run(
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::record_room::install(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

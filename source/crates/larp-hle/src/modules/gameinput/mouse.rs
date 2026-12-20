@@ -830,6 +830,28 @@ struct Bindings {
     flight: FlightBinds,
 }
 
+/// The mouse-capture toggle key (`LARP_CAPTURE_KEY`: a key name such as `F7`, or `off`); F6 when unset.
+fn capture_key() -> Option<u8> {
+    static KEY: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| match std::env::var("LARP_CAPTURE_KEY") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0") => {
+            tracing::info!("mouse: capture toggle key off (LARP_CAPTURE_KEY)");
+            None
+        }
+        Ok(v) if !v.trim().is_empty() => match parse_vk(v.trim()) {
+            Some(vk) => {
+                tracing::info!(key = v.trim(), "mouse: capture toggle key (LARP_CAPTURE_KEY)");
+                Some(vk)
+            }
+            None => {
+                tracing::warn!(key = v.trim(), "mouse: LARP_CAPTURE_KEY not a known key; F6 kept");
+                Some(0x75)
+            }
+        },
+        _ => Some(0x75),
+    })
+}
+
 fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
@@ -4306,7 +4328,7 @@ fn window_message(
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
-                } else if wparam == 0x75 /* VK_F6 */ {
+                } else if capture_key().is_some_and(|k| wparam == usize::from(k)) {
                     let press = f6_toggle(
                         CAPTURED.load(Ordering::Relaxed),
                         on_map || MAP_RELEASED.load(Ordering::Relaxed),

@@ -330,11 +330,17 @@ fn keep_game_taa() -> bool {
 }
 
 fn gi_ultra_allowed(opt_in: Option<&str>) -> bool {
-    opt_in.is_some_and(|v| v.trim() == "1")
+    // GI Ultra runs unless `LARP_RT_GI_ULTRA=0` (its reflection fixes are all in: larp-rt-ultra's
+    // direct resolve, the temporal resolves' LDS and the filters' tiles; checked in play Dec 19).
+    opt_in.map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Holds `global_illumination_quality` at High even when `rtultra::q3_ready()` is true
-/// unless `LARP_RT_GI_ULTRA=1` is explicitly set (prevents outdoor white fog at Ultra GI).
+/// Set once Fidelity's tree quality patch is in place (`apps/larp`'s `tree_quality`): High and
+/// Ultra tree quality then keep the stock far-tree handoff, and need not be held.
+pub static TREES_FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds `global_illumination_quality` at High only when `LARP_RT_GI_ULTRA=0`. Before Dec 19
+/// it held by default (outdoor white fog, gone with the reflection fixes now in).
 fn clamp_gi_ultra(
     written: Option<f64>,
     title: Option<f64>,
@@ -478,7 +484,8 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
             std::env::var("LARP_SOFT_SHADOWS_ABOVE_LOW").ok().as_deref(),
         )
     });
-    let trees_free = *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+    let trees_free = *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"))
+        || TREES_FIXED.load(std::sync::atomic::Ordering::Acquire);
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
@@ -2390,14 +2397,14 @@ mod tests {
     }
 
     #[test]
-    fn gi_ultra_stays_clamped_at_high_even_when_q3_ready_unless_opted_in() {
+    fn gi_ultra_runs_by_default_and_the_switch_off_holds_it_at_high() {
         use super::{clamp_gi_ultra, clamp_ultra_setting, gi_ultra_allowed};
-        assert!(!gi_ultra_allowed(None));
+        assert!(gi_ultra_allowed(None));
         assert!(!gi_ultra_allowed(Some("0")));
         assert!(!gi_ultra_allowed(Some("false")));
         assert!(gi_ultra_allowed(Some("1")));
         assert!(gi_ultra_allowed(Some(" 1 ")));
-        // Default holds Ultra GI at High (2.0) even when rtultra::q3_ready() is true.
+        // Switched off: Ultra GI held at High (2.0) even when rtultra::q3_ready() is true.
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), false, true), Some(2.0));
         assert_eq!(clamp_gi_ultra(None, Some(3.0), false, true), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(2.0), Some(2.0), false, true), Some(2.0));
@@ -2785,4 +2792,33 @@ mod tests {
         assert_eq!(opts[2].wanted, None, "off-grid peak nits passes exact startup float without snapping");
         assert_eq!(opts[3].wanted, parse(gamma, "2.2").unwrap(), "gamma 2.2 maps to choice 1.0, not 2.2");
     }
+}
+
+// Rain fix (VODKA 0.7.4, `apps/larp` `rain.rs`). The menu writes only the choice; the weather
+// thread owns all game memory changes.
+static RAIN_FIX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RAIN_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// None follows the launcher (`LARP_RAIN_FIX`).
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Sets the rain fix live (`None` follows the launcher).
+pub fn set_rain_fix(on: Option<bool>) {
+    RAIN_FIX.store(on.map_or(0, |on| if on { 2 } else { 1 }), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Called once during startup, after the weather update hook is ready.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the rain fix can run in this build of the title.
+pub fn rain_hook_available() -> bool {
+    RAIN_HOOK.load(std::sync::atomic::Ordering::Relaxed)
 }

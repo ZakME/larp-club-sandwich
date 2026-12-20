@@ -85,7 +85,12 @@ const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), (
 fn profile(name: &str) -> Option<&'static str> {
     let (hash, stage) = name.split_once('.')?;
     // `<hash>.<stage>.hdr`: native HDR tone mapping replacement (`larp_gpu::tonemap`).
-    let stage = stage.strip_suffix(".hdr").or_else(|| stage.strip_suffix(".vignette")).unwrap_or(stage);
+    // `<hash>.<stage>.rr`: a variant bound only while Ray Reconstruction denoises (`larp_gpu::shader_replace`, `rr`).
+    let stage = stage
+        .strip_suffix(".hdr")
+        .or_else(|| stage.strip_suffix(".vignette"))
+        .or_else(|| stage.strip_suffix(".rr"))
+        .unwrap_or(stage);
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
@@ -109,6 +114,22 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
             *newest = (*newest).max(modified(&path));
         }
     }
+}
+
+/// The newest of the sources `source` (at `path`) takes whole, by an
+/// `#include "<name>.hlsl"` line: a sun shadow program of the half rate runs
+/// the code of its full-rate sibling (`shaders/replace/ffd9788ba9fec033.compute.rr.hlsl`).
+/// Such a file is a source of its own, not an include every output is held
+/// against, so only the outputs of the sources that include it are.
+fn included_sources(path: &Path, source: &str) -> Option<SystemTime> {
+    source
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("#include"))
+        .map(|name| name.trim().trim_matches('"'))
+        .filter(|name| name.ends_with(".hlsl"))
+        .map(|name| modified(&path.with_file_name(name)))
+        .max()
+        .flatten()
 }
 
 fn dxc() -> PathBuf {
@@ -284,6 +305,8 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // A source it takes whole (`#include "<16 hex>.<stage>.hlsl"`) makes it out of date too.
+        let from = from.max(included_sources(path, &source));
         let extra = replace_build_flags::extra_flags(&source);
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";

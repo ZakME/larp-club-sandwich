@@ -1101,6 +1101,45 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// miss: a recovery before that same present cannot reuse pre-miss history.
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
 
+/// Counts dispatches made `SUBMITTED`, so DLSS 5 at the present runs once per new frame.
+static SUBMIT_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// What DLSS 5 neural rendering (`crate::nr::present`) reads of the frame being presented:
+/// copies of its depth and motion vectors, left in place for any generator or Frame Warp that
+/// takes them at the same present. The copies rest in [`INPUT_REST`] between lists.
+pub(crate) struct NrInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    /// The part of the depth texture the frame uses.
+    pub(crate) render: [u32; 2],
+    /// The part of the motion vector texture the frame uses.
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    /// Which dispatch they are of.
+    pub(crate) serial: u64,
+    /// Keeps the copies alive until the list that names them has run.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+/// The inputs of the last frame submitted, without taking them (from VODKA's openNR, GPL-3.0).
+pub(crate) fn peek_for_nr() -> Option<NrInputs> {
+    let submitted = held(&SUBMITTED);
+    let i = submitted.as_ref()?.as_ref()?;
+    Some(NrInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        render: i.render,
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        serial: SUBMIT_SERIAL.load(Relaxed),
+        hold: Box::new(i.copies.clone()),
+    })
+}
+
 fn take_submitted() -> Option<Inputs> {
     held(&SUBMITTED).take().flatten()
 }
@@ -1123,6 +1162,7 @@ fn wants_inputs() -> bool {
         || ((native_armed() || crate::slfg::live() || (skodar_asked() && crate::skodar::ready())) && asked() != 0)
         || crate::xefg::presents()
         || framewarp::wanted()
+        || crate::nr::on()
 }
 
 // Since the last report.
@@ -1332,7 +1372,9 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
 }
 
 fn pending_input(title_list: This, mut inputs: Option<Inputs>) {
-    let key = title_list as usize;
+    // (The list the submission will name: with calls written down, not the
+    // title's, `crate::list` thin lists.)
+    let key = crate::list::submitted_as(title_list) as usize;
     if key == 0 {
         return;
     }
@@ -1382,6 +1424,7 @@ pub(crate) fn submitted(lists: &[This]) {
             // A dispatch (or miss) no present took: its reset still counts.
             carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
             *submitted = Some(inputs);
+            SUBMIT_SERIAL.fetch_add(1, Relaxed);
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);

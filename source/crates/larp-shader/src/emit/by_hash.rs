@@ -59,15 +59,73 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+// Ported from VODKA 0.8.0 (GPL-3.0-or-later): fixes black squares in sunlight.
+// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1, GPL-3.0), sun tiles in 2f03a2df10503cef.
+// s20 holds the OR reduction read at 0xbe8. Keep its low nibble before the load at
+// 0x1334 replaces s20. Nothing else uses s9 before the pack. s8 comes from s21 & 15
+// or 2 via readfirstlane, so shifting and adding cannot carry between fields.
+// Neither SCC result is read before the next shift at 0x1390. s46 feeds v23..v26
+// for image_store at 0x13e4. Whether that view saturates to a byte is unverified.
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+// Only the matching program's feed_code digest depends on this switch.
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sun_tile_requested(std::env::var("LARP_SUN_TILE_PACK").ok().as_deref()))
+}
+
+fn sun_tile_requested(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let matches = move |r: &&Code| r.len == len && r.fnv == fnv;
+    let sun = SUN_TILE_PACK.iter().filter(move |r| matches(r) && sun_tile_pack());
+    // The sun's full-rate classing ([`SUN_FULL_RATE_RULES`]) only in the Ray Reconstruction
+    // sibling ([`RrStrip::SunFullRate`]), which is bound only while DLSS-RR denoises.
+    let rr_sibling = RR_STRIP_SCOPE.get().is_some();
     CODE.iter()
+        .filter(matches)
+        .filter(move |r| rr_sibling || !sun_full_rate_rule(r))
+        .chain(sun)
         .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
+/// The two passes that class the screen's tiles for the ray-traced sun shadow,
+/// CS_CalcRTClassificationListCounts and CS_WriteRTClassificationResults: their rules of
+/// [`CODE`] that give every traced tile the class of level 0 (`code.rs`, "The sun's shadow
+/// at the full rate"), by (length, FNV, from). Those rules are applied only in the programs'
+/// Ray Reconstruction sibling, so without DLSS-RR the title's ray rates stand and nothing
+/// costs more.
+const SUN_FULL_RATE_RULES: [(usize, u64, usize); 2] =
+    [(4800, 0xf674_d57a_15df_1e2c, 0x248), (4544, 0x4fdb_e2f0_c8d3_ea21, 0x244)];
+/// The two passes' hashes, 67353810417f6c19 and 4e9b58cc637d9272.
+const SUN_FULL_RATE_PROGRAMS: [u64; 2] = [0x6735_3810_417f_6c19, 0x4e9b_58cc_637d_9272];
+
+fn sun_full_rate_rule(r: &Code) -> bool {
+    SUN_FULL_RATE_RULES.iter().any(|&(len, fnv, from)| r.len == len && r.fnv == fnv && r.from == from)
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -310,6 +368,12 @@ pub enum RrRtBlend {
 pub enum RrStrip {
     Temporal(f32),
     Spatial,
+    /// The sun's tile classing passes with every traced tile at the full rate
+    /// ([`SUN_FULL_RATE_PROGRAMS`]), whatever `LARP_RR_RT_BLEND` asks. Also the
+    /// rule of a replaced program's Ray Reconstruction variant (larp-gpu's
+    /// `shader_replace::rr_variant`: the sun's half-rate tiled programs at the
+    /// full rate).
+    SunFullRate,
 }
 
 impl RrStrip {
@@ -320,6 +384,7 @@ impl RrStrip {
             && match self {
                 Self::Temporal(_) => blend != RrRtBlend::Off,
                 Self::Spatial => blend == RrRtBlend::Raw || (blend != RrRtBlend::Off && full_res),
+                Self::SunFullRate => true,
             }
     }
 }
@@ -350,6 +415,9 @@ pub fn rr_rt_blend() -> RrRtBlend {
 
 /// The stripped sibling program `h` has under `blend`, if any.
 pub fn rr_strip(h: u64, blend: RrRtBlend) -> Option<RrStrip> {
+    if SUN_FULL_RATE_PROGRAMS.contains(&h) {
+        return Some(RrStrip::SunFullRate);
+    }
     let cap = match blend {
         RrRtBlend::Off => return None,
         RrRtBlend::Strip(cap) => cap,
@@ -394,6 +462,10 @@ fn feed_rr_strip(strip: Option<RrStrip>, f: &mut Feed) -> bool {
         }
         Some(RrStrip::Spatial) => {
             f.u64(RR_SPATIAL_TAG);
+            true
+        }
+        Some(RrStrip::SunFullRate) => {
+            f.u64(RR_SUN_FULL_RATE_TAG);
             true
         }
         None => false,
@@ -511,6 +583,17 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// bounds and D3D12 gives zero past it, as the console's range check does.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). As a 2D array such a read gets nothing, so distant street lamps
+/// light nothing. From VODKA 0.8.0 (PandaChanMan#1221, GPL-3.0). `LARP_CUBE_ARRAYS=0` disables.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// Programs of one console wave per group whose waterfall loops read a lane of a value by each
 /// lane's own index (`lower::snapshot_reads`): every thread stores the value to a snapshot in
 /// LDS where every lane runs, the group meets, and each read is a load of the snapshot at the
@@ -577,6 +660,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`]: the byte offset of the sample that reads a cube array.
+    pub cube_array_sample: Option<usize>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// [`SNAPSHOT_LANE_READS`].
@@ -607,6 +692,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(
             h,
@@ -635,6 +721,7 @@ thread_local! {
             exchanged_adds: false,
             rounded_points: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
             uint_buffer: None,
             snapshots: false,
             shadow_atlas: false,
@@ -912,6 +999,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 const WIDE_JOINS_TAG: u64 = 40;
 const RR_TEMPORAL_TAG: u64 = 0x5252_5f42_4c45_4e44;
 const RR_SPATIAL_TAG: u64 = 0x5252_5f53_5041_5449;
+const RR_SUN_FULL_RATE_TAG: u64 = 0x5252_5f53_554e_5f46;
 const RT_PROCEDURAL_TAG: u64 = 44;
 const RT_POSITIONS_6_10_TAG: u64 = 45;
 const RT_NVAPI_OP98_TAG: u64 = 0x4e56_4f50_3938;
@@ -1079,6 +1167,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             exchanged_adds,
             rounded_points,
             bounded_scalar_reads,
+            cube_array_sample,
             uint_buffer,
             snapshots,
             shadow_atlas,
@@ -1126,6 +1215,10 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             f.u64(21);
             f.u32(1);
             f.u8(decal_finite_math);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(23);
+            f.usize(offset);
         }
         if !decal_guarded_reciprocals.is_empty() {
             f.u64(22);
@@ -1924,6 +2017,27 @@ mod rr_blend_cache_tests {
         ] {
             assert_eq!(engaged(blend, rr, full), expected, "{blend:?} rr_denoising={rr} full_res={full}");
         }
+    }
+
+    #[test]
+    fn the_sun_classing_has_its_full_rate_only_in_the_sibling_bound_while_rr_denoises() {
+        for h in SUN_FULL_RATE_PROGRAMS {
+            for blend in [RrRtBlend::Off, RrRtBlend::Strip(0.5), RrRtBlend::Raw] {
+                let strip = rr_strip(h, blend);
+                assert_eq!(strip, Some(RrStrip::SunFullRate), "{h:016x} {blend:?}");
+                for full in [false, true] {
+                    assert!(strip.unwrap().engaged(blend, true, full));
+                    assert!(!strip.unwrap().engaged(blend, false, full));
+                }
+            }
+        }
+        // Each rule is one of `CODE`'s, for each pass, and its digest is its own.
+        for &(len, fnv, from) in &SUN_FULL_RATE_RULES {
+            assert_eq!(CODE.iter().filter(|r| r.len == len && r.fnv == fnv && r.from == from).count(), 1);
+        }
+        let sun = digest_for(Some(RrStrip::SunFullRate));
+        assert_ne!(sun, NO_RULES);
+        assert_ne!(sun, digest_for(Some(RrStrip::Spatial)));
     }
 
     #[test]

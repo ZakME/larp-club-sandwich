@@ -21,6 +21,8 @@
 | **VIctory Suspect (`v1.0`)** | Streaming | Adaptive DirectStorage staging floor (`dstorage.rs`: 128 MiB on 20+ GiB RAM, 64 MiB on 14+ GiB) |
 | **DarlingLucia (`v2.4.20`)** | Camera, Population & Audio | Dry DSP reverb mode (`LARP_DSP_CONVOLVE=dry`), custom 1P/3P on-foot & vehicle FOV sliders (`fov.rs`), live crowd/traffic density scaling (`population.rs`), mouse-wheel sniper scope zoom fix (`scopezoom.rs`) |
 | **Fidelity** | RT Shadows & Clarity | Raw Reflections bypass for DLSS Ray Reconstruction (`rr_raw.rs`), pixel-shader branch mip fix (`LARP_QUAD_BRANCHES`), 25 RT sun & local-light shadow shaders (HLSL source in `source/shaders/replace/`, compiled to `bin/shader-replace/`) |
+| **Beer (Foxhound, via Fidelity)** | Ray Reconstruction | Skin SSS guide (with VRAM fix), water and glass layer guides, water ray-number fix, moving-object reflection motion, specular motion vectors, raw sun shadow for RR (`rr_skin.rs`, `rr_layers.rs`, `rr_rays.rs`, `rr_objects.rs`, `rr_sun.rs`) |
+| **Amelo32 (`larp` fork)** | Fixes | RT local-light shadow tile rules (from Fidelity), volumetric fog table-word fix (from LarpCity #6436), RR guide depth-plane fix |
 | **LarpSandwich** | HUD, Fixes & Packaging | F9 performance overlay (`AVG fps` / `1% low` / `MAX fps`), F10 settings menu with live DLSS 5 controls, Ray Reconstruction guide-buffer stability fix, `F6` First-Person hotkey (leaving `F7` free for Menyoo), head-turn mouse smoothing (`LARP_MOUSE_SMOOTH=auto`), universal hardware auto-detection, 12 curated presets, and portable `x86-64-v3` packaging |
 
 ---

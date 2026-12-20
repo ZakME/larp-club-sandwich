@@ -3998,7 +3998,7 @@ void comp_main()
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
                                 [loop]
-                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                for (uint ss_k = 0u; ss_k < LARP_SUN_SS_EXTRA; ss_k++)
                                 {
                                     float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
                                     bool ss_hit = false;
@@ -7428,7 +7428,7 @@ void comp_main()
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
                                         [loop]
-                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        for (uint ss_k = 0u; ss_k < LARP_SUN_SS_EXTRA; ss_k++)
                                         {
                                             float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
                                             bool ss_hit = false;
@@ -11722,7 +11722,7 @@ void comp_main()
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
                                 [loop]
-                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                for (uint ss_k = 0u; ss_k < LARP_SUN_SS_EXTRA; ss_k++)
                                 {
                                     float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
                                     bool ss_hit = false;
@@ -14999,7 +14999,7 @@ void comp_main()
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ss_near;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
                                         [loop]
-                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        for (uint ss_k = 0u; ss_k < LARP_SUN_SS_EXTRA; ss_k++)
                                         {
                                             float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
                                             bool ss_hit = false;

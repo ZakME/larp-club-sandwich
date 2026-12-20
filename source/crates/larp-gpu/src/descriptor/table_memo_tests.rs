@@ -1672,24 +1672,24 @@ fn split_execute_indirect_2688x1560_matches_across_all_w4_levers() {
         probe_state.compute.push(Root::Table(table_addr));
         probe_state.compute.push(Root::Table(table_addr));
         // 1) Missing bound heap -> None.
-        assert_eq!(probe_state.rr_resolve_lookup(), None);
+        assert_eq!(probe_state.rr_resolve_lookup(crate::rrhit::VIEW, true), None);
         // 2) Wrong heap kind (sampler heap in slot 0) -> None.
         let sampler_heap = crate::descriptor::test_sampler_heap(table_addr, 256);
         probe_state.heaps[0] = (&*sampler_heap as *const _) as usize;
-        assert_eq!(probe_state.rr_resolve_lookup(), None);
+        assert_eq!(probe_state.rr_resolve_lookup(crate::rrhit::VIEW, true), None);
         // 3) Misaligned root table base (`+4 B`) -> None.
         probe_state.heaps[0] = heap_key;
         probe_state.compute[1] = Root::Table(table_addr + 4);
-        assert_eq!(probe_state.rr_resolve_lookup(), None);
+        assert_eq!(probe_state.rr_resolve_lookup(crate::rrhit::VIEW, true), None);
         probe_state.compute[1] = Root::Table(table_addr);
         // 4) Small 32-slot heap (covers VIEW +64 B, rejects REFL_CBV +4128 B) -> source found, CBV None.
         let mut small_heap = crate::descriptor::test_view_heap_with_count(32);
         small_heap.start = table_addr;
         probe_state.heaps[0] = (&*small_heap as *const _) as usize;
-        assert_eq!(probe_state.rr_resolve_lookup(), Some((rr_source_id, None)));
+        assert_eq!(probe_state.rr_resolve_lookup(crate::rrhit::VIEW, true), Some((rr_source_id, None)));
         // 5) Full 256-slot shader-visible view heap -> resolves exact source + [2688.0, 1560.0] CBV!
         probe_state.heaps[0] = heap_key;
-        assert_eq!(probe_state.rr_resolve_lookup(), Some((rr_source_id, Some([2688.0, 1560.0]))));
+        assert_eq!(probe_state.rr_resolve_lookup(crate::rrhit::VIEW, true), Some((rr_source_id, Some([2688.0, 1560.0]))));
     }
 
     let mut cache_probe_slots = Box::new(Slots([[0; 8]; 16]));
@@ -1736,7 +1736,7 @@ fn split_execute_indirect_2688x1560_matches_across_all_w4_levers() {
         });
 
         // Exercise production `State::rr_resolve_lookup()` under this arm's `GUEST_READ_FAST` setting.
-        assert_eq!(state.rr_resolve_lookup(), Some((rr_source_id, Some([2688.0, 1560.0]))));
+        assert_eq!(state.rr_resolve_lookup(crate::rrhit::VIEW, true), Some((rr_source_id, Some([2688.0, 1560.0]))));
 
         let mut split_dispatches = Vec::new();
         let mut bindings = Vec::new();

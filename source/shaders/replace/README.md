@@ -13,7 +13,7 @@ plus the four headers they include:
 | `<hash>.compute.views` / `.interface` | Binding declarations shipped beside the matching `.dxil` |
 | `view_heap_layout.hlsli` | Descriptor heap layout (null slot, view limit, shared slot) |
 | `sun_leaf_alpha.hlsli` | Alpha-tested foliage for RT sun shadows |
-| `sun_supersample.hlsli` | 4-ray sun shadow supersampling above Low |
+| `sun_supersample.hlsli` | Sun shadow supersampling above Low: off in LarpSandwich (`LARP_SUN_SS_EXTRA` = 0; Fidelity used 3 extra rays, which left shadows faint and blurred in play) |
 | `trace_shadow_rays.hlsli` | Shared shadow-ray tracing for local lights |
 
 ## Building
@@ -33,7 +33,9 @@ dxc -nologo -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis \
 (`-Gis` is dropped for shaders that use `min16` types; `-enable-16bit-types` is added when the first
 line is `// larp-build: -enable-16bit-types`.)
 
-**Verified:** with Windows Kit `10.0.26100.0` `dxc.exe` and the flags above, all 50 shipped files
+With `LARP_SUN_SS_EXTRA` at 0 the 20 sun programs differ from Fidelity's binaries; add `-DLARP_SUN_SS_EXTRA=3u` to rebuild those.
+
+**Verified (Fidelity's original, before that change):** with Windows Kit `10.0.26100.0` `dxc.exe` and the flags above, all 50 shipped files
 (25 base + 25 `heap-2097152`) rebuild byte-for-byte identical to the binaries in `bin\shader-replace\`.
 
 ## Runtime

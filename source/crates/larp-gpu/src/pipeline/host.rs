@@ -782,6 +782,9 @@ pub(crate) struct HostPipeline {
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Draws the title's skin light resolve: the skin guide's passes go
+    /// around its runs (`crate::rr_skin`, `crate::draw::State::skin_guide`).
+    pub(crate) skin_resolve: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -1777,6 +1780,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                skin_resolve: false,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -1890,6 +1894,7 @@ impl HostPipeline {
                     && s.canon_unused_cbvs.is_empty()
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
+            let skin_resolve = crate::rr_skin::resolves(&bound);
             return Some(HostPipeline {
                 uber: None,
                 rr_strip: None,
@@ -1906,6 +1911,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                skin_resolve,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -2067,6 +2073,7 @@ impl HostPipeline {
                 Some(candidate.finish(pso))
             })
         });
+        let skin_resolve = crate::rr_skin::resolves(&bound);
         Some(HostPipeline {
             uber,
             rr_strip: None,
@@ -2083,6 +2090,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            skin_resolve,
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             group_base: None,
@@ -2375,6 +2383,15 @@ fn rr_strip_sibling(
     root: &ID3D12RootSignature,
     name: impl FnOnce(&[u8]) -> String,
 ) -> Option<RrStripSibling> {
+    // A replaced program with a Ray Reconstruction variant of its replacement
+    // (`crate::shader_replace::rr_variant`): the sun's half-rate tiled programs, which run the
+    // code of their full-rate siblings only while DLSS-RR denoises.
+    if !stage.quad && !stage.fallback && stage.specialized.is_none() && stage.translated().replaced {
+        let stock = stage.translated();
+        if let Some(code) = crate::shader_replace::rr_variant(&stage.shader.hash, stage.shader.stage, &stock.host) {
+            return rr_replacement_sibling(stage, device, root, name, &code);
+        }
+    }
     let strip = stage.shader.rr_strip()?;
     let hash = &stage.shader.hash;
     let stock = stage.translated();
@@ -2408,6 +2425,43 @@ fn rr_strip_sibling(
         }
         Err(error) => {
             tracing::warn!(%hash, %error, "rr strip variant: refused, the stock program stays bound");
+            None
+        }
+    }
+}
+
+/// The second pipeline of a replaced program from the Ray Reconstruction variant of its replacement
+/// (`code`), bound in place of the replacement only while DLSS-RR denoises ([`RrStrip::SunFullRate`]'s
+/// rule): without Ray Reconstruction the replacement in use runs alone and the variant costs no time
+/// on the card, only this pipeline.
+///
+/// [`RrStrip::SunFullRate`]: larp_shader::emit::RrStrip::SunFullRate
+fn rr_replacement_sibling(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: impl FnOnce(&[u8]) -> String,
+    code: &[u8],
+) -> Option<RrStripSibling> {
+    let hash = &stage.shader.hash;
+    if super::blobs::is_cached_only() {
+        return None;
+    }
+    let variant_native = larp_shader::emit::sites::nvapi_op98() && larp_shader::emit::uses_nvapi_op98(code);
+    if variant_native != stage.nvapi_extn_param.is_some() {
+        tracing::warn!(%hash, "rr replacement variant: native NVAPI extension binding differs from stock, the replacement stays bound");
+        return None;
+    }
+    let strip = larp_shader::emit::RrStrip::SunFullRate;
+    let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
+    match compute_pipeline(device, root, cs, &name(code), variant_native) {
+        Ok(pso) => {
+            tracing::info!(%hash, ?strip, "rr replacement variant: made");
+            crate::host::name(&pso, || format!("{hash} rr replacement"));
+            Some(RrStripSibling { strip, pso })
+        }
+        Err(error) => {
+            tracing::warn!(%hash, %error, "rr replacement variant: refused, the replacement stays bound");
             None
         }
     }
@@ -3135,6 +3189,7 @@ impl HostPipeline {
             slots: 0,
             inputs: Vec::new(),
             rects: false,
+            skin_resolve: false,
             state: String::new(),
             samples: 1,
             sample_mask: u32::MAX,

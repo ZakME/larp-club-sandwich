@@ -65,6 +65,8 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// VSync, live (`larp_gpu::set_vsync`), kept in the menu file (`vsync`) where the launcher reads it.
+    Vsync,
 }
 
 struct Section {
@@ -85,7 +87,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval", "+stretch"]),
+            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "*vsync", "sync_interval", "+stretch"]),
             ("look.section.image", &["gamma", "exposure", "hud_placement", "hud_scale"]),
             ("look.section.panels", &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
             ("look.section.language", &["language"]),
@@ -244,6 +246,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*vsync" {
+                                return Some(Item::Vsync);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -300,6 +305,43 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs
 }
 
+/// The rows `first..=last` of a list of `len` shown in `room` rows, keeping `focus` inside (and off the
+/// "..." rows that mark a cut end).
+fn list_window(len: usize, room: usize, focus: usize) -> (usize, usize) {
+    if len <= room || room < 3 {
+        return (0, len.saturating_sub(1));
+    }
+    let focus = focus.min(len - 1);
+    let mut first = focus.saturating_sub(room / 2);
+    if first + room > len {
+        first = len - room;
+    }
+    // A cut start's "..." row must not hide the focus: shift down one; likewise at the end.
+    if first > 0 && first == focus {
+        first -= 1;
+    }
+    let mut last = first + room - 1;
+    if last + 1 < len && last == focus {
+        first += 1;
+        last += 1;
+    }
+    (first, last)
+}
+
+/// VSync as the menu file has it, else as the run started (`LARP_VSYNC`).
+fn vsync_wanted(s: &State) -> bool {
+    match menu::value(s, "vsync").as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("on" | "1" | "true" | "yes") => true,
+        Some(_) => false,
+        None => std::env::var("LARP_VSYNC").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
+    }
+}
+
+fn set_vsync(s: &mut State, on: bool) {
+    larp_gpu::set_vsync(on);
+    menu::set_value(s, "vsync", Some(if on { "on" } else { "off" }));
+}
+
 /// Whether the search tab (the last) is the one shown.
 fn searching(s: &State) -> bool {
     s.menu.look.search.is_some()
@@ -322,6 +364,7 @@ fn item_label(s: &State, item: &Item) -> Option<String> {
                 })
         }
         Item::KeyboardDriving => t("controls.keyboard_driving.label").to_owned(),
+        Item::Vsync => "VSync".to_owned(),
         Item::Heap => t("look.heap.label").to_owned(),
         Item::See => t("look.see.label").to_owned(),
         Item::Console => t("look.console.label").to_owned(),
@@ -415,6 +458,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::Vsync => Some((2, usize::from(vsync_wanted(s)))),
         _ => None,
     }
 }
@@ -453,6 +497,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::Vsync => set_vsync(s, to != 0),
         Item::Restart | Item::Export | Item::Import => {}
     }
 }
@@ -611,6 +656,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Console) => {
                 if act & RESET == 0 || menu::series_s(s) {
                     menu::switch_console(s);
+                }
+            }
+            Some(Item::Vsync) => {
+                let now = vsync_wanted(s);
+                let to = if act & RESET != 0 { false } else { !now };
+                if to != now {
+                    set_vsync(s, to);
                 }
             }
             Some(Item::KeyboardDriving) => {
@@ -786,6 +838,17 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Vsync => {
+                    let on = vsync_wanted(s);
+                    Line::Row {
+                        label: "VSync".to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     Line::Row {
@@ -936,6 +999,12 @@ fn view(s: &State) -> View {
             t("look.restart.about").to_owned(),
             Vec::new(),
             Vec::new(),
+        ),
+        Some(Item::Vsync) => (
+            "VSync".to_owned(),
+            "Syncs frames to the display's refresh so the picture does not tear (recommended on TVs without VRR). Adds a little latency.".to_owned(),
+            vec![(t("menu.choice.off").to_owned(), !vsync_wanted(s)), (t("menu.choice.on").to_owned(), vsync_wanted(s))],
+            vec![format!("{}\t", super::file::when_localized(When::Now))],
         ),
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
@@ -1965,9 +2034,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         hy += 14.0;
         tracked(&mut c, geo.x(hx0), geo.y(hy), &upper(&v.words.options, v.chinese), head_font, L_FAINT, geo.s(2.5));
         hy += 34.0;
+        // A long list (DLSS 5's 0 - 100 %) shows a window around the choice in focus (the cursor's
+        // while choosing, else the current one), with "..." where it is cut, so it never runs off.
+        let room = (((bottom - 10.0 - hy) / 34.0).floor().max(3.0) as usize).min(11);
+        let (first, last) = list_window(v.options.len(), room, v.choosing.or_else(|| v.options.iter().position(|o| o.1)).unwrap_or(0));
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > bottom - 10.0 {
-                break;
+            if n < first || n > last {
+                continue;
+            }
+            if (n == first && first > 0) || (n == last && last + 1 < v.options.len()) {
+                c.text(geo.x(hx0 + 12.0), geo.y(hy), "...", help_font, L_FAINT);
+                hy += 34.0;
+                continue;
             }
             if v.choosing == Some(n) {
                 c.rect(geo.x(hx0), geo.y(hy - 16.0), geo.x(hx1), geo.y(hy + 16.0), L_WHITE, 1.0, true);
@@ -2068,6 +2146,20 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_choice_lists_keep_the_focus_visible() {
+        for len in [5usize, 12, 102] {
+            for focus in 0..len {
+                let (f, l) = super::list_window(len, 9, focus);
+                assert!(l < len && l - f + 1 <= 9.max(len.min(9)));
+                assert!(focus >= f && focus <= l, "focus {focus} in {f}..={l} of {len}");
+                if len > 9 {
+                    assert!(!(f > 0 && focus == f) && !(l + 1 < len && focus == l), "focus {focus} on a ... row");
+                }
+            }
+        }
+    }
 
     #[test]
     fn untested_tabs() {

@@ -21007,6 +21007,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        crate::list::thin_frame(std::time::Instant::now());
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
@@ -22798,6 +22799,10 @@ impl Host {
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         trim_upload_pool_idle();
+        // DLSS 5 on the finished picture (VODKA's openNR design): every path below shows the
+        // enhanced copy, and the title keeps its own picture and history unchanged.
+        let enhanced = crate::nr::present(self, shown);
+        let shown: &crate::resource::HostTexture = enhanced.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
