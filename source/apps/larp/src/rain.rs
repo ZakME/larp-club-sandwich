@@ -728,6 +728,15 @@ extern "system" fn hook_update_dynamic() {
     unsafe { tick() };
 }
 
+/// Whether `LARP_RAIN_FIX` enables the free-roam rain fix at startup.
+/// Enabled by default; `0`, `off`, `false`, or `no` disables it.
+fn parse_enabled(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
 /// Install before the title starts, even when initially off, so F10 works
 /// without restarting. Share the built-in weather hook if it was installed.
 pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool) {
@@ -753,8 +762,7 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
             return;
         }
     }
-    let default_on =
-        std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    let default_on = parse_enabled(std::env::var("LARP_RAIN_FIX").ok().as_deref());
     let _ = SITE.set(Site {
         base,
         globals: w.globals,
@@ -1279,5 +1287,22 @@ mod tests {
         cache.clear();
         assert!(cache.check(types.table, 8, true));
         assert_eq!(REGION_PROBES.get(), before_clear + 1);
+    }
+
+    #[test]
+    fn rain_fix_defaults_on_and_allows_opt_out() {
+        assert!(parse_enabled(None));
+        assert!(parse_enabled(Some("")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some(" 1 ")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("yes")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some(" 0 ")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(!parse_enabled(Some("OFF")));
+        assert!(!parse_enabled(Some("false")));
+        assert!(!parse_enabled(Some("no")));
     }
 }

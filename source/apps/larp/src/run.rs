@@ -394,6 +394,11 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // (LMB 0.8.0) The water disturbers' order against their rotation (LARP_WATER_DISTURBER_ORDER,
+    // build 1.0.2.1 only), before the title runs and before the lock's host hook goes in
+    // (`install_spin_and_recomp`): it checks the lock routine's own bytes.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

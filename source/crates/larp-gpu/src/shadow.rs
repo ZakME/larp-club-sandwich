@@ -101,15 +101,10 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
-    /// The last frame [`draw::State::heap_buffers`] refreshed this unwatched
-    /// copy (`u64::MAX`: never). Replaces a global `Mutex<FastMap>` lookup per
-    /// span during the once-per-frame heap views pass.
-    whole_refresh_frame: AtomicU64,
-    /// Serializes concurrent whole-frame refreshes of this single unwatched
-    /// shadow under `LARP_WHOLE_ATOMIC=1` (eliminating the global `WHOLE`
-    /// mutex while ensuring losing threads wait until the winner's `refresh`
-    /// finishes before submitting).
-    whole_refresh_lock: Mutex<u64>,
+    /// (LMB 0.8.0) What of this unwatched copy the frame's whole refreshes have covered, by byte
+    /// range: a second request in the same frame for a range not yet covered is refreshed too,
+    /// where a frame number alone skipped it and left that range stale.
+    whole_refresh: WholeGate,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -2186,53 +2181,88 @@ pub(crate) fn memory() -> [u64; 6] {
     ]
 }
 
-// SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
-// written only on the submitting thread.
-/// Per-shadow whole-frame refresh gate (`LARP_WHOLE_ATOMIC=1`):
-/// lock-free `Acquire` fast path once `frame` is covered; per-shadow mutex
-/// completion barrier on miss so concurrent callers wait for `f()` to finish.
-fn refresh_frame_once(
-    done_slot: &AtomicU64,
-    lock: &Mutex<u64>,
+const NO_COVER: u64 = u64::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Covered {
     frame: u64,
-    every: u64,
-    f: impl FnOnce(),
-) {
-    if frame == u64::MAX {
-        return;
-    }
-    let step = every.max(1);
-    let done = done_slot.load(Ordering::Acquire);
-    if done != u64::MAX && frame < done.saturating_add(step) {
-        return;
-    }
-    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != u64::MAX && frame < (*last).saturating_add(step) {
-        return;
-    }
-    f();
-    *last = frame;
-    done_slot.store(frame, Ordering::Release);
+    from: u64,
+    to: u64,
 }
 
-/// Atomically claims `frame` iff `frame != u64::MAX` and `last == u64::MAX || frame >= last + every.max(1)`.
-fn claim_frame(last: &AtomicU64, frame: u64, every: u64) -> bool {
+type Unrefreshed = [Option<(u64, u64)>; 2];
+
+fn unrefreshed(covered: Option<Covered>, frame: u64, every: u64, from: u64, to: u64) -> (Unrefreshed, Option<Covered>) {
     if frame == u64::MAX {
-        return false;
+        return ([None, None], covered);
     }
-    let step = every.max(1);
-    let mut prev = last.load(Ordering::Relaxed);
-    loop {
-        if prev != u64::MAX && frame < prev.saturating_add(step) {
+    match covered.filter(|c| frame < c.frame.saturating_add(every.max(1))) {
+        None => ([Some((from, to)), None], Some(Covered { frame, from, to })),
+        Some(c) => (
+            [(from < c.from).then_some((from, c.from)), (to > c.to).then_some((c.to, to))],
+            Some(Covered { frame: c.frame, from: from.min(c.from), to: to.max(c.to) }),
+        ),
+    }
+}
+
+fn packed_cover(base: u64, c: Covered) -> u64 {
+    let offset = |at: u64| at.checked_sub(base).and_then(|o| u32::try_from(o).ok());
+    match (offset(c.from), offset(c.to)) {
+        (Some(lo), Some(hi)) => u64::from(lo) << 32 | u64::from(hi),
+        _ => NO_COVER,
+    }
+}
+
+struct WholeGate {
+    frame: AtomicU64,
+    cover: AtomicU64,
+    lock: Mutex<Option<Covered>>,
+}
+
+impl WholeGate {
+    fn new() -> Self {
+        Self { frame: AtomicU64::new(u64::MAX), cover: AtomicU64::new(NO_COVER), lock: Mutex::new(None) }
+    }
+
+    fn covers(&self, base: u64, frame: u64, every: u64, from: u64, to: u64) -> bool {
+        let at = self.frame.load(Ordering::Acquire);
+        if at == u64::MAX || frame == u64::MAX || frame >= at.saturating_add(every.max(1)) {
             return false;
         }
-        match last.compare_exchange_weak(prev, frame, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(seen) => prev = seen,
+        let cover = self.cover.load(Ordering::Acquire);
+        cover != NO_COVER
+            && self.frame.load(Ordering::Acquire) == at
+            && base + (cover >> 32) <= from
+            && to <= base + (cover & 0xFFFF_FFFF)
+    }
+
+    fn publish(&self, base: u64, c: Covered) {
+        if self.frame.load(Ordering::Relaxed) != c.frame {
+            self.cover.store(NO_COVER, Ordering::Release);
+            self.frame.store(c.frame, Ordering::Release);
+        }
+        self.cover.store(packed_cover(base, c), Ordering::Release);
+    }
+
+    fn refresh_once(&self, base: u64, frame: u64, every: u64, (from, to): (u64, u64), f: impl FnOnce(Unrefreshed)) {
+        if self.covers(base, frame, every, from, to) {
+            return;
+        }
+        let mut covered = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (spans, now) = unrefreshed(*covered, frame, every, from, to);
+        if spans.iter().all(Option::is_none) {
+            return;
+        }
+        f(spans);
+        if let Some(now) = now {
+            *covered = Some(now);
+            self.publish(base, now);
         }
     }
 }
 
+// SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
+// written only on the submitting thread.
 unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
@@ -2291,27 +2321,27 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
-    /// Atomically claims the unwatched whole-copy refresh for `frame` (at most
-    /// once per `every.max(1)` frames) using a lock-free CAS loop on
-    /// `self.whole_refresh_frame`.
-    #[allow(dead_code)]
-    pub(crate) fn claim_whole_frame(&self, frame: u64, every: u64) -> bool {
-        claim_frame(&self.whole_refresh_frame, frame, every)
-    }
-
     /// Per-shadow whole-frame refresh gate (`LARP_WHOLE_ATOMIC=1`):
     /// - Fast path: single `Acquire` atomic load returns immediately once
     ///   `frame` is within `every` of the last completed refresh (zero locks).
     /// - Slow path: acquires only this shadow's `whole_refresh_lock`, runs `f`
     ///   if still due, then publishes `frame` with `Release` so any concurrent
     ///   thread on the same shadow waits until `f()` completes before submitting.
-    pub(crate) fn refresh_whole_once(&self, frame: u64, every: u64, f: impl FnOnce()) {
-        refresh_frame_once(&self.whole_refresh_frame, &self.whole_refresh_lock, frame, every, f);
+    pub(crate) fn refresh_whole_once(&self, frame: u64, every: u64, from: u64, to: u64, mut f: impl FnMut(u64, u64)) {
+        self.whole_refresh.refresh_once(self.start, frame, every, (from, to), |spans| {
+            spans.into_iter().flatten().for_each(|(from, to)| f(from, to));
+        });
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn try_mark_whole_frame(&self, frame: u64) -> bool {
-        self.claim_whole_frame(frame, 1)
+    /// The parts of `from..to` this frame's whole refreshes have not yet covered (all of it for
+    /// a watched copy, whose refresh copies only what changed), marked covered as they are given.
+    pub(crate) fn unrefreshed_in_frame(&self, frame: u64, from: u64, to: u64) -> [Option<(u64, u64)>; 2] {
+        if !self.unwatched() {
+            return [Some((from, to)), None];
+        }
+        let mut out = [None, None];
+        self.whole_refresh.refresh_once(self.start, frame, 1, (from, to), |spans| out = spans);
+        out
     }
 
     /// The buffer object backing an uploaded copy, if any.
@@ -2518,8 +2548,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
-            whole_refresh_frame: AtomicU64::new(u64::MAX),
-            whole_refresh_lock: Mutex::new(u64::MAX),
+            whole_refresh: WholeGate::new(),
             window: false,
             mapped: false,
             owned: false,
@@ -6941,82 +6970,94 @@ mod card_dirty_tests {
 
 #[cfg(test)]
 mod whole_frame_tests {
-    use super::claim_frame;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use super::{Unrefreshed, WholeGate};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
+
+    const SPAN: (u64, u64) = (0x100, 0x200);
+
+    fn spans(gate: &WholeGate, frame: u64, from: u64, to: u64) -> Unrefreshed {
+        let mut out = [None, None];
+        gate.refresh_once(0, frame, 1, (from, to), |s| out = s);
+        out
+    }
+
+    fn claim(gate: &WholeGate, frame: u64, every: u64) -> bool {
+        let mut claimed = false;
+        gate.refresh_once(0, frame, every, SPAN, |_| claimed = true);
+        claimed
+    }
 
     #[test]
     fn claim_whole_frame_succeeds_at_frame_zero_and_blocks_repeat() {
-        let last = AtomicU64::new(u64::MAX);
-        assert!(claim_frame(&last, 0, 1));
-        assert!(!claim_frame(&last, 0, 1));
-        assert!(claim_frame(&last, 1, 1));
-        assert!(!claim_frame(&last, 1, 1));
-        assert_eq!(last.load(Ordering::Relaxed), 1);
+        let gate = WholeGate::new();
+        assert!(claim(&gate, 0, 1));
+        assert!(!claim(&gate, 0, 1));
+        assert!(claim(&gate, 1, 1));
+        assert!(!claim(&gate, 1, 1));
+        assert_eq!(gate.frame.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn claim_whole_frame_ignores_stale_earlier_frame() {
-        let last = AtomicU64::new(u64::MAX);
-        assert!(claim_frame(&last, 10, 1));
-        assert!(!claim_frame(&last, 9, 1));
-        assert_eq!(last.load(Ordering::Relaxed), 10);
-        assert!(!claim_frame(&last, 10, 1));
-        assert!(claim_frame(&last, 11, 1));
+        let gate = WholeGate::new();
+        assert!(claim(&gate, 10, 1));
+        assert!(!claim(&gate, 9, 1));
+        assert_eq!(gate.frame.load(Ordering::Relaxed), 10);
+        assert!(!claim(&gate, 10, 1));
+        assert!(claim(&gate, 11, 1));
     }
 
     #[test]
     fn claim_whole_frame_respects_every_gt_one_and_saturates() {
-        let last = AtomicU64::new(u64::MAX);
-        assert!(claim_frame(&last, 100, 3));
-        assert!(!claim_frame(&last, 101, 3));
-        assert!(!claim_frame(&last, 102, 3));
-        assert!(claim_frame(&last, 103, 3));
-        let near_end = AtomicU64::new(u64::MAX - 2);
-        assert!(!claim_frame(&near_end, u64::MAX - 1, 3));
-        assert!(!claim_frame(&near_end, u64::MAX - 2, 3));
-        assert_eq!(near_end.load(Ordering::Relaxed), u64::MAX - 2);
+        let gate = WholeGate::new();
+        assert!(claim(&gate, 100, 3));
+        assert!(!claim(&gate, 101, 3));
+        assert!(!claim(&gate, 102, 3));
+        assert!(claim(&gate, 103, 3));
+        let near_end = WholeGate::new();
+        assert!(claim(&near_end, u64::MAX - 2, 3));
+        assert!(!claim(&near_end, u64::MAX - 1, 3));
+        assert!(!claim(&near_end, u64::MAX - 2, 3));
+        assert_eq!(near_end.frame.load(Ordering::Relaxed), u64::MAX - 2);
     }
 
     #[test]
     fn claim_whole_frame_takes_every_zero_as_one_and_never_claims_the_sentinel() {
-        let last = AtomicU64::new(u64::MAX);
-        assert!(!claim_frame(&last, u64::MAX, 1));
-        assert_eq!(last.load(Ordering::Relaxed), u64::MAX);
-        assert!(claim_frame(&last, 7, 0));
-        assert!(!claim_frame(&last, 7, 0));
-        assert!(claim_frame(&last, 8, 0));
-        assert!(!claim_frame(&last, u64::MAX, 0));
-        assert_eq!(last.load(Ordering::Relaxed), 8);
-        let near_end = AtomicU64::new(u64::MAX - 1);
-        assert!(!claim_frame(&near_end, u64::MAX, 1));
-        assert_eq!(near_end.load(Ordering::Relaxed), u64::MAX - 1);
+        let gate = WholeGate::new();
+        assert!(!claim(&gate, u64::MAX, 1));
+        assert_eq!(gate.frame.load(Ordering::Relaxed), u64::MAX);
+        assert!(claim(&gate, 7, 0));
+        assert!(!claim(&gate, 7, 0));
+        assert!(claim(&gate, 8, 0));
+        assert!(!claim(&gate, u64::MAX, 0));
+        assert_eq!(gate.frame.load(Ordering::Relaxed), 8);
+        let near_end = WholeGate::new();
+        assert!(claim(&near_end, u64::MAX - 1, 1));
+        assert!(!claim(&near_end, u64::MAX, 1));
+        assert_eq!(near_end.frame.load(Ordering::Relaxed), u64::MAX - 1);
     }
 
     #[test]
     fn refresh_whole_once_blocks_losers_until_winner_completes() {
-        use std::sync::{Arc, Barrier, Mutex};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let gate_frame = Arc::new(AtomicU64::new(u64::MAX));
-        let gate_lock = Arc::new(Mutex::new(u64::MAX));
+        use std::sync::atomic::AtomicBool;
+        let gate = Arc::new(WholeGate::new());
         let completed = Arc::new(AtomicBool::new(false));
         let runs = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(4));
         let mut handles = Vec::new();
         for _ in 0..4 {
-            let gf = Arc::clone(&gate_frame);
-            let gl = Arc::clone(&gate_lock);
+            let g = Arc::clone(&gate);
             let comp = Arc::clone(&completed);
             let r = Arc::clone(&runs);
             let b = Arc::clone(&start);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                super::refresh_frame_once(&gf, &gl, 7, 1, || {
+                g.refresh_once(0, 7, 1, SPAN, |_| {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     r.fetch_add(1, Ordering::Relaxed);
                     comp.store(true, Ordering::Release);
                 });
-                // Every thread leaving the gate MUST observe the winner having completed.
                 assert!(comp.load(Ordering::Acquire), "loser proceeded before winner completed refresh");
             }));
         }
@@ -7030,17 +7071,17 @@ mod whole_frame_tests {
     fn claim_whole_frame_8_threads_exactly_one_winner_per_frame() {
         const THREADS: usize = 8;
         const FRAMES: u64 = 200;
-        let last = Arc::new(AtomicU64::new(u64::MAX));
+        let gate = Arc::new(WholeGate::new());
         let wins: Arc<Vec<AtomicUsize>> = Arc::new((0..FRAMES).map(|_| AtomicUsize::new(0)).collect());
         let barrier = Arc::new(Barrier::new(THREADS));
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
-                let (last, wins, barrier) = (last.clone(), wins.clone(), barrier.clone());
+                let (gate, wins, barrier) = (gate.clone(), wins.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     for frame in 0..FRAMES {
                         barrier.wait();
                         for _ in 0..4 {
-                            if claim_frame(&last, frame, 1) {
+                            if claim(&gate, frame, 1) {
                                 wins[frame as usize].fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -7055,6 +7096,54 @@ mod whole_frame_tests {
         for (frame, n) in wins.iter().enumerate() {
             assert_eq!(n.load(Ordering::Relaxed), 1, "frame {frame}");
         }
+    }
+
+    #[test]
+    fn the_same_span_twice_in_a_frame_refreshes_once() {
+        let gate = WholeGate::new();
+        assert_eq!(spans(&gate, 5, 0x100, 0x200), [Some((0x100, 0x200)), None]);
+        assert_eq!(spans(&gate, 5, 0x100, 0x200), [None, None]);
+        assert_eq!(spans(&gate, 5, 0x140, 0x180), [None, None]);
+    }
+
+    #[test]
+    fn a_grown_span_refreshes_only_its_new_tail() {
+        let gate = WholeGate::new();
+        assert_eq!(spans(&gate, 5, 0x100, 0x200), [Some((0x100, 0x200)), None]);
+        assert_eq!(spans(&gate, 5, 0x100, 0x280), [None, Some((0x200, 0x280))]);
+        assert_eq!(spans(&gate, 5, 0x80, 0x280), [Some((0x80, 0x100)), None]);
+        assert_eq!(spans(&gate, 5, 0x40, 0x300), [Some((0x40, 0x80)), Some((0x280, 0x300))]);
+        assert_eq!(spans(&gate, 5, 0x380, 0x400), [None, Some((0x300, 0x400))]);
+        assert_eq!(spans(&gate, 5, 0x40, 0x400), [None, None]);
+    }
+
+    #[test]
+    fn the_next_frame_refreshes_the_whole_span_again() {
+        let gate = WholeGate::new();
+        assert_eq!(spans(&gate, 5, 0x100, 0x280), [Some((0x100, 0x280)), None]);
+        assert_eq!(spans(&gate, 6, 0x100, 0x200), [Some((0x100, 0x200)), None]);
+        assert_eq!(spans(&gate, 6, 0x100, 0x280), [None, Some((0x200, 0x280))]);
+        assert_eq!(spans(&gate, 6, 0x100, 0x280), [None, None]);
+    }
+
+    #[test]
+    fn a_covered_span_is_answered_without_the_lock() {
+        const BASE: u64 = 0x7000_0000_0000;
+        let gate = WholeGate::new();
+        gate.refresh_once(BASE, 5, 1, (BASE + 0x100, BASE + 0x200), |_| {});
+        let _held = gate.lock.lock().unwrap();
+        assert!(gate.covers(BASE, 5, 1, BASE + 0x140, BASE + 0x180));
+        assert!(gate.covers(BASE, 5, 1, BASE + 0x100, BASE + 0x200));
+        assert!(!gate.covers(BASE, 5, 1, BASE + 0x100, BASE + 0x240));
+        assert!(!gate.covers(BASE, 6, 1, BASE + 0x140, BASE + 0x180));
+    }
+
+    #[test]
+    fn a_cover_past_four_gib_of_its_base_takes_the_lock() {
+        let gate = WholeGate::new();
+        assert_eq!(spans(&gate, 5, 0, 1 << 33), [Some((0, 1 << 33)), None]);
+        assert!(!gate.covers(0, 5, 1, 0, 0x100));
+        assert_eq!(spans(&gate, 5, 0, 0x100), [None, None]);
     }
 }
 

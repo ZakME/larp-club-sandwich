@@ -7,16 +7,16 @@ use std::ffi::c_void;
 use larp_gpu::{dlss, ffx, mfg, nr, sampler, sharpen};
 
 #[test]
-fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
+fn contract_nyquist_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
     let console_word12 = |scale: f32| (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
     let effective_bias = |scale: f32| {
         let sec = console_word12(scale);
-        let off = sampler::auto_offset_for_scale(scale, sec);
+        let off = sampler::nyquist_offset_for_scale(scale, sec);
         sampler::level_bias_with_offset(0.0, sec, off)
     };
 
     // 1.0x DLAA: +1.0 offset -> 0.0 effective secondary bias (no -0.42 native shimmer).
-    assert_eq!(sampler::auto_offset_for_scale(1.0, -1.0), 1.0);
+    assert_eq!(sampler::nyquist_offset_for_scale(1.0, -1.0), 1.0);
     assert_eq!(effective_bias(1.0), 0.0);
 
     for &(label, scale) in &[
@@ -29,10 +29,10 @@ fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
         ("UltraPerformance 1/3", 1.0 / 3.0),
     ] {
         let eff = effective_bias(scale);
+        let want = scale.log2().clamp(sampler::AUTO_BIAS_FLOOR, 0.0);
         assert!(
-            (eff - sampler::AUTO_BIAS_FLOOR).abs() < 1e-4,
-            "{label}: effective bias {eff} left the {} floor",
-            sampler::AUTO_BIAS_FLOOR
+            (eff - want).abs() < 1e-4,
+            "{label}: effective bias {eff} diverged from Nyquist target {want}"
         );
     }
 
@@ -44,11 +44,12 @@ fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
         (0.50_f32, -32.0 / 16.0),
         (0.33_f32, -32.0 / 16.0),
     ] {
-        let off = sampler::auto_offset_for_scale(scale, q_sec);
+        let off = sampler::nyquist_offset_for_scale(scale, q_sec);
         let eff = sampler::level_bias_with_offset(0.0, q_sec, off);
+        let want = scale.log2().clamp(sampler::AUTO_BIAS_FLOOR, 0.0);
         assert!(
-            (eff - sampler::AUTO_BIAS_FLOOR).abs() <= 1.0 / 16.0,
-            "quantized scale={scale}: eff={eff}"
+            (eff - want).abs() <= 1.0 / 16.0,
+            "quantized scale={scale}: eff={eff} vs nyquist={want}"
         );
     }
 
@@ -57,6 +58,30 @@ fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
     assert_eq!(sampler::parse_secondary_mip_bias(Some("raw")), Some(0.0));
     assert_eq!(sampler::parse_secondary_mip_bias(Some("native")), Some(0.0));
     assert_eq!(sampler::parse_secondary_mip_bias(Some("-0.75")), Some(-0.75));
+}
+
+#[test]
+fn contract_default_mip_bias_follows_the_nvidia_dlss_guide_and_nyquist_stays_opt_in() {
+    let effective_bias = |env: Option<&str>, scale: f32| {
+        let sec = (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
+        sampler::level_bias_with_offset(0.0, sec, sampler::auto_offset_for_env(env, scale, sec))
+    };
+    let scales = [1.0_f32, 2.0 / 3.0, 0.58, 0.50];
+    let guide = [0.0_f32, -1.535, -1.736, -1.95];
+    let nyquist = [0.0_f32, -0.585, -0.786, -1.0];
+
+    for env in [None, Some(""), Some("auto"), Some("nvidia")] {
+        for (scale, want) in scales.into_iter().zip(guide) {
+            let eff = effective_bias(env, scale);
+            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs guide {want}");
+        }
+    }
+    for env in [Some("nyquist"), Some("soft")] {
+        for (scale, want) in scales.into_iter().zip(nyquist) {
+            let eff = effective_bias(env, scale);
+            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs nyquist {want}");
+        }
+    }
 }
 
 #[test]
@@ -141,6 +166,12 @@ fn contract_sr_and_rr_preset_defaults_and_explicit_overrides() {
     let rr_default = dlss::rr_preset_hints(0);
     assert_eq!(dlss::RR_PRESET_DEFAULT, 0);
     assert!(rr_default.iter().all(|&(_, p)| p == 0), "{rr_default:?}");
+
+    // Driver-aware RR default maps to explicit Preset F (6) on driver >= 580.00 (#188, #267),
+    // safely downgrading to Preset E (5) on older drivers.
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(580_00)), (dlss::RR_PRESET_F, false));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(566_36)), (dlss::RR_PRESET_E, true));
+    assert!(dlss::rr_preset_hints(dlss::RR_PRESET_F).iter().all(|&(_, p)| p == dlss::RR_PRESET_F));
 
     // Explicit d (4), e (5), f (6) overrides apply uniformly.
     for (name, code) in [("d", 4_u32), ("e", 5), ("f", 6)] {

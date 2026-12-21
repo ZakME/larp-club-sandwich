@@ -18908,11 +18908,13 @@ impl HostList {
                 deferred.copies_held.reserve(extra);
             }
             for (shadow, from, to) in spans {
-                if shadow.unwatched() && !shadow.try_mark_whole_frame(frame) {
+                let unrefreshed = shadow.unrefreshed_in_frame(frame, *from, *to);
+                if unrefreshed.iter().all(Option::is_none) {
                     continue;
                 }
-                let asked = to - from;
                 if shadow.only_held() {
+                    #[cfg(feature = "diagnostics")]
+                    let asked = to - from;
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
                     let first = match deferred.copies_held.entry(copy) {
                         std::collections::hash_map::Entry::Vacant(v) => {
@@ -18960,16 +18962,19 @@ impl HostList {
                         crate::regions::kept(*from as usize, len as usize);
                     }
                 } else {
-                    let len = shadow.clamp_len(*from, asked) as usize;
-                    let address = *from as usize;
-                    let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-                    if deferred.refreshed.insert(key) {
-                        deferred.copies.push(Step::Refresh(
-                            shadow.clone(),
-                            address,
-                            len,
-                            Ask::sized(crate::askwhy::Who::HeapViews, asked),
-                        ));
+                    for (from, to) in unrefreshed.into_iter().flatten() {
+                        let asked = to - from;
+                        let len = shadow.clamp_len(from, asked) as usize;
+                        let address = from as usize;
+                        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+                        if deferred.refreshed.insert(key) {
+                            deferred.copies.push(Step::Refresh(
+                                shadow.clone(),
+                                address,
+                                len,
+                                Ask::sized(crate::askwhy::Who::HeapViews, asked),
+                            ));
+                        }
                     }
                 }
             }
@@ -19019,20 +19024,19 @@ impl HostList {
             }
         }
         for (shadow, from, to) in &snap.non_owned {
-            if shadow.unwatched() && !shadow.try_mark_whole_frame(frame) {
-                continue;
-            }
-            let asked = to - from;
-            let len = shadow.clamp_len(*from, asked) as usize;
-            let address = *from as usize;
-            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-            if deferred.refreshed.insert(key) {
-                deferred.copies.push(Step::Refresh(
-                    shadow.clone(),
-                    address,
-                    len,
-                    Ask::sized(crate::askwhy::Who::HeapViews, asked),
-                ));
+            for (from, to) in shadow.unrefreshed_in_frame(frame, *from, *to).into_iter().flatten() {
+                let asked = to - from;
+                let len = shadow.clamp_len(from, asked) as usize;
+                let address = from as usize;
+                let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+                if deferred.refreshed.insert(key) {
+                    deferred.copies.push(Step::Refresh(
+                        shadow.clone(),
+                        address,
+                        len,
+                        Ask::sized(crate::askwhy::Who::HeapViews, asked),
+                    ));
+                }
             }
         }
     }
