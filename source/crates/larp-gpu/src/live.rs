@@ -13,6 +13,10 @@
 //!   Emptying the file puts the stock translation back at once; a variant is made once per
 //!   pipeline and number and kept for the run. Not for pixel programs drawn through their quad
 //!   mask variant.
+//! - `set.txt`: lines of a settings key and a choice (`rt_dynamic_shadows off`, `bvh_quality ultra`,
+//!   `default` for the title's own); each time the file changes its lines are given to the F10
+//!   menu's own change path ([`take_sets`], taken by `larp-hle`), for this run only: nothing is
+//!   written to settings.ini. What each came to is appended to `set.log`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,6 +54,42 @@ pub(crate) fn switch(name: &str) -> Option<i64> {
     SWITCHES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|(n, _)| n == name).map(|(_, v)| *v)
 }
 static DRAWN: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static SETS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static ANY_SET: AtomicBool = AtomicBool::new(false);
+
+/// `set.txt`'s pairs: a key and the rest of its line.
+fn sets_in(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let (key, value) = line.split_once(char::is_whitespace)?;
+            Some((key.trim().trim_end_matches('=').to_ascii_lowercase(), value.trim().trim_start_matches('=').trim().to_owned()))
+        })
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+/// Whether `set.txt` has lines not yet taken (one load).
+pub fn any_set() -> bool {
+    ANY_SET.load(Relaxed)
+}
+
+/// The settings `set.txt` asked for since the last call.
+pub fn take_sets() -> Vec<(String, String)> {
+    ANY_SET.store(false, Relaxed);
+    std::mem::take(&mut *SETS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What a `set.txt` line came to, for `set.log` in the folder.
+pub fn set_said(line: &str) {
+    tracing::info!("live controls: set {line} (local)");
+    if let Some(dir) = std::env::var_os("LARP_LIVE_DIR").map(PathBuf::from) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("set.log")) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
 
 pub(crate) fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -83,6 +123,8 @@ fn poll(dir: &std::path::Path) {
     let mut last: Option<String> = None;
     let mut last_variant: Option<String> = None;
     let mut last_switch: Option<String> = None;
+    // What is in the file at the start is not asked for again: only a change of it is.
+    let mut last_set: Option<String> = Some(std::fs::read_to_string(dir.join("set.txt")).unwrap_or_default());
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let text = std::fs::read_to_string(dir.join("switch.txt")).unwrap_or_default();
@@ -95,6 +137,15 @@ fn poll(dir: &std::path::Path) {
             *SWITCHES.write().unwrap_or_else(|e| e.into_inner()) = list;
             let _ = std::fs::write(dir.join("switch.applied"), said);
             last_switch = Some(text);
+        }
+        let text = std::fs::read_to_string(dir.join("set.txt")).unwrap_or_default();
+        if last_set.as_deref() != Some(text.as_str()) {
+            let list = sets_in(&text);
+            if !list.is_empty() {
+                SETS.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
+                ANY_SET.store(true, Relaxed);
+            }
+            last_set = Some(text);
         }
         let text = std::fs::read_to_string(dir.join("skip.txt")).unwrap_or_default();
         if last.as_deref() != Some(text.as_str()) {
@@ -183,6 +234,18 @@ mod tests {
         assert_eq!(
             super::hashes_in("0C028454B58543F0, junk 12 191ecaed66eea3b1\n# abc"),
             vec!["0c028454b58543f0".to_owned(), "191ecaed66eea3b1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn sets_are_a_key_and_the_rest_of_the_line() {
+        assert_eq!(
+            super::sets_in("rt_dynamic_shadows off
+# note
+BVH_Quality = ultra+
+alone
+"),
+            vec![("rt_dynamic_shadows".to_owned(), "off".to_owned()), ("bvh_quality".to_owned(), "ultra+".to_owned())]
         );
     }
 

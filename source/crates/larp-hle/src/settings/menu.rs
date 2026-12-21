@@ -374,6 +374,28 @@ fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant>
     }
 }
 
+/// (local) One `set.txt` line: option `key` to the choice named `value` (`default` = no pick).
+fn file_set(s: &mut State, key: &str, value: &str) -> String {
+    let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return "no such setting".to_owned() };
+    let def = s.opts[o].def;
+    let to = if value.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        match def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value)) {
+            Some(i) => Some(i),
+            None => return format!("no such choice (has: {})", def.choices.iter().map(|c| c.text).collect::<Vec<_>>().join(", ")),
+        }
+    };
+    if opt_lock(s, o).is_some() {
+        return "locked by the launch environment".to_owned();
+    }
+    let was = s.opts[o].text(s.opts[o].wanted);
+    match apply_pick(s, o, to) {
+        When::Start(why) => format!("was {was}; takes the next start ({why})"),
+        _ => format!("was {was}; applied"),
+    }
+}
+
 /// Legacy signature kept for callers/tests without raw key list.
 #[allow(dead_code)]
 pub fn input(held: u32, anything: bool) -> bool {
@@ -386,6 +408,14 @@ pub fn input(held: u32, anything: bool) -> bool {
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return false };
+    // (local) `set.txt` of `LARP_LIVE_DIR`: `key choice` lines, changed as a pick in the menu is,
+    // for this run only (settings.ini is not written).
+    if larp_gpu::live_sets::any() {
+        for (key, value) in larp_gpu::live_sets::take() {
+            let said = file_set(s, &key, &value);
+            larp_gpu::live_sets::said(&format!("{key} {value}: {said}"));
+        }
+    }
     let blocked = step(s, held, anything, raw_vks);
     if std::mem::take(&mut s.menu.open_quick) {
         // The overlay snapshots settings as it opens. Never invert the two locks.
