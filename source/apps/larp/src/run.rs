@@ -408,6 +408,12 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // (local) Test spots: player, camera, time and weather put back the same every time.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::dbgtele::install(&hash, image.base()) };
+    // (local) Minimap route and zoom (`LARP_GPS_FIX=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::gpsfix::install(&hash, image.base()) };
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };

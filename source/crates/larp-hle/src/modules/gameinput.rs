@@ -33,6 +33,25 @@ mod scopezoom;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 mod taps;
+
+/// (local) Whether the title has run its first in-game tick (`apps/larp` `ingame_ticking`):
+/// the loading screen is over and the world runs. `LARP_AUTO_START` stops pressing there.
+static WORLD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (local) See [`WORLD_STARTED`].
+pub fn world_started() -> bool {
+    WORLD_STARTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// (local) Marks the world as started; true the first time only.
+pub fn note_world_started() -> bool {
+    !WORLD_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// (local) Whether `LARP_AUTO_START` asks for the boot's presses.
+pub fn auto_start_wanted() -> bool {
+    script::auto_start_gap().is_some()
+}
 mod playstation;
 mod ps5_trigger;
 pub(super) mod script;
@@ -1164,6 +1183,10 @@ impl Hub {
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        // (local) The test spots' free camera flies on pad 0 and keeps the title's input away.
+        let blocked = crate::dbgtele::pad_polled(
+            pads[0].as_ref().map(|p| (p.buttons, [p.left_x, p.left_y, p.right_x, p.right_y, p.left_trigger, p.right_trigger])),
+        ) || blocked;
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {
@@ -1406,6 +1429,17 @@ impl State {
                 pad
             };
             let pad = if blocked { PadState::default() } else { pad };
+            // (local) See `dbgtele::idle_nudge`: also while the block above is the free camera's.
+            let pad = if slot == 0 && pad.right_x == 0.0 && pad.right_y == 0.0 && crate::dbgtele::idle_nudge() {
+                PadState { right_x: 0.5, ..pad }
+            } else {
+                pad
+            };
+            // (local) `dbgtele`'s `aim`: the right stick turning the game's own camera.
+            let pad = match crate::dbgtele::aim_stick() {
+                Some((x, y)) if slot == 0 => PadState { right_x: x, right_y: y, ..pad },
+                _ => pad,
+            };
             let pad = if isolated || mnk_disabled {
                 pad
             } else {

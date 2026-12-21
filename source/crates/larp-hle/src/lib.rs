@@ -44,6 +44,10 @@ pub mod recguard;
 pub mod runtime;
 pub mod scriptevents;
 pub mod mapmouse;
+// (local) test spots for repeatable A/B runs.
+pub mod dbgtele;
+// (local) minimap route and zoom.
+pub mod gpsfix;
 pub mod native_pause;
 pub mod native_settings;
 pub mod settings;

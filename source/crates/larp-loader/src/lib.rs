@@ -34,6 +34,8 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+#[cfg(windows)]
+pub mod speed_limiter;
 mod stacks;
 mod threads;
 mod thunks;
