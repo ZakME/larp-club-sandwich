@@ -158,6 +158,10 @@ pub use host::{adapter_info, log_native_fence_wait_summary};
 pub mod sampler;
 pub mod shader_cache;
 mod live;
+/// (local) `set.txt` of `LARP_LIVE_DIR`: settings asked for by file, for the F10 menu's change path.
+pub mod live_sets {
+    pub use crate::live::{any_set as any, set_said as said, take_sets as take};
+}
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
