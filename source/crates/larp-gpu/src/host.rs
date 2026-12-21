@@ -3217,6 +3217,8 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// (local) The scene's last full-screen draws it recorded (`crate::hudless::layer`).
+    pub(crate) scene: crate::hudless::SceneDraws,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -10958,6 +10960,7 @@ impl Host {
                 root_data_len: std::sync::atomic::AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                scene: Default::default(),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -15606,6 +15609,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                list.scene.submit();
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -17001,6 +17005,7 @@ impl HostList {
         self.forget_root_data_writes();
         self.repeat.store(0, Ordering::Relaxed);
         crate::hudless::discarded(self.take_hudless());
+        self.scene.clear();
         let pooled = bind_pool_on();
         let returned = self.bind.lock().unwrap_or_else(|e| e.into_inner()).clear(pooled);
         if pooled {
@@ -23036,6 +23041,7 @@ impl Host {
             }
             let plane_hudless =
                 if streamline && whole && !over.is_empty() { crate::hudless::copy_presented(copy, texture) } else { 0 };
+            let bars = if streamline { crate::hudless::bars(texture, [width, height]) } else { None };
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
@@ -23095,6 +23101,11 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            // (local) The interface as a layer of its own, unless something of ours is over the frame too.
+            if plane_hudless != 0 && overlay.is_none() && ingame.is_none() && !crate::flicker::marker_enabled() {
+                let planes = over.iter().map(|plane| (&plane.0.texture, plane.1));
+                crate::hudless::record_layer(self, copy, plane_hudless, [width, height], bars, planes);
+            }
             crate::barriers::record_textures(list, &unread);
             if crate::flicker::marker_enabled() {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -23114,7 +23125,7 @@ impl Host {
                     0
                 }
             };
-            crate::hudless::submitted(plane_hudless);
+            crate::hudless::sent(plane_hudless);
             crate::overlay::ingame::finish(self, ingame, crate::overlay::ingame::Sent::Submitted);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);

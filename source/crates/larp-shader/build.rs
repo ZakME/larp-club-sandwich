@@ -38,6 +38,7 @@ const SOURCES: &[&str] = &[
     "emit/const_fold.rs",
     "emit/container.rs",
     "emit/counted.rs",
+    "emit/early_outputs.rs",
     "emit/f16native.rs",
     "emit/halves.rs",
     "emit/interphigh.rs",
@@ -90,6 +91,7 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/chosen_samplers.rs",
     "emit/by_hash/code.rs",
     "emit/by_hash/counted_views.rs",
+    "emit/by_hash/cube_arrays.rs",
     "emit/by_hash/defrag_scan.rs",
     "emit/by_hash/exchanged_adds.rs",
     "emit/by_hash/fog_tile_bounds.rs",
@@ -177,11 +179,14 @@ const DATA_SOURCES: &[&str] = &[
 ];
 
 const AUX_SOURCES: &[&str] = &[
+    "emit/bitcode/cbuffer_rows.rs",
     "emit/buffer_tests.rs",
     "emit/execz_tests.rs",
     "emit/host.rs",
+    "emit/quad_swap_tests.rs",
     "emit/sites/derive.rs",
     "emit/sites/local.rs",
+    "emit/user_zero_rows_tests.rs",
     "emit/validator.rs",
     "ir/tests.rs",
 ];

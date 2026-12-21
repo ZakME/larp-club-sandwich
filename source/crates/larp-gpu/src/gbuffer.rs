@@ -45,6 +45,25 @@ const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 /// binding: a menu, a load).
 pub(crate) const FRESH_FRAMES: u64 = 1;
 
+/// As [`FRESH_FRAMES`], for the pass that wrote the dispatch's own motion
+/// vectors and depth ([`pairs`]): it drew the picture being upscaled however
+/// far the frame count has moved on. The title begins frames on another
+/// thread than it records them on, so at a hitch, or the first frame out of a
+/// menu, the dispatch is recorded two or more counts after its own G-buffer.
+/// With one frame allowed such a dispatch went to Super Resolution and both
+/// features started their history anew. (Four frames, as Vodka's `rr.rs`.)
+const OWN_FRESH_FRAMES: u64 = 4;
+
+fn parse_own_fresh_frames(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(OWN_FRESH_FRAMES, |v| v.clamp(FRESH_FRAMES, OWN_FRESH_FRAMES))
+}
+
+/// `LARP_RR_FRESH_FRAMES`: 1 to [`OWN_FRESH_FRAMES`] (the default).
+fn own_fresh_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| parse_own_fresh_frames(std::env::var("LARP_RR_FRESH_FRAMES").ok().as_deref()))
+}
+
 /// Whether a render target set (eight colour formats, then depth's) is the
 /// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
 /// slot 4, nothing in 6 and 7, with depth. Its blended decal pipelines draw
@@ -69,7 +88,12 @@ pub(crate) fn usable(
     size: [u32; 2],
     render: [u32; 2],
 ) -> Result<(), &'static str> {
-    if now.saturating_sub(seen) > FRESH_FRAMES {
+    usable_within(seen, now, size, render, FRESH_FRAMES)
+}
+
+/// [`usable`] with the most frames old it may be given.
+fn usable_within(seen: u64, now: u64, size: [u32; 2], render: [u32; 2], most: u64) -> Result<(), &'static str> {
+    if now.saturating_sub(seen) > most {
         return Err("no G-buffer bound in the last frames");
     }
     if size[0] < render[0] || size[1] < render[1] {
@@ -139,17 +163,26 @@ fn pairs(seen: (usize, usize), dispatch: (usize, usize), alias: (Option<usize>, 
 
 /// Of the passes `seen`, the one a dispatch of `render` at frame `now` takes, by index.
 /// `Ok(None)`: none paired, though a fresh one of the size was seen (another camera's).
-fn pick(seen: &[Seen], now: u64, render: [u32; 2], paired: impl Fn(&Seen) -> bool, legacy: bool) -> Result<Option<usize>, &'static str> {
-    let fresh: Vec<(usize, &Seen)> =
-        seen.iter().enumerate().filter(|(_, s)| usable(s.frame, now, s.size, render).is_ok()).collect();
+/// A paired one may be `own_fresh` frames old, any other [`FRESH_FRAMES`].
+fn pick(
+    seen: &[Seen],
+    now: u64,
+    render: [u32; 2],
+    paired: impl Fn(&Seen) -> bool,
+    legacy: bool,
+    own_fresh: u64,
+) -> Result<Option<usize>, &'static str> {
     if !legacy
-        && let Some((at, _)) = fresh
+        && let Some((at, _)) = seen
             .iter()
-            .filter(|(_, s)| paired(s))
+            .enumerate()
+            .filter(|(_, s)| usable_within(s.frame, now, s.size, render, own_fresh).is_ok() && paired(s))
             .min_by_key(|(_, s)| (now - s.frame.min(now), u64::from(s.size[0]) * u64::from(s.size[1])))
     {
-        return Ok(Some(*at));
+        return Ok(Some(at));
     }
+    let fresh: Vec<(usize, &Seen)> =
+        seen.iter().enumerate().filter(|(_, s)| usable(s.frame, now, s.size, render).is_ok()).collect();
     if legacy {
         // As before: the most recent of the largest size.
         return fresh
@@ -286,6 +319,27 @@ pub(crate) struct Guides {
     pub albedo_srgb: bool,
 }
 
+/// Dispatches whose own G-buffer pass was more than [`FRESH_FRAMES`] old.
+static LATE_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// Says, rate limited, how old the dispatch's own pass was where it was not
+/// bound in this frame or the last, and whether it was taken.
+fn note_age(seen: &[Seen], now: u64, paired: impl Fn(&Seen) -> bool, taken: bool) {
+    let Some(age) = seen.iter().filter(|s| paired(s)).map(|s| now.saturating_sub(s.frame)).min() else { return };
+    if age <= FRESH_FRAMES {
+        return;
+    }
+    let late = LATE_OWN.fetch_add(1, Relaxed) + 1;
+    if late <= 32 || late.is_power_of_two() {
+        tracing::info!(
+            frames_old = age,
+            taken,
+            late,
+            "DLSS Ray Reconstruction: the dispatch's own G-buffer pass was bound more than a frame ago (LARP_RR_FRESH_FRAMES)"
+        );
+    }
+}
+
 /// The guides for a `render`-sized scene upscaled from the motion vectors and depth
 /// `dispatch` (title resources); why not if there are none.
 pub(crate) fn guides(render: [u32; 2], dispatch: (usize, usize)) -> Result<Guides, &'static str> {
@@ -304,7 +358,13 @@ pub(crate) fn guides(render: [u32; 2], dispatch: (usize, usize)) -> Result<Guide
         crate::resource::alias_of(dispatch.0 as This).map(|t| t as usize),
         crate::resource::alias_of(dispatch.1 as This).map(|t| t as usize),
     );
-    let at = pick(&seen, crate::frame::current(), render, |s| pairs((s.vectors, s.depth), dispatch, alias), legacy)?;
+    let now = crate::frame::current();
+    let paired = |s: &Seen| pairs((s.vectors, s.depth), dispatch, alias);
+    let picked = pick(&seen, now, render, paired, legacy, own_fresh_frames());
+    if !legacy {
+        note_age(&seen, now, paired, matches!(picked, Ok(Some(_))));
+    }
+    let at = picked?;
     let Some(at) = at else {
         let n = OTHER_CAMERA.fetch_add(1, Relaxed);
         if n == 0 || n.is_power_of_two() && n >= 64 {
@@ -394,18 +454,43 @@ mod tests {
         let mirror = pass([1707, 960], 10, 0xc0, 0xd0);
         let paired = |s: &Seen| pairs((s.vectors, s.depth), (0xa0, 0xb0), (None, None));
         // The mirror drawn after the scene's own pass does not take its place.
-        assert_eq!(pick(&[main, mirror], 10, [1707, 960], paired, false), Ok(Some(0)));
+        assert_eq!(pick(&[main, mirror], 10, [1707, 960], paired, false, 4), Ok(Some(0)));
         // Only another camera's pass this frame: Super Resolution.
-        assert_eq!(pick(&[mirror], 10, [1707, 960], paired, false), Ok(None));
+        assert_eq!(pick(&[mirror], 10, [1707, 960], paired, false, 4), Ok(None));
         // The old choice: the most recent of the largest.
-        assert_eq!(pick(&[main, mirror], 10, [1707, 960], paired, true), Ok(Some(1)));
+        assert_eq!(pick(&[main, mirror], 10, [1707, 960], paired, true, 4), Ok(Some(1)));
         // A pass placed under the dispatch's textures pairs.
         assert!(pairs((0xa0, 0xb0), (0xe0, 0xb0), (Some(0xa0), None)));
         assert!(!pairs((0, 0xb0), (0, 0xb0), (None, None)));
         // Stale or too small: why not.
-        assert!(pick(&[pass([1707, 960], 5, 0xa0, 0xb0)], 10, [1707, 960], paired, false).is_err());
-        assert!(pick(&[pass([1280, 720], 10, 0xa0, 0xb0)], 10, [1707, 960], paired, false).is_err());
-        assert!(pick(&[], 10, [1707, 960], paired, false).is_err());
+        assert!(pick(&[pass([1707, 960], 5, 0xa0, 0xb0)], 10, [1707, 960], paired, false, 4).is_err());
+        assert!(pick(&[pass([1280, 720], 10, 0xa0, 0xb0)], 10, [1707, 960], paired, false, 4).is_err());
+        assert!(pick(&[], 10, [1707, 960], paired, false, 4).is_err());
+    }
+
+    #[test]
+    fn the_dispatchs_own_pass_guides_it_a_few_frames_on_and_no_other_does() {
+        let render = [1707, 960];
+        let paired = |s: &Seen| pairs((s.vectors, s.depth), (0xa0, 0xb0), (None, None));
+        for (age, taken) in [(0, true), (1, true), (2, true), (4, true), (5, false)] {
+            let own = [pass(render, 100 - age, 0xa0, 0xb0)];
+            assert_eq!(pick(&own, 100, render, paired, false, 4) == Ok(Some(0)), taken, "{age}");
+            // LARP_RR_FRESH_FRAMES=1: as before.
+            assert_eq!(pick(&own, 100, render, paired, false, 1) == Ok(Some(0)), age <= 1, "{age}");
+        }
+        // Another camera's pass, and the old choice, keep to a frame.
+        assert!(pick(&[pass(render, 98, 0xc0, 0xd0)], 100, render, paired, false, 4).is_err());
+        assert!(pick(&[pass(render, 98, 0xa0, 0xb0)], 100, render, paired, true, 4).is_err());
+        // The scene's own, two frames on, before a mirror's of this frame.
+        let both = [pass(render, 100, 0xc0, 0xd0), pass(render, 98, 0xa0, 0xb0)];
+        assert_eq!(pick(&both, 100, render, paired, false, 4), Ok(Some(1)));
+    }
+
+    #[test]
+    fn the_own_pass_age_setting_stays_within_its_range() {
+        for (raw, frames) in [(None, 4), (Some(""), 4), (Some("x"), 4), (Some("1"), 1), (Some(" 2 "), 2), (Some("0"), 1), (Some("900"), 4)] {
+            assert_eq!(parse_own_fresh_frames(raw), frames, "{raw:?}");
+        }
     }
 
     #[test]

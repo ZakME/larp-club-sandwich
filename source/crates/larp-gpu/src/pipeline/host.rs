@@ -7,7 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -24,6 +25,8 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    title_bias: i32,
+    d16: bool,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -74,6 +77,8 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_bias: 0,
+            d16: false,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -158,7 +163,31 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// The title's 16-bit depth with stencil is hosted as D24_UNORM_S8_UINT.
+const D16_S8: u32 = 118;
+
+/// A title bias step is 256 host steps when 16-bit depth is hosted as 24-bit depth.
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
+fn d16_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_D16_BIAS").ok().as_deref().map(str::trim),
+            Some("0" | "off")
+        )
+    })
+}
+
 impl GraphicsState {
+    /// Either the rasterizer or the depth format may appear first in the stream.
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias =
+            if self.d16 && d16_bias_on() { d16_bias(self.title_bias) } else { self.title_bias };
+    }
+
     /// Whether render target 0 enables blending (used by runtime DoF skip safety, #108).
     pub(crate) fn rt0_blend_enabled(&self) -> bool {
         self.blend.RenderTarget[0].BlendEnable.as_bool()
@@ -187,7 +216,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -250,6 +283,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -760,7 +795,80 @@ fn shadow_pipeline(
     Ok((pso, Some(slot)))
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across threads.
+///
+/// With deferred lists several translation threads can bind the same new PSO
+/// at the same moment. On NVIDIA drivers (seen on 621.24 and 621.47, RTX 3080
+/// to RTX 5050) two such first binds have faulted together on one driver
+/// object: `nvwgf2umx.dll` reads `0x444` from a null pointer, or the driver
+/// fast-fails (0xC0000409) a moment later. D3D12 allows the overlap; the
+/// driver presumably finishes per-PSO work on its first bind and does not
+/// guard that against a second thread. One thread now binds first while the
+/// others for that PSO wait; every later bind skips the lock after a single
+/// acquire load. The locks are striped by PSO address so first
+/// binds of different PSOs mostly still run in parallel.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off. (Vodka 0.9.0-rc.1, by
+/// HombaGay420.)
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+/// Lock stripes for [`FirstBind`]: a power of two.
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+}
+
+/// On unless the variable is `0`, `off`, `false` or `no`.
+fn parse_first_bind_lock(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+/// The stripe for the object at `key`: its low bits are alignment, so mix
+/// the address before taking the stripe.
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the object at `key`: under its stripe's lock until a
+    /// first bind of it has returned, then without any lock.
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // Acquire: whatever the finished first bind did happens before ours.
+        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // `SetPipelineState` returns nothing and does not call back into the
+        // layer, so a poisoned stripe guards nothing broken.
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    #[cfg(test)]
+    fn done(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub(crate) struct HostPipeline {
+    /// Whether any thread has finished binding `pso` yet ([`FirstBind`]).
+    first_bind: FirstBind,
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
     /// A compute pipeline (else graphics).
@@ -1046,6 +1154,16 @@ impl HostPipeline {
             crate::dlss::rr_denoising(),
             crate::rrhit::full_res_reflections(),
         )
+    }
+
+    /// The first-bind turn of `pso`, one of this pipeline's
+    /// ([`Self::bound_pso`]).
+    #[inline]
+    pub(crate) fn first_bind_of(&self, pso: &ID3D12PipelineState) -> &FirstBind {
+        match &self.rr_strip {
+            Some(sibling) if sibling.pso.as_raw() == pso.as_raw() => &sibling.first_bind,
+            _ => &self.first_bind,
+        }
     }
 
     #[inline]
@@ -1765,6 +1883,7 @@ impl HostPipeline {
             let uber = bound.first().and_then(|stage| super::dual::load_compute(stage, &bytecode[0], &host.device, &root));
             let rr_strip = bound.first().and_then(|stage| rr_strip_sibling(stage, &host.device, &root, compute_name));
             return Some(HostPipeline {
+                first_bind: FirstBind::default(),
                 uber,
                 rr_strip,
                 gfx_canon: false,
@@ -1896,6 +2015,7 @@ impl HostPipeline {
             });
             let skin_resolve = crate::rr_skin::resolves(&bound);
             return Some(HostPipeline {
+                first_bind: FirstBind::default(),
                 uber: None,
                 rr_strip: None,
                 gfx_canon,
@@ -2075,6 +2195,7 @@ impl HostPipeline {
         });
         let skin_resolve = crate::rr_skin::resolves(&bound);
         Some(HostPipeline {
+            first_bind: FirstBind::default(),
             uber,
             rr_strip: None,
             gfx_canon,
@@ -2375,6 +2496,8 @@ fn compute_pipeline(
 pub(crate) struct RrStripSibling {
     strip: larp_shader::emit::RrStrip,
     pso: ID3D12PipelineState,
+    /// Whether any thread has finished binding it yet ([`FirstBind`]).
+    first_bind: FirstBind,
 }
 
 fn rr_strip_sibling(
@@ -2421,7 +2544,7 @@ fn rr_strip_sibling(
         Ok(pso) => {
             tracing::info!(%hash, ?strip, "rr strip variant: made");
             crate::host::name(&pso, || format!("{hash} rr strip"));
-            Some(RrStripSibling { strip, pso })
+            Some(RrStripSibling { strip, pso, first_bind: FirstBind::default() })
         }
         Err(error) => {
             tracing::warn!(%hash, %error, "rr strip variant: refused, the stock program stays bound");
@@ -2458,7 +2581,7 @@ fn rr_replacement_sibling(
         Ok(pso) => {
             tracing::info!(%hash, ?strip, "rr replacement variant: made");
             crate::host::name(&pso, || format!("{hash} rr replacement"));
-            Some(RrStripSibling { strip, pso })
+            Some(RrStripSibling { strip, pso, first_bind: FirstBind::default() })
         }
         Err(error) => {
             tracing::warn!(%hash, %error, "rr replacement variant: refused, the replacement stays bound");
@@ -3174,6 +3297,7 @@ impl HostPipeline {
             plan,
         };
         HostPipeline {
+            first_bind: FirstBind::default(),
             uber: None,
             rr_strip: None,
             gfx_canon: false,
@@ -3305,5 +3429,108 @@ mod rr_strip_hardware {
         eprintln!("RR_STRIP_HW_OK blend={blend:?} siblings={sibling_count}");
         // SAFETY: live device handle.
         unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod d16_bias_tests {
+    use super::*;
+
+    #[test]
+    fn a_16_bit_depth_bias_counts_24_bit_steps() {
+        assert_eq!(d16_bias(0), 0);
+        assert_eq!(d16_bias(2), 512);
+        assert_eq!(d16_bias(-4), -1024);
+        assert_eq!(d16_bias(i32::MAX), i32::MAX);
+        assert_eq!(d16_bias(i32::MIN), i32::MIN);
+    }
+
+    #[test]
+    fn d16_bias_uses_the_title_format_in_either_stream_order() {
+        #[repr(C)]
+        struct Raster {
+            kind: u32,
+            desc: D3D12_RASTERIZER_DESC,
+        }
+        let raster = Raster {
+            kind: 10,
+            desc: D3D12_RASTERIZER_DESC {
+                DepthBias: -4,
+                DepthBiasClamp: 0.5,
+                SlopeScaledDepthBias: 1.5,
+                ..Default::default()
+            },
+        };
+        assert_eq!(std::mem::offset_of!(Raster, desc), 4);
+        let d16 = [16, D16_S8];
+        let d24 = [16, 45]; // The title's native D24_UNORM_S8_UINT.
+        let subobjects = [(10, std::ptr::from_ref(&raster).cast()), (16, d16.as_ptr().cast())];
+        for order in [subobjects, [subobjects[1], subobjects[0]]] {
+            let mut g = GraphicsState::default();
+            for (kind, data) in order {
+                assert!(unsafe { g.read(kind, data) });
+            }
+            assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+            let (host, dynamic) = g.host_raster(true);
+            assert_eq!(host.DepthBias, if d16_bias_on() { -1024 } else { -4 });
+            assert_eq!(host.DepthBiasClamp, 0.5);
+            assert_eq!(host.SlopeScaledDepthBias, 1.5);
+            assert_eq!(dynamic, None);
+            assert!(unsafe { g.read(16, d24.as_ptr().cast()) });
+            assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+            assert_eq!(g.host_raster(true).0.DepthBias, -4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_bind_tests {
+    use super::*;
+
+    #[test]
+    fn first_bind_lock_is_on_unless_turned_off() {
+        for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert!(parse_first_bind_lock(raw), "{raw:?}");
+        }
+        for raw in [Some("0"), Some(" off\r"), Some("FALSE"), Some("No")] {
+            assert!(!parse_first_bind_lock(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn first_bind_stripes_spread_aligned_addresses() {
+        let used: HashSet<usize> = (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+        assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
+        assert!(used.len() > FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
+    }
+
+    #[test]
+    fn a_second_thread_waits_for_the_first_bind_and_later_binds_skip_the_lock() {
+        let first = FirstBind::default();
+        let key = 0x7ff0_1234_5670;
+        let order = Mutex::new(Vec::new());
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let (first, order) = (&first, &order);
+            scope.spawn(move || {
+                first.run(key, || {
+                    inside_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    order.lock().unwrap().push("first");
+                })
+            });
+            inside_rx.recv().unwrap();
+            let second = scope.spawn(move || first.run(key, || order.lock().unwrap().push("second")));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!second.is_finished() && order.lock().unwrap().is_empty());
+            go_tx.send(()).unwrap();
+        });
+        assert!(first.done());
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+        // Once a bind has finished, others run side by side, even while the
+        // stripe is held (here by this thread).
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
+        assert_eq!(first.run(key, || 7), 7);
     }
 }

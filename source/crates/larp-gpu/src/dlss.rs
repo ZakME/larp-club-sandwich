@@ -3537,6 +3537,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         &*kept,
                         // DLSS-RR guide 3.4.8; null where not made (NGX keeps a parameter's last value).
                         if recorded.specular_mv { outputs.specular_mv.as_raw() } else { std::ptr::null_mut() },
+                        hit_with_motion(),
                     );
                     // The skin light's change, where the frame drew it (`crate::rr_skin`;
                     // Streamline's DLSS-RR programming guide 4.1.12). Set every
@@ -3906,9 +3907,22 @@ fn evaluate_with_sr_fallback<T>(
     first
 }
 
+/// Whether NGX gets the hit distance beside the specular motion vectors too, as before Fidelity 1.7.0's
+/// change: `LARP_RR_HIT_WITH_MOTION=1`, or (local) `rr_hit_with_motion 1` in the live folder's `switch.txt`.
+fn hit_with_motion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::live::switch("rr_hit_with_motion").map_or_else(
+        || *ON.get_or_init(|| std::env::var("LARP_RR_HIT_WITH_MOTION").is_ok_and(|v| v.trim() == "1")),
+        |v| v != 0,
+    )
+}
+
 /// Explicitly sets `DLSSD.SpecularHitDistance` on the persistent NGX parameter map every
 /// evaluation, clearing it to `null_mut()` whenever the hit-distance guide is disabled or
 /// unavailable for the current frame so stale bindings never persist across frames or resizes (P1-RR1).
+/// The guide pass makes the reflections' motion of the hit distance, so where it made the vectors
+/// NGX gets them alone; it gets the distance where it has to work the motion out itself (DLSS-RR
+/// guide 3.4.8 and 3.4.9; Fidelity 1.7.0), or beside them with `both` ([`hit_with_motion`]).
 /// Populates all Ray Reconstruction guide resources and camera pointers on the persistent NGX
 /// parameter map, unconditionally writing `DLSSD.SpecularHitDistance` (to `null_mut()` whenever
 /// the hit-distance guide is disabled or unavailable) so stale bindings never persist (P1-RR1).
@@ -3920,17 +3934,20 @@ fn bind_rr_guide_params(
     has_hit: bool,
     camera: &[[[f32; 4]; 4]; 2],
     specular_mv: *mut c_void,
+    both: bool,
 ) {
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides[0]);
     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides[1]);
     map.set_resource(c"GBuffer.Normals", guides[2]);
-    let hit = if wanted && has_hit {
+    let made = wanted && has_hit;
+    let hit = if made && (both || specular_mv.is_null()) {
         hit_distance_raw
     } else {
         std::ptr::null_mut()
     };
     map.set_resource(c"DLSSD.SpecularHitDistance", hit);
-    crate::flicker::specular_hit_guide(!hit.is_null());
+    // Whether the frame had the distance, given to NGX or used for the vectors.
+    crate::flicker::specular_hit_guide(made && !hit_distance_raw.is_null());
     let [to_view, to_clip] = camera;
     map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
     map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
@@ -4692,29 +4709,45 @@ mod rr_tests {
         let tex_c = 0x3000_3000usize as *mut c_void;
 
         // Frame 1: valid guide -> binds guides, camera matrices, and tex_a.
-        bind_rr_guide_params(&map, guides, tex_a, true, true, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_a, true, true, &camera, std::ptr::null_mut(), false);
         assert_eq!(fake.entries.get("DLSS.Input.DiffuseAlbedo").copied(), Some(guides[0] as usize));
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(tex_a as usize));
         assert_eq!(fake.entries.get("WorldToViewMatrix").copied(), Some(camera[0].as_ptr() as usize));
 
         // Frame 2: failed snapshot -> MUST explicitly clear persistent map entry to null (not retain tex_a).
-        bind_rr_guide_params(&map, guides, tex_a, true, false, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_a, true, false, &camera, std::ptr::null_mut(), false);
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
 
         // Frame 3: valid guide after recovery -> binds tex_b.
-        bind_rr_guide_params(&map, guides, tex_b, true, true, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_b, true, true, &camera, std::ptr::null_mut(), false);
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(tex_b as usize));
 
         // Frame 4: resize allocates new output tex_c, followed by failed snapshot -> clears to null.
-        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera, std::ptr::null_mut(), false);
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(tex_c as usize));
-        bind_rr_guide_params(&map, guides, tex_c, true, false, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_c, true, false, &camera, std::ptr::null_mut(), false);
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
 
         // Frame 5: wanted=false even with has_hit=true -> explicitly null.
-        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera, std::ptr::null_mut());
-        bind_rr_guide_params(&map, guides, tex_c, false, true, &camera, std::ptr::null_mut());
+        bind_rr_guide_params(&map, guides, tex_c, true, true, &camera, std::ptr::null_mut(), false);
+        bind_rr_guide_params(&map, guides, tex_c, false, true, &camera, std::ptr::null_mut(), false);
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
+
+        // One of the two reflection guides a frame, the vectors before the distance, and the other
+        // cleared: NGX keeps a parameter's last value. Both where asked.
+        let motion = 0x4000_4000usize as *mut c_void;
+        let none = std::ptr::null_mut();
+        for (has_hit, vectors, both, expected) in [
+            (true, motion, false, [none, motion]),
+            (false, motion, false, [none, motion]),
+            (true, none, false, [tex_a, none]),
+            (false, none, false, [none, none]),
+            (true, motion, true, [tex_a, motion]),
+        ] {
+            bind_rr_guide_params(&map, guides, tex_a, true, has_hit, &camera, vectors, both);
+            let given = ["DLSSD.SpecularHitDistance", "GBuffer.SpecularMvec"].map(|key| fake.entries.get(key).copied());
+            assert_eq!(given, expected.map(|p| Some(p as usize)), "{has_hit} {both}");
+        }
     }
 
     #[test]

@@ -29,6 +29,17 @@
 
 ---
 
+## Brought over in larp-club-sandwich
+
+| Source / Author | Area | What came over |
+|---|---|---|
+| **Larp More Better (`v0.8.0` – `v0.8.1`)** | RR, Textures & Speed | Ray Reconstruction hitch fix and preset F, sharper textures, pool foam flicker fix, faster culling, rain in free roam on by default, texture memory reuse fix (#305 by EmanuelErnesto), depth bias fix for ripples in headlight shadows |
+| **Fidelity (`v1.7.0` – `v1.7.2`, 808squigg)** | Ray Reconstruction, Frame Generation & Shaders | Reflection ray seeds, hit distances and water/glass roughness for Ray Reconstruction; the interface as a frame generation layer of its own (from LarpCity #1971 by MitarKajganic) with cutscene bars in it (LarpCity #2061 by SophieTheDoe and kowalskies); bigger ray-tracing pool for Ultra+; clamped cube lookups (from fixafail's Legend); quad swaps behind a skipped branch |
+| **PengVIn (via Fidelity `v1.7.2`)** | World & Camera | Full-detail area around the player worked out in double precision (`cull_area.rs`), no exposure jump with the phone (`phone_exposure.rs`) |
+| **VODKA (`v0.9.0-rc.4`)** | Flicker, Weather, Streaming & Input | Distant window flicker (#4360 by BUZZARDGTA, barrier by Obuk0), road normals in headlights (#1566 by rison1337), driver crash on a pipeline's first use (by HombaGay420), streaming pressure backoff (#3040 by pitxyqq), fading things that flashed in, sky and rain that match, DualSense trigger release (#4703), released script pictures (#4312) |
+
+---
+
 ## Third-Party Libraries
 
 See [`LICENSE.txt`](LICENSE.txt) and [`source/packaging/frontier-launcher/THIRD-PARTY.txt`](source/packaging/frontier-launcher/THIRD-PARTY.txt) for license texts and notices (`libdeflate 1.27`, `opus 1.5.2`, `mimalloc`, `iced-x86`, `windows-rs`, `fontdue`, `opus-pure`).

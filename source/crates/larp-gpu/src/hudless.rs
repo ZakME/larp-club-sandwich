@@ -30,6 +30,9 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+pub(crate) mod layer;
+pub(crate) use layer::SceneDraws;
+
 /// The title's interface composite where the interface is no plane of the
 /// present: one triangle that blends the interface target over the
 /// frame's colour, the frame's last draw into the texture it presents.
@@ -77,7 +80,9 @@ pub(crate) fn update_wanted() {
 }
 
 /// Opt-in gate for direct `BUFFER_UI_COLOR_AND_ALPHA (23)` / `DLSSG.UI` tagging
-/// (`LARP_FG_UI_ALPHA`, default `false` / opt-in `=1`).
+/// (`LARP_FG_UI_ALPHA`, default `false` / opt-in `=1`) by the layer's own DLSS-G and Skodar. The
+/// Streamline backend has a layer of its own, on unless this is `0` ([`layer`]); Streamline's guide
+/// asks for colours weighted by their alpha, not the straight ones the audit below supposes.
 ///
 /// Verified contract audit of `INTERFACE_COMPOSITE` (`0602c2384acbb3b2` / `a78d088fa55aa495`):
 /// 1. Alpha convention: as `crate::planes` documents (`SrcBlend = ONE`,
@@ -112,19 +117,6 @@ pub(crate) fn ui_alpha_enabled() -> bool {
     })
 }
 
-/// Returns a verified straight-alpha SDR UI texture matching `shown` (`[w, h]`)
-/// for `BUFFER_UI_COLOR_AND_ALPHA (23)` tagging when `LARP_FG_UI_ALPHA=1`.
-/// On the single-plane `INTERFACE_COMPOSITE` path, the bound SRV is premultiplied-alpha
-/// sRGB under `RecorderGate`, so this returns `None` until an un-premultiplied copy is
-/// submitted; multi-plane `over` UI planes are validated directly in `dlssfg`.
-#[inline]
-pub(crate) fn presented_ui(_shown: &ID3D12Resource, _size: [u32; 2]) -> Option<(Arc<ID3D12Resource>, u32, i32)> {
-    if !ui_alpha_enabled() || crate::hdr::hdr_active() {
-        return None;
-    }
-    None
-}
-
 /// Estimated VRAM bytes currently committed in `HUD_TEXTURES` (for 1 Hz `fg_state` telemetry).
 pub(crate) fn estimated_vram_bytes() -> u64 {
     let slot = lock(&HUD_TEXTURES);
@@ -136,7 +128,7 @@ pub(crate) fn estimated_vram_bytes() -> u64 {
     let scratch = lock(&SCRATCH).as_ref().map_or(0, |s| {
         u64::from(s.size[0]) * u64::from(s.size[1]) * texel_bytes(s.format) * 2 * (s.sets.len() as u64)
     });
-    u64::from(t.size[0]) * u64::from(t.size[1]) * bpp * (t.textures.len() as u64) + scratch
+    u64::from(t.size[0]) * u64::from(t.size[1]) * bpp * (t.textures.len() as u64) + scratch + layer::vram_bytes()
 }
 
 fn texel_bytes(format: i32) -> u64 {
@@ -159,6 +151,8 @@ struct Copied {
     /// The host texture copied (its address).
     target: usize,
     texture: Arc<ID3D12Resource>,
+    /// The interface that goes over it ([`layer`]).
+    layer: Option<Arc<ID3D12Resource>>,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -215,11 +209,16 @@ pub(crate) fn before_target_draw(
     target: This,
     pipeline: &HostPipeline,
     triangle: bool,
+    scissors: &[windows::Win32::Foundation::RECT],
 ) -> Option<PqReplay> {
     let texture = crate::resource::host_resource(target)?;
     let shown = texture.as_raw() as usize;
     let hashes = || pipeline.stages.iter().map(|s| s.shader.hash.as_str());
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
+    let on_screen = SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown);
+    if triangle && crate::slfg::live() {
+        layer::note(list, texture, on_screen.then_some(shown), hashes(), scissors);
+    }
+    if !on_screen {
         if triangle && crate::hdr::hdr_active() && names_all(hashes(), &INTERFACE_COMPOSITE) && list.hudless() == 0 {
             capture_before_interface(list, target);
         }
@@ -300,7 +299,7 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, target: shown, texture: copy, layer: None });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -489,7 +488,7 @@ impl PqReplay {
             list.hold(Box::new(self.presented.clone()));
             let mut pending = lock(&HUD_PENDING);
             pending.retain(|c| self.id.saturating_sub(c.id) < 16);
-            pending.push(Copied { id: self.id, target: self.shown, texture: self.copy });
+            pending.push(Copied { id: self.id, target: self.shown, texture: self.copy, layer: None });
             drop(pending);
             list.mark_hudless(self.id);
             HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -548,12 +547,18 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
             .collect::<Option<Vec<_>>>()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
-    let textures = &slot.as_ref()?.textures;
+    let textures = &mut slot.as_mut()?.textures;
     // Recording, GPU submission, and tagging each keep a lease on the slot.
-    for i in 0..textures.len() {
-        let pick = (id as usize + i) % textures.len();
-        if Arc::strong_count(&textures[pick]) == 1 {
-            return Some(textures[pick].clone());
+    if let Some(free) = layer::free(textures, id) {
+        return Some(free);
+    }
+    // (local) One more rather than a frame without it: the interface's layer ([`layer`]) goes with it.
+    if crate::slfg::live() && textures.len() < layer::MOST_TEXTURES {
+        // SAFETY: a live texture of ours.
+        let ours = unsafe { textures.first()?.GetDesc() };
+        if let Some(more) = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new) {
+            textures.push(more.clone());
+            return Some(more);
         }
     }
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
@@ -566,11 +571,11 @@ pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> u64 {
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let Some(copy) = hudless_texture(shown, id) else { return 0 };
+    // Not held by the list but by [`sent`].
     unsafe { list.list.CopyResource(copy.as_ref(), shown) };
-    list.hold(Box::new(copy.clone()));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown.as_raw() as usize, texture: copy });
+    pending.push(Copied { id, target: shown.as_raw() as usize, texture: copy, layer: None });
     drop(pending);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -581,6 +586,42 @@ pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> u64 {
         );
     }
     id
+}
+
+/// (local) The rows of the scene in the frame about to be presented from `shown`, of `size`, where a
+/// cutscene shows it between bars ([`layer`]).
+pub(crate) fn bars(shown: &ID3D12Resource, size: [u32; 2]) -> Option<[u32; 2]> {
+    layer::take_bars(shown.as_raw() as usize, size)
+}
+
+/// (local) Records into `list` the interface's layer ([`layer`]) for the copy `id` it made of the
+/// presented plane ([`copy_presented`]), from the `planes` that are laid over that one.
+pub(crate) fn record_layer<'a>(
+    host: &crate::host::Host,
+    list: &HostList,
+    id: u64,
+    size: [u32; 2],
+    bars: Option<[u32; 2]>,
+    planes: impl Iterator<Item = (&'a ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)>,
+) {
+    let picture = lock(&HUD_PENDING).iter().find(|c| c.id == id).map(|c| c.texture.clone());
+    let made = picture.and_then(|picture| layer::record(host, list, id, &picture, size, bars, planes));
+    if made.is_some()
+        && let Some(copied) = lock(&HUD_PENDING).iter_mut().find(|c| c.id == id)
+    {
+        copied.layer = made;
+    }
+}
+
+/// (local) As [`submitted`], for the copy a present's own list recorded ([`copy_presented`]), whose
+/// textures are kept until that list has run. A list the presents have is reset only when one takes
+/// it again, which can be long after: what it held itself was then missing from the few there are.
+pub(crate) fn sent(id: u64) {
+    let used = lock(&HUD_PENDING).iter().find(|c| c.id == id).map(|c| (c.texture.clone(), c.layer.clone()));
+    if let Some(used) = used {
+        crate::host::retire(used);
+    }
+    submitted(id);
 }
 
 pub(crate) fn discarded(id: u64) {
@@ -615,6 +656,13 @@ pub(crate) fn submitted(id: u64) {
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
+    presented_with_layer(shown).map(|(texture, _)| texture)
+}
+
+/// As [`presented`], with the interface's layer if the frame has one ([`layer`]).
+pub(crate) fn presented_with_layer(
+    shown: &ID3D12Resource,
+) -> Option<(Arc<ID3D12Resource>, Option<Arc<ID3D12Resource>>)> {
     if !wanted() {
         return None;
     }
@@ -652,7 +700,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first.map(|c| (c.texture, c.layer))
 }
 
 #[inline]

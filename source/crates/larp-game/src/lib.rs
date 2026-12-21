@@ -2,8 +2,10 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod cull_area;
 pub mod hooks;
 pub mod mips;
+pub mod phone_exposure;
 pub mod prompts;
 pub mod seed_pipelines;
 pub mod settings;

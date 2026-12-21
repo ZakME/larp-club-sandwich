@@ -3904,13 +3904,13 @@ fn present_frame(
         maybe_emit_native_fg_state(generator, asked_raw, each, paused, cur_pic_bytes);
         return out;
     };
-    let recorded_view = streamline_use_camera()
-        .then(|| inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)))
-        .flatten();
-    let has_real_camera = recorded_view.is_some();
-    let Some(view) = recorded_view.or_else(|| {
-        View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted)
-    }) else {
+    let gap = inputs_gap();
+    let title_view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let Some(PresentViews { fg_view: view, has_real_camera, warp_view }) = select_present_views(
+        title_view,
+        || View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted),
+        streamline_use_camera(),
+    ) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -4014,7 +4014,7 @@ fn present_frame(
     };
     let pic_bytes = p.pictures_bytes();
     let motion = inputs.late_input.map(|input| {
-        let current = framewarp::Stamp { view, input };
+        let current = framewarp::Stamp { view: warp_view, input };
         let prior = p.warp_earlier.replace(current);
         framewarp::Motion::new(prior.unwrap_or(current), current, &mut p.warp_omega, inputs.reset || prior.is_none())
     });
@@ -4074,7 +4074,7 @@ fn present_frame(
             return out;
         }
     }
-    let base_reset = p.anew || inputs.reset || p.earlier.is_none();
+    let base_reset = p.anew || inputs.reset || p.earlier.is_none() || gap;
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| each != 0 && f.made_for == wanted);
     // Drain and release any superseded `NgxFeature` BEFORE creating the replacement
@@ -4724,7 +4724,7 @@ fn present_skodar(
     let mut earlier = held(&SKODAR_EARLIER);
     // The title's camera, as its viewport record gives it for the dispatch.
     let view = inputs.as_ref().and_then(|i| {
-        streamline_use_camera()
+        skodar_use_camera()
             .then(|| i.camera.as_ref().and_then(|camera| View::of(camera, i)))
             .flatten()
     });
@@ -5270,14 +5270,89 @@ pub(crate) struct ForStreamline {
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
+/// History is not kept across a wait between frames with inputs longer than
+/// this and three usual intervals.
+const GAP_FLOOR_US: u64 = 100_000;
+
+static LAST_INPUTS_US: AtomicU64 = AtomicU64::new(0);
+static USUAL_US: AtomicU64 = AtomicU64::new(0);
+static GAP_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// The interval since the last frame with inputs, if history should start
+/// anew after it. The usual interval is not learned from such a wait.
+fn history_gap(last: &AtomicU64, usual: &AtomicU64, now_us: u64) -> Option<u64> {
+    let now_us = now_us.max(1);
+    let before = last.swap(now_us, Relaxed);
+    if before == 0 {
+        return None;
+    }
+    let interval = now_us.saturating_sub(before);
+    let typical = usual.load(Relaxed);
+    if interval > GAP_FLOOR_US.max(typical.saturating_mul(3)) {
+        return Some(interval);
+    }
+    usual.store(if typical == 0 { interval } else { (typical * 7 + interval) / 8 }, Relaxed);
+    None
+}
+
+fn inputs_gap() -> bool {
+    let Some(gap_us) = history_gap(&LAST_INPUTS_US, &USUAL_US, crate::host::now_us()) else {
+        return false;
+    };
+    if GAP_RESETS.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            gap_ms = gap_us / 1000,
+            usual_ms = USUAL_US.load(Relaxed) / 1000,
+            "frame generation: history starts anew after a hitch, menu or load between frames with inputs (said 8 times at most)"
+        );
+    }
+    true
+}
+
 /// The view of the last frame given to Streamline, and whether it was the
 /// title's camera.
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
 
-/// `LARP_FG_CAMERA=real` (default) passes exact left-handed per-frame title
-/// camera transforms to Streamline DLSS-G; `LARP_FG_CAMERA=projection` leaves
-/// camera motion solely to motion vectors (v1.2.6-rc.1 fallback).
+struct PresentViews {
+    /// What frame generation gets: projection-only by default, the title's
+    /// camera with `LARP_FG_CAMERA=real`.
+    fg_view: View,
+    /// Whether `fg_view` came from the title's camera record.
+    has_real_camera: bool,
+    /// What Reflex 2 Frame Warp gets: the title's camera wherever there is one.
+    warp_view: View,
+}
+
+fn select_present_views(
+    title_view: Option<View>,
+    projection_only: impl FnOnce() -> Option<View>,
+    use_camera: bool,
+) -> Option<PresentViews> {
+    let recorded_view = use_camera.then_some(title_view).flatten();
+    let has_real_camera = recorded_view.is_some();
+    let fg_view = recorded_view.or_else(projection_only)?;
+    let warp_view = title_view.unwrap_or(fg_view);
+    Some(PresentViews { fg_view, has_real_camera, warp_view })
+}
+
+fn parse_fg_use_camera(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "real" | "camera" | "1" | "on" | "true"))
+}
+
+/// `LARP_FG_CAMERA=projection` (default) passes projection-only constants and
+/// identity clip-to-clip reprojection to frame generation, leaving camera
+/// motion solely to the motion vectors (which hold all of it): the title's
+/// viewport record is the CPU's and can be a frame off what the GPU drew,
+/// which ghosts in pans. `LARP_FG_CAMERA=real` passes the title's camera.
 fn streamline_use_camera() -> bool {
+    static REAL: OnceLock<bool> = OnceLock::new();
+    *REAL.get_or_init(|| parse_fg_use_camera(std::env::var("LARP_FG_CAMERA").ok().as_deref()))
+}
+
+/// Skodar's own path takes the title's camera unless `LARP_FG_CAMERA` says
+/// projection.
+fn skodar_use_camera() -> bool {
     static REAL: OnceLock<bool> = OnceLock::new();
     *REAL.get_or_init(|| {
         !std::env::var("LARP_FG_CAMERA")
@@ -5351,6 +5426,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         *held(&SL_EARLIER) = None;
         return None;
     }
+    let gap = inputs_gap();
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
         if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
             *held(&SL_EARLIER) = None;
@@ -5371,7 +5447,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         return None;
     };
     let mut earlier_slot = held(&SL_EARLIER);
-    let earlier = step_streamline_earlier(&mut earlier_slot, view, camera, inputs.reset);
+    let earlier = step_streamline_earlier(&mut earlier_slot, view, camera, inputs.reset || gap);
     drop(earlier_slot);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
@@ -5386,7 +5462,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         earlier: earlier.unwrap_or(view),
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none(),
+        reset: inputs.reset || gap || earlier.is_none(),
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -5979,6 +6055,82 @@ fn streamline_clears_earlier_view_on_missed_present_and_resets_across_gap() {
     // Normal consecutive frame preserves the prior view.
     let prev_normal = step_streamline_earlier(&mut earlier.lock().unwrap(), view_b, true, false);
     assert!(prev_normal.is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_long_after_the_last_and_three_usual_intervals_starts_history_anew() {
+    let (last, usual) = (AtomicU64::new(0), AtomicU64::new(0));
+    assert_eq!(history_gap(&last, &usual, 0), None);
+    let mut now = 0;
+    for _ in 0..32 {
+        now += 40_000;
+        assert_eq!(history_gap(&last, &usual, now), None);
+    }
+    assert!((39_000..=41_000).contains(&usual.load(Relaxed)), "{}", usual.load(Relaxed));
+    now += 119_000;
+    assert_eq!(history_gap(&last, &usual, now), None);
+    let before = usual.load(Relaxed);
+    now += 200_000;
+    assert_eq!(history_gap(&last, &usual, now), Some(200_000));
+    assert_eq!(usual.load(Relaxed), before);
+    now += 40_000;
+    assert_eq!(history_gap(&last, &usual, now), None);
+    let (last, usual) = (AtomicU64::new(0), AtomicU64::new(0));
+    let mut now = 1;
+    for _ in 0..64 {
+        now += 8_000;
+        history_gap(&last, &usual, now);
+    }
+    now += 90_000;
+    assert_eq!(history_gap(&last, &usual, now), None);
+    now += 101_000;
+    assert_eq!(history_gap(&last, &usual, now), Some(101_000));
+}
+
+#[cfg(test)]
+#[test]
+fn parse_fg_use_camera_defaults_to_projection_and_accepts_explicit_opt_in() {
+    for off in [None, Some(""), Some("projection"), Some("0"), Some("off"), Some("identity"), Some("nonsense")] {
+        assert!(!parse_fg_use_camera(off), "{off:?}");
+    }
+    for on in [Some("real"), Some("camera"), Some(" Real "), Some("1"), Some("on"), Some("true")] {
+        assert!(parse_fg_use_camera(on), "{on:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn select_present_views_keeps_the_title_camera_for_frame_warp_when_generation_is_projection_only() {
+    let proj = View::projection_only([0.15, 5000.0], 1.0, [2560, 1440], true).expect("projection-only view");
+    let camera = Camera {
+        matrix: [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [12.5, 3.25, -44.0, 1.0],
+        ],
+        fov_degrees: 1.0f32.to_degrees(),
+        aspect: 2560.0 / 1440.0,
+        near: 0.15,
+        far: 5000.0,
+    };
+    let real = View::of_parts(&camera, [0.15, 5000.0], 1.0, true).expect("title camera view");
+
+    let split = select_present_views(Some(real), || Some(proj), false).expect("split views");
+    assert!(!split.has_real_camera);
+    assert_eq!(split.fg_view.axes(), proj.axes());
+    assert_eq!(split.warp_view.axes(), real.axes());
+
+    let opted_in = select_present_views(Some(real), || unreachable!("projection fallback unused"), true).expect("views");
+    assert!(opted_in.has_real_camera);
+    assert_eq!(opted_in.fg_view.axes(), real.axes());
+    assert_eq!(opted_in.warp_view.axes(), real.axes());
+
+    let fallback = select_present_views(None, || Some(proj), false).expect("fallback views");
+    assert!(!fallback.has_real_camera);
+    assert_eq!(fallback.fg_view.axes(), proj.axes());
+    assert_eq!(fallback.warp_view.axes(), proj.axes());
 }
 
 #[cfg(test)]

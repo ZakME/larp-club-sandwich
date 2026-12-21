@@ -6,6 +6,8 @@
 //! instructions of `main` in block order.
 
 
+#[cfg(test)]
+pub(crate) mod cbuffer_rows;
 mod d2;
 mod lds_preload;
 mod load_vec;

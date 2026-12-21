@@ -776,7 +776,8 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// room whose pool refuses; past [`CARD_OVER_MOST`] up to [`MOST_PRESSURE`]
 /// only while the use is past the budget; down one after a calm of [`LOWER_FRAMES`] frames, the
 /// calm asked for doubling each time a lowering is undone within
-/// [`BOUNCE_FRAMES`], up to [`MOST_BOUNCES`] doublings. A card with room
+/// [`BOUNCE_FRAMES`], up to [`MOST_BOUNCES`] doublings, and halving again
+/// for each [`BOUNCE_FRAMES`] a lowering holds. A card with room
 /// stays at level 0, where nothing changes.
 ///
 /// Ported from larpcity (#6865), with livingprism's step past the budget.
@@ -785,7 +786,10 @@ pub(crate) struct Pressure {
     pub(crate) level: u32,
     hot: u32,
     calm: u32,
+    /// Lowerings undone soon after, which lengthen the calm asked for.
     bounces: u32,
+    /// Frames since the last lowering (saturating); `u32::MAX` once it was
+    /// undone, or before the first.
     since_lower: u32,
 }
 
@@ -822,6 +826,11 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        // The lowering held: ask for less calm again, at any level. A small
+        // card rarely reaches level 0. (Vodka #3040.)
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         let cap = if s.card_over_budget { MOST_PRESSURE } else { CARD_OVER_MOST };
         let pressed = s.refused > 0 || s.card_over_target || s.card_over_budget;
         if pressed && self.level < cap {
@@ -829,8 +838,10 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                    // One lowering is undone once, and earns no decay.
+                    self.since_lower = u32::MAX;
                 }
                 self.level += 1;
                 return Some(self.level);
@@ -847,9 +858,6 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -2617,7 +2625,48 @@ mod pressure_tests {
         assert!(run(&mut p, CALM, (LOWER_FRAMES << MOST_BOUNCES) - 1).is_empty());
         assert_eq!(run(&mut p, CALM, 1), [1]);
         assert_eq!(run(&mut p, CALM, 1_000_000), [0]);
-        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert_eq!(p.bounces, 0);
+    }
+
+    /// At the refusals' level with the longest calm asked for: every lowering
+    /// so far was undone at once.
+    fn bounced() -> Pressure {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * CARD_OVER_MOST);
+        for _ in 0..MOST_BOUNCES {
+            while p.step(CALM).is_none() {}
+            run(&mut p, PRESSED, RAISE_FRAMES);
+        }
+        assert_eq!((p.level, p.bounces), (CARD_OVER_MOST, MOST_BOUNCES));
+        p
+    }
+
+    #[test]
+    fn the_calm_asked_for_shortens_at_any_level_as_a_lowering_holds() {
+        let mut p = bounced();
+        // The first lowering waits out the longest calm.
+        assert!(run(&mut p, CALM, (LOWER_FRAMES << MOST_BOUNCES) - 1).is_empty());
+        assert_eq!(p.step(CALM), Some(1));
+        // It holds: the next one asks for less, though level 0 was not reached.
+        assert!(run(&mut p, CALM, BOUNCE_FRAMES).is_empty());
+        assert_eq!((p.level, p.bounces), (1, MOST_BOUNCES - 1));
+        let mut frames = BOUNCE_FRAMES;
+        while p.step(CALM).is_none() {
+            frames += 1;
+        }
+        assert_eq!(p.level, 0);
+        assert!(frames < LOWER_FRAMES << MOST_BOUNCES, "{frames}");
+    }
+
+    #[test]
+    fn one_undone_lowering_is_one_bounce_however_far_it_is_raised() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert_eq!(p.bounces, 1);
+        assert!(run(&mut p, OVER_BUDGET, 10_000).is_empty());
+        assert_eq!(p.bounces, 1);
     }
 
     #[test]

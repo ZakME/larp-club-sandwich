@@ -380,6 +380,11 @@ pub fn run(
     crate::hooks::rt_ultra(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    // (Fidelity 1.7.2, from PengVIn) Nearby things' full-detail area worked out in f64, and the
+    // phone's exposure reset left out: small objects beside the player stop dropping out for single
+    // frames, and the picture stops stepping brighter or darker as the phone comes up.
+    crate::hooks::cull_area(&hash, image.base());
+    crate::hooks::phone_exposure(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

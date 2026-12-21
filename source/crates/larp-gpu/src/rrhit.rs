@@ -19,15 +19,14 @@
 //!
 //! At GI Ultra, with the reflections traced at the screen's resolution and resolved directly, neither
 //! that resolve nor the filters run: `CS_TemporalResolveOpaque_FrameStatistics` ([`ULTRA_RESOLVE`]) runs
-//! in their place, and no hit distance is stored. What it reads at each pixel instead is the view depth
-//! of the reflected point's mirror image: `.x` of the texture in its table 1 at dword 40
-//! ([`MIRROR_VIEW`]), below 0 where the pixel has a ray this frame and 0 where it has no reflection
-//! (`larp-shader` `code.rs`, "Raw reflections at GI Ultra"). That is copied in the same way
-//! ([`Kind::MirrorDepth`]), whole and in the texture's own float format, and the guide pass makes the
-//! hit distance of it with the pixel's depth (Fidelity `convert.hlsl`'s `mirror_distance`): the length
-//! of the view ray from the surface to the mirror image. That the depth is the exact mirror image's is
-//! read from how the resolve uses it, not seen. (Foxhound's RR improvements, from Fidelity's
-//! `rr/hit.rs`.)
+//! in their place, and no hit distance is stored. What it reads at each pixel instead is a depth to move
+//! the reflection with: `.x` of the texture in its table 1 at dword 40 ([`MIRROR_VIEW`]), below 0 where
+//! the pixel has a ray this frame and 0 where it has no reflection (`larp-shader` `code.rs`, "Raw
+//! reflections at GI Ultra"). That is copied in the same way ([`Kind::MirrorDepth`]), whole and in the
+//! texture's own float format, and the guide pass makes the hit distance of it with the pixel's depth
+//! (Fidelity `convert.hlsl`'s `mirror_distance`): its magnitude less the surface's view depth, which is
+//! the ray's length, off the middle of the screen too (Fidelity 1.7.0, measured against the trace's own
+//! packed ray length). (Foxhound's RR improvements, from Fidelity's `rr/hit.rs`.)
 
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
@@ -56,7 +55,7 @@ pub(crate) const MIRROR_VIEW: (usize, u64) = (1, 40);
 pub(crate) enum Kind {
     /// [`RESOLVE`]'s: the hit distance itself (red), in the active reflection region.
     Distance = 0,
-    /// [`ULTRA_RESOLVE`]'s: the view depth of the reflection's mirror image (`.x`), at each pixel:
+    /// [`ULTRA_RESOLVE`]'s: the surface's view depth plus the ray's length (`.x`), at each pixel:
     /// below 0 where the pixel has a ray this frame, 0 where it has no reflection.
     MirrorDepth = 1,
 }

@@ -1084,15 +1084,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     // Raw reflections at GI Ultra, from the rays on: six programs before and beside the resolve,
     // where Foxhound's beer 0.13.0 changes them for its raw reflections (`beer-shader`'s
-    // `emit::raw_program`), here as rules of the title's code. Each is given the word the other
-    // five raw programs are given (`larp_gpu`'s `rr_raw`) only where each pixel's reflection is
-    // its own (GI Ultra, resolved directly): 31 while Ray Reconstruction takes the frames, else 0,
-    // and 0 at every other tier, where each computes what the title has it compute. None reads
-    // user-data dword 7, so the word is there: `s7` as a program is entered, kept in `s97` (which
-    // none of them names) in the first of the two `v_nop` of three words each starts with, before
-    // anything writes `s7`. The log of a run of December 19 names four of them at tier 3 (the cull
-    // and the SSR pre-pass at tier 2 too, where they are given 0); it does not watch the material
-    // mask or the opaque pre-pass.
+    // `emit::raw_program`), here as rules of the title's code. On the full grid with
+    // RR active, dword 7 carries a frame seed for the pre-passes and 31 for the
+    // cull, mask and two resolves. The latter four keep s7 in s97 at entry.
+    // Otherwise the word is zero and the original decisions stand.
     //
     // 03e3e26783a5799b, CS_RayBudgeting_Cull_RayBinning (once a layer, opaque, glass and water:
     // the layer in `s6`, beer's notes). A pixel with a reflection to trace (`v21`, set at
@@ -1248,89 +1243,21 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x018A_0A63,
         ],
     },
-    // 7168dd781ca7efb9, CS_RayPrePass_Opaque_SSR, and fd8393c7f4e0e3da, the opaque ray
-    // pre-pass (beer's name): the sample cycle. Offsets 7168dd781ca7efb9's, fd8393c7f4e0e3da's
-    // in brackets. A pixel reads its ray's numbers from a table of 128 x 128 at the texel
-    // `(x & 127) | (y & 127) << 7` of its position (0x195c-0x1980 [0x1914-0x1930]), and the
-    // frame picks only which of them, `frame mod n` (from 0x1a3c [0x19dc]), so a
-    // pixel's rays come round again every `n` frames in a pattern fixed to the screen, which
-    // Ray Reconstruction cannot tell from the scene.
-    //
-    // The rule: the texel is moved by `(37k, 89k)` on its two axes, each mod 128, with
-    // `k = (frame >> 3) & s97` (the frame is `s64` [`s56`], the constants' 0x180, loaded at
-    // 0x370 [0x360]). By 31 it moves every 8 frames, to 32 places before it comes back (37 and
-    // 89 are odd; beer takes 8 of them); by 0 it is the title's. `s100` and `s101`, which the
-    // program does not name, hold `89k` and `37k`, made in four words of its head that are
-    // no-ops in translation (`v_nop`, `s_waitcnt`) after the frame is loaded and on every path:
-    // the first is where the branch at 0x43c [0x420] goes, and the code before it comes on to
-    // it; nothing between them branches, and SCC is next written at 0x4b4 [0x490] with nothing
-    // reading it before. At the texel, `x + 37k` takes the `and`'s place and `(y + 89k) << 7`
-    // the shift's, and `v_bfi_b32` with the mask 0x3f80 the `v_and_or_b32`'s: bits 7 to 13 of
-    // the shifted `y`, and the rest of `x + 37k`, whose bits from 14 up are 0 below a width of
-    // 16384 - 37 * 31. `x + 37k` is in `v25` [`v17`], which nothing reads before the next
-    // instruction writes it.
-    //
-    // 7168dd781ca7efb9.
-    Code {
-        len: 12544,
-        fnv: 0xaae9_fff3_0468_3566,
-        from: 0x0,
-        to: 0xc,
-        every_host: true,
-        words: &[
-            0xBEE1_0307, // 0 s_mov_b32 s97, s7: the word (v_nop, three words)
-        ],
-    },
-    Code {
-        len: 12544,
-        fnv: 0xaae9_fff3_0468_3566,
-        from: 0x458,
-        to: 0x45c,
-        every_host: true,
-        words: &[
-            0x9064_8340, // 458 s_lshr_b32 s100, s64, 3 (v_nop)
-        ],
-    },
-    Code {
-        len: 12544,
-        fnv: 0xaae9_fff3_0468_3566,
-        from: 0x47c,
-        to: 0x480,
-        every_host: true,
-        words: &[
-            0x8764_6164, // 47c s_and_b32 s100, s100, s97: k (s_waitcnt lgkmcnt(0))
-        ],
-    },
-    Code {
-        len: 12544,
-        fnv: 0xaae9_fff3_0468_3566,
-        from: 0x498,
-        to: 0x49c,
-        every_host: true,
-        words: &[
-            0x9365_A564, // 498 s_mul_i32 s101, s100, 37 (v_nop)
-        ],
-    },
-    Code {
-        len: 12544,
-        fnv: 0xaae9_fff3_0468_3566,
-        from: 0x4b0,
-        to: 0x4b4,
-        every_host: true,
-        words: &[
-            0xB864_0059, // 4b0 s_mulk_i32 s100, 89 (s_waitcnt lgkmcnt(0))
-        ],
-    },
+    // Both opaque and water ray pre-passes. Keep the full render X (up to 16383)
+    // until the noise lookup. The existing shift of Y by seven stays in place.
+    // BFI packs exactly the original low seven bits per axis for the stock path.
+    // At these four sites only, Lower::reflection_texel uses the unwrapped inputs
+    // and the seed at root dword 7 for RR. No changes to slice selection, the
+    // sampling distribution stored in the table, ray count or resolve.
+    // 7168dd781ca7efb9
     Code {
         len: 12544,
         fnv: 0xaae9_fff3_0468_3566,
         from: 0x195c,
-        to: 0x1968,
+        to: 0x1964,
         every_host: true,
         words: &[
-            0x4A32_3265, // 195c v_add_nc_u32 v25, s101, v25 (v_and_b32 v25, lit(0x7f), v25)
-            0xD747_001A, // 1960 v_add_lshl_u32 v26, v26, s100, 7 (0x1964 v_lshlrev_b32 v26, 7, v26)
-            0x021C_C91A,
+            0x3632_32FF, 0x0000_3FFF, // v_and_b32 v25, 0x3fff, v25
         ],
     },
     Code {
@@ -1345,67 +1272,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x0000_3F80,
         ],
     },
-    // fd8393c7f4e0e3da: the same.
-    Code {
-        len: 9472,
-        fnv: 0xa722_cd79_7e15_a6b9,
-        from: 0x0,
-        to: 0xc,
-        every_host: true,
-        words: &[
-            0xBEE1_0307, // 0 s_mov_b32 s97, s7: the word (v_nop, three words)
-        ],
-    },
-    Code {
-        len: 9472,
-        fnv: 0xa722_cd79_7e15_a6b9,
-        from: 0x438,
-        to: 0x43c,
-        every_host: true,
-        words: &[
-            0x9064_8338, // 438 s_lshr_b32 s100, s56, 3 (v_nop)
-        ],
-    },
-    Code {
-        len: 9472,
-        fnv: 0xa722_cd79_7e15_a6b9,
-        from: 0x448,
-        to: 0x44c,
-        every_host: true,
-        words: &[
-            0x8764_6164, // 448 s_and_b32 s100, s100, s97: k (s_waitcnt lgkmcnt(0))
-        ],
-    },
-    Code {
-        len: 9472,
-        fnv: 0xa722_cd79_7e15_a6b9,
-        from: 0x454,
-        to: 0x458,
-        every_host: true,
-        words: &[
-            0x9365_A564, // 454 s_mul_i32 s101, s100, 37 (v_nop)
-        ],
-    },
-    Code {
-        len: 9472,
-        fnv: 0xa722_cd79_7e15_a6b9,
-        from: 0x468,
-        to: 0x46c,
-        every_host: true,
-        words: &[
-            0xB864_0059, // 468 s_mulk_i32 s100, 89 (s_waitcnt lgkmcnt(0))
-        ],
-    },
+    // fd8393c7f4e0e3da
     Code {
         len: 9472,
         fnv: 0xa722_cd79_7e15_a6b9,
         from: 0x1914,
-        to: 0x1920,
+        to: 0x191c,
         every_host: true,
         words: &[
-            0x4A22_2265, // 1914 v_add_nc_u32 v17, s101, v17 (v_and_b32 v17, lit(0x7f), v17)
-            0xD747_0012, // 1918 v_add_lshl_u32 v18, v18, s100, 7 (0x191c v_lshlrev_b32 v18, 7, v18)
-            0x021C_C912,
+            0x3622_22FF, 0x0000_3FFF, // v_and_b32 v17, 0x3fff, v17
         ],
     },
     Code {
@@ -1420,46 +1295,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x0000_3F80,
         ],
     },
-    // 049459e0c78e0d50 and 11276d0c8bbe180a, the water's ray pre-passes (larp-gpu
-    // `rr_layers.rs`): the same sample cycle. Offsets 049459e0c78e0d50's, 11276d0c8bbe180a's in
-    // brackets. A pixel reads its ray's numbers at the texel `(x & 127) | (y & 127) << 7` of
-    // its position (0x5f4-0x688 [0x728-0x740]) of a table whose slice the frame picks,
-    // `frame mod n`, so its rays come round again every `n` frames in a pattern fixed to the
-    // screen. Foxhound's beer 0.13.0 hashes fresh numbers there for each pixel and frame; the
-    // rule moves the texel as the opaque pre-pass's does, by `(37k, 89k)`, each mod 128, with
-    // `k` the word at user-data dword 7 (larp-gpu `rr_rays.rs`): the frames presented, `>> 3`
-    // and `& 31`, while Ray Reconstruction takes the frames, else 0, by which the texel is the
-    // title's. Neither program has no-ops between its load of the frame and the texel, so the
-    // layer gives `k` itself, and the head's first `v_nop` (three words) makes `37k` in `s101`
-    // and `89k` in `s100` from `s7` as the program is entered: each program writes `s7` before
-    // it reads it, and names neither register. At the texel, `x + 37k` takes the `and`'s place,
-    // `(y + 89k) << 7` the shift's and `v_bfi_b32` with the mask 0x3f80 the `v_and_or_b32`'s,
-    // as above. `x + 37k` is in `v26` [`v19`] and `(y + 89k) << 7` in `v27` [`v20`], which
-    // nothing reads before they are next written.
-    //
-    // 049459e0c78e0d50.
-    Code {
-        len: 3968,
-        fnv: 0xd28b_9c54_f7b3_33fa,
-        from: 0x0,
-        to: 0xc,
-        every_host: true,
-        words: &[
-            0x9365_A507, // 0 s_mul_i32 s101, s7, 37: 37k, k the word (v_nop, three words)
-            0x9364_FF07, // 4 s_mul_i32 s100, s7, lit(89): 89k
-            0x0000_0059,
-        ],
-    },
+    // 049459e0c78e0d50
     Code {
         len: 3968,
         fnv: 0xd28b_9c54_f7b3_33fa,
         from: 0x5f4,
-        to: 0x600,
+        to: 0x5fc,
         every_host: true,
         words: &[
-            0x4A34_3465, // 5f4 v_add_nc_u32 v26, s101, v26 (v_and_b32 v26, lit(0x7f), v26)
-            0xD747_001B, // 5f8 v_add_lshl_u32 v27, v27, s100, 7 (0x5fc v_lshlrev_b32 v27, 7, v27)
-            0x021C_C91B,
+            0x3634_34FF, 0x0000_3FFF, // v_and_b32 v26, 0x3fff, v26
         ],
     },
     Code {
@@ -1474,29 +1318,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x0000_3F80,
         ],
     },
-    // 11276d0c8bbe180a: the same.
-    Code {
-        len: 6592,
-        fnv: 0xdc7f_bbab_bafa_d7e6,
-        from: 0x0,
-        to: 0xc,
-        every_host: true,
-        words: &[
-            0x9365_A507, // 0 s_mul_i32 s101, s7, 37: 37k, k the word (v_nop, three words)
-            0x9364_FF07, // 4 s_mul_i32 s100, s7, lit(89): 89k
-            0x0000_0059,
-        ],
-    },
+    // 11276d0c8bbe180a
     Code {
         len: 6592,
         fnv: 0xdc7f_bbab_bafa_d7e6,
         from: 0x728,
-        to: 0x734,
+        to: 0x730,
         every_host: true,
         words: &[
-            0x4A26_2665, // 728 v_add_nc_u32 v19, s101, v19 (v_and_b32 v19, lit(0x7f), v19)
-            0xD747_0014, // 72c v_add_lshl_u32 v20, v20, s100, 7 (0x730 v_lshlrev_b32 v20, 7, v20)
-            0x021C_C914,
+            0x3626_26FF, 0x0000_3FFF, // v_and_b32 v19, 0x3fff, v19
         ],
     },
     Code {

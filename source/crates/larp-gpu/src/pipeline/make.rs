@@ -692,6 +692,29 @@ pub(super) fn failed(p: &Pending) -> bool {
     matches!(p.made.get(), Some(None))
 }
 
+/// Where the quad mask variant of a title pipeline stands
+/// (`super::quad_pipeline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuadVariant {
+    /// A draw asked for it and it is still being made.
+    Pending,
+    Ready,
+    /// It cannot be made, or no draw has asked for it: nothing to wait for.
+    Unavailable,
+}
+
+impl Pending {
+    /// Where this one, a quad mask variant, stands.
+    pub(super) fn quad_variant(&self) -> QuadVariant {
+        match self.made.get() {
+            Some(Some(_)) => QuadVariant::Ready,
+            Some(None) => QuadVariant::Unavailable,
+            None if self.asked.load(Ordering::Relaxed) == u64::MAX => QuadVariant::Unavailable,
+            None => QuadVariant::Pending,
+        }
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 #[inline(never)]
@@ -4493,6 +4516,20 @@ mod tests {
         queue.done(worker);
         let p = queue.pop(worker, 12, false).expect("a pipeline queued");
         p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn a_quad_variant_is_pending_only_between_its_first_ask_and_its_answer() {
+        let base = Arc::new(Pending::new(vec![shader("vertex", "quad-v"), shader("pixel", "quad-p")], None));
+        // Queued at the start or never: no draw waits for it.
+        let quad = Pending::quad_of(&base);
+        assert_eq!(quad.quad_variant(), QuadVariant::Unavailable);
+        quad.asked.store(1951, Ordering::Relaxed);
+        assert_eq!(quad.quad_variant(), QuadVariant::Pending);
+        // The host refused it. That answer is final.
+        assert!(quad.made.set(None).is_ok());
+        assert_eq!(quad.quad_variant(), QuadVariant::Unavailable);
+        assert_eq!(super::super::quad_variant(std::ptr::null_mut()), QuadVariant::Unavailable);
     }
 
     #[test]

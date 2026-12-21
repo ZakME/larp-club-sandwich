@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The constant buffer rows of every finished module on this thread while
+    /// set, for tests.
+    pub(crate) static FINISHED_CBUFFER_ROWS: std::cell::RefCell<Option<Vec<Vec<super::bitcode::cbuffer_rows::CbufferRow>>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static DECLARED_FLAGS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1817,6 +1820,12 @@ impl Shader {
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         self.m.verify_after("final");
+        #[cfg(test)]
+        FINISHED_CBUFFER_ROWS.with_borrow_mut(|rows| {
+            if let Some(rows) = rows {
+                rows.push(self.m.cbuffer_rows());
+            }
+        });
         let bitcode = self.m.write_with(native_16bit);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x60 | minor).to_le_bytes());

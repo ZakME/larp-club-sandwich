@@ -73,7 +73,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::finals::{Class, Ended};
 
@@ -218,6 +218,15 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
+    // LMB v0.8.0, EmanuelErnesto #305. A new allocation can reuse an address
+    // before we see its old release. Resolve ownership before either take
+    // attempt. A view of memory supplied by the caller can overlap a live
+    // allocation and must leave it alone.
+    let owning = (c.allocates && start != 0 && len > 0).then(|| {
+        let owning = ownership();
+        clear_stale_takes(start, len, c.bind, None, &owning);
+        owning
+    });
     // A readback object (`crate::copyback::readbacks`), in either heap: the
     // readback mark and a GPU-write bind, memory the creation allocated.
     // The GPU's from now on; title memory gets what the lists declare
@@ -231,6 +240,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     {
         let coherent = crate::regions::in_coherent(start, len);
         if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
+            drop(owning);
             c.registered = Some((start, len, true));
             c.readback = true;
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
@@ -255,6 +265,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     } else {
         None
     };
+    drop(owning);
     let taken = candidate && left.is_none();
     c.registered = Some((start, len, taken));
     // A buffer object of `crate::bufobj` (the API's creation is its
@@ -526,6 +537,15 @@ static TAKEN_RING_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Creations over a taken buffer whose release was not seen, since the
 /// start (must be 0): [`created`] gives the old one back.
 static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
+
+// Two threads can receive disjoint halves of the same stale allocation.
+// Serialize gathering and clearing the old entries through claiming the new
+// range, or the second cleanup could revoke the first thread's new owner.
+static OWNERSHIP: Mutex<()> = Mutex::new(());
+
+fn ownership() -> MutexGuard<'static, ()> {
+    OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Another title buffer was still registered over a buffer being taken,
 /// and was let go (`crate::shadow::register`); `copy`: it had a host copy.
@@ -927,13 +947,15 @@ pub fn released(memory: usize, cpu_kind: u8) {
         }
         return;
     }
-    if cpu_kind > 1 {
-        return;
-    }
+    // The release can report a different CPU kind. End GPU ownership
+    // before filtering out releases unrelated to the write-combined heap.
     if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
+    }
+    if cpu_kind > 1 {
+        return;
     }
     if registry_on() {
         registry().remove(&memory);
@@ -967,7 +989,22 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
     if resource.memory == 0 || resource.len == 0 || resource.mem_flags & 4 == 0 {
         return mine;
     }
-    for start in crate::regions::taken_meeting(resource.memory, resource.len) {
+    let owning = ownership();
+    clear_stale_takes(resource.memory, resource.len, resource.bind, mine, &owning);
+    mine
+}
+
+fn clear_stale_takes(
+    memory: usize,
+    len: usize,
+    bind: u16,
+    mine: Option<usize>,
+    _owning: &MutexGuard<'_, ()>,
+) {
+    let meeting = crate::regions::taken_meeting(memory, len);
+    #[cfg(test)]
+    taken_overlap_tests::snapshot_taken();
+    for start in meeting {
         if Some(start) == mine {
             continue;
         }
@@ -978,15 +1015,14 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 taken = format_args!("{start:#x}"),
-                memory = format_args!("{:#x}", resource.memory),
-                len = resource.len,
-                bind = format_args!("{:#x}", resource.bind),
+                memory = format_args!("{memory:#x}"),
+                len,
+                bind = format_args!("{bind:#x}"),
                 "a buffer was created over a buffer the GPU owns whose release was not seen: the old one is given \
                  back (said once; counted)"
             );
         }
     }
-    mine
 }
 
 /// Diagnostics: the heap's final ranges a write of ours ended, by start:
@@ -1561,5 +1597,179 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod taken_overlap_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::TryLockError;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    const PAGE: usize = 0x1000;
+    const READBACK: u16 = 0x10;
+    const PLAIN: u16 = 0x4;
+
+    thread_local! {
+        static AFTER_SNAPSHOT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn snapshot_taken() {
+        if let Some(pause) = AFTER_SNAPSHOT.with_borrow_mut(Option::take) {
+            pause();
+        }
+    }
+
+    // The readback path reads the memory, and regions keeps its reservation
+    // for the process lifetime. Give each test its own stable backing.
+    #[repr(align(4096))]
+    struct TestPages([u8; 2 * PAGE]);
+
+    fn wc_heap_pages(pages: &'static TestPages) -> usize {
+        let base = pages.0.as_ptr() as usize;
+        crate::regions::reserved(base, 2 * PAGE, 0x2000_3000, 0x283, 0x2404, false);
+        base
+    }
+
+    fn create(resource: usize, start: usize, len: usize, mem_flags: u16) {
+        creating(0x80, mem_flags, true, false);
+        crate::shadow::register(resource, start as u64, len as u64);
+        create_ended(true);
+    }
+
+    struct Survived {
+        cleanup_held_ownership: bool,
+        lower_taken: bool,
+        lower_readback: bool,
+        lower_shadow: bool,
+    }
+
+    fn lower_owner_against_paused_upper_cleanup(
+        pages: &'static TestPages,
+        upper: impl FnOnce(usize) + Send + 'static,
+    ) -> Survived {
+        let base = wc_heap_pages(pages);
+        create(base, base, 2 * PAGE, READBACK);
+        assert!(crate::regions::in_taken(base, 2 * PAGE));
+
+        let (snapshotted, at_snapshot) = channel();
+        let (resume, resumed) = channel::<()>();
+        let cleanup = std::thread::spawn(move || {
+            AFTER_SNAPSHOT.with_borrow_mut(|pause| {
+                *pause = Some(Box::new(move || {
+                    snapshotted.send(()).expect("test thread waits for the snapshot");
+                    resumed.recv().expect("test thread resumes the cleanup");
+                }));
+            });
+            upper(base + PAGE);
+        });
+        at_snapshot
+            .recv_timeout(Duration::from_secs(30))
+            .expect("upper cleanup reaches its snapshot");
+
+        let cleanup_held_ownership =
+            matches!(OWNERSHIP.try_lock(), Err(TryLockError::WouldBlock));
+        if cleanup_held_ownership {
+            resume.send(()).expect("cleanup is parked");
+            create(base + 1, base, PAGE, READBACK);
+        } else {
+            create(base + 1, base, PAGE, READBACK);
+            resume.send(()).expect("cleanup is parked");
+        }
+        cleanup.join().expect("upper cleanup finishes");
+
+        let survived = Survived {
+            cleanup_held_ownership,
+            lower_taken: crate::regions::in_taken(base, PAGE),
+            lower_readback: crate::copyback::readbacks::of(base, PAGE).is_some(),
+            lower_shadow: crate::shadow::let_go_taken(base as u64),
+        };
+        released(base, 0);
+        released(base + PAGE, 0);
+        survived
+    }
+
+    fn assert_lower_survived(survived: &Survived) {
+        assert!(survived.lower_taken, "upper cleanup revoked the lower take");
+        assert!(survived.lower_readback, "upper cleanup discarded the lower readback");
+        assert!(survived.lower_shadow, "upper cleanup let go the lower shadow");
+        assert!(survived.cleanup_held_ownership, "cleanup paused at its snapshot without the lock");
+    }
+
+    #[test]
+    fn split_stale_take_lower_owner_survives_upper_registering_cleanup() {
+        static PAGES: TestPages = TestPages([0; 2 * PAGE]);
+        let survived = lower_owner_against_paused_upper_cleanup(&PAGES, |upper| {
+            create(upper + 2, upper, PAGE, PLAIN);
+            assert!(crate::regions::in_taken(upper, PAGE));
+        });
+        assert_lower_survived(&survived);
+    }
+
+    #[test]
+    fn split_stale_take_lower_owner_survives_upper_created_cleanup() {
+        static PAGES: TestPages = TestPages([0; 2 * PAGE]);
+        let survived = lower_owner_against_paused_upper_cleanup(&PAGES, |upper| {
+            creating(0x80, PLAIN, true, false);
+            created(Resource { mem_flags: PLAIN, bind: 0x80, memory: upper, len: PAGE }, false);
+            create_ended(true);
+        });
+        assert_lower_survived(&survived);
+    }
+
+    #[test]
+    fn borrowed_view_and_post_create_keep_the_current_owner() {
+        static PAGES: TestPages = TestPages([0; 2 * PAGE]);
+        let base = wc_heap_pages(&PAGES);
+        creating(0x80, PLAIN, true, false);
+        crate::shadow::register(base, base as u64, (2 * PAGE) as u64);
+        created(Resource { mem_flags: PLAIN, bind: 0x80, memory: base, len: 2 * PAGE }, false);
+        create_ended(true);
+        assert!(crate::regions::in_taken(base, 2 * PAGE));
+
+        creating(0x80, PLAIN, false, false);
+        assert!(matches!(registering(base + PAGE, PAGE), crate::shadow::Registered::Mirrored));
+        create_ended(true);
+        assert!(crate::regions::in_taken(base, 2 * PAGE));
+        released(base, 0);
+        assert!(!crate::regions::touches_taken(base, 2 * PAGE));
+    }
+
+    #[test]
+    fn failed_readback_replacement_cleans_up_both_owners() {
+        static PAGES: TestPages = TestPages([0; 2 * PAGE]);
+        let base = wc_heap_pages(&PAGES);
+        create(base, base, 2 * PAGE, READBACK);
+        let next = base + PAGE;
+        creating(0x80, READBACK, true, false);
+        crate::shadow::register(next, next as u64, PAGE as u64);
+        assert!(crate::copyback::readbacks::at(base).is_none());
+        assert!(crate::copyback::readbacks::at(next).is_some());
+        assert!(!crate::regions::touches_taken(base, PAGE));
+        assert!(crate::regions::in_taken(next, PAGE));
+        create_ended(false);
+        assert!(!crate::regions::touches_taken(base, 2 * PAGE));
+        assert!(crate::copyback::readbacks::at(next).is_none());
+        assert!(!crate::shadow::let_go_taken(next as u64));
+    }
+
+    #[test]
+    fn registering_clears_stale_overlapping_take_and_released_untakes_any_cpu_kind() {
+        const BASE: usize = 0x7e00_3000_0000;
+        const LEN: usize = 0x4000;
+        crate::regions::reserved(BASE, 0x10_0000, 0x2000_3000, 0x283, 0x2404, false);
+        assert!(crate::regions::take(BASE, 0x2000));
+        assert!(crate::regions::take(BASE + 0x2000, 0x2000));
+
+        creating(0x80, 0x4, true, false);
+        let reg = registering(BASE, LEN);
+        assert!(matches!(reg, crate::shadow::Registered::Taken(false)));
+        create_ended(true);
+        assert!(crate::regions::in_taken(BASE, LEN));
+
+        released(BASE, 2);
+        assert!(!crate::regions::touches_taken(BASE, LEN));
     }
 }

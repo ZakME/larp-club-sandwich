@@ -1,22 +1,14 @@
-//! The water's ray numbers move with the frames while Ray Reconstruction
-//! takes them.
+//! Seeds for the opaque and water reflection pre-passes.
 //!
-//! The water's two ray pre-passes ([`crate::rr_layers::WATER_PRE_PASSES`]) read
-//! each ray's two numbers from the title's table of 128 x 128 at the texel of
-//! the pixel's position, and the frame picks only which of the table's slices,
-//! so a pixel's rays come round again every few frames in a pattern fixed to
-//! the screen, which Ray Reconstruction cannot tell from the scene. Foxhound's
-//! beer 0.13.0 hashes fresh numbers there for each pixel and frame. Their rules
-//! (`crates/larp-shader/src/emit/by_hash/code.rs`, "the water's ray
-//! pre-passes") move the texel instead, as the opaque pre-pass's rule does: by
-//! `(37k, 89k)`, each mod 128, with `k` the word at user-data dword 7
-//! ([`DWORD`]). The opaque pre-pass reads its frame from the title's constants;
-//! the water's have no room for that, so the word is `k` itself: the frames
-//! presented, `>> 3` and `& 31`, while Ray Reconstruction takes the frames, so
-//! the texel moves every 8 frames to 32 places before it comes back, and 0
-//! otherwise, by which the texel is the title's.
+//! While Ray Reconstruction takes the frames, the translator uses a seed
+//! and the pixel's coordinates to select a texel in the title's 128 x 128
+//! sample table. Zero keeps the title's lookup. The two opaque passes are
+//! gated by [`crate::rr_raw`] on direct, full-resolution reflections. The two
+//! water passes retain their independent gate here.
 //!
-//! From Fidelity's `rr/rays.rs` (GPL-3.0-or-later).
+//! From Fidelity 1.7.0's `rr/rays.rs` (GPL-3.0-or-later). The rules are in
+//! `crates/larp-shader/src/emit/by_hash/code.rs` ("Both opaque and water ray
+//! pre-passes") and the lookup in `lower.rs` (`reflection_texel`).
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -25,12 +17,28 @@ use larp_shader::emit::UserData;
 /// The user-data dword the word is written at: the second of the title's four
 /// root constants (dwords 6 to 9), which the passes' code does not read; it
 /// writes `s7` before it reads it.
-const DWORD: u32 = 7;
+pub(crate) const DWORD: u32 = 7;
 
-/// The word after `frames` presented frames, while Ray Reconstruction takes
-/// the frames (`on`) or not.
-fn value(frames: u64, on: bool) -> u32 {
-    if on { ((frames >> 3) & 31) as u32 } else { 0 }
+#[derive(Clone, Copy)]
+pub(crate) enum Stream {
+    Opaque,
+    OpaqueSsr,
+    Water,
+    WaterSsr,
+}
+
+/// Bit 31 signals an active lookup, including at frame zero and wrap.
+/// Two stream bits keep the four passes distinct. The shader hashes the
+/// remaining frame bits with the pixel coordinates.
+fn value(frame: u64, stream: Stream) -> u32 {
+    0x8000_0000 | ((frame as u32 & 0x1fff_ffff) << 2) | stream as u32
+}
+
+/// All dispatches of a pass within one render frame share its seed.
+/// Use the presentation counter only without a render-frame hook.
+pub(crate) fn seed(stream: Stream) -> u32 {
+    let frame = crate::frame::current();
+    value(if frame == 0 { crate::queue::presented() } else { frame }, stream)
 }
 
 /// Whether `hash` is one of the programs given a word here (the draw state
@@ -39,15 +47,27 @@ pub(crate) fn is_program(hash: &str) -> bool {
     crate::rr_layers::WATER_PRE_PASSES.contains(&hash)
 }
 
+/// Whether the water's pre-passes have a seed now: with it they filter the
+/// water's surface over the pixel before they make its rays (`lower.rs`'s
+/// `water_footprint`), and the guide pass filters it alike.
+pub(crate) fn water_seeded() -> bool {
+    crate::dlss::rr_active() && crate::rr_raw::takes()
+}
+
 /// For an execution of the compute program `hash`, whose translation reads
 /// the user data `user_data`: the dword to write the word at and the word, if
 /// it is one of the water's pre-passes and its translation has the rules (it
 /// reads the dword).
 pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
-    if !is_program(hash) {
+    let [water, ssr] = crate::rr_layers::WATER_PRE_PASSES;
+    let stream = if hash == water {
+        Stream::Water
+    } else if hash == ssr {
+        Stream::WaterSsr
+    } else {
         return None;
-    }
-    let on = crate::dlss::rr_active() && crate::rr_raw::takes();
+    };
+    let on = water_seeded();
     if !user_data.iter().any(|u| u.index == DWORD) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if on && !SAID.swap(true, Relaxed) {
@@ -58,12 +78,11 @@ pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
         }
         return None;
     }
-    let word = value(crate::queue::presented(), on);
+    let word = if on { seed(stream) } else { 0 };
     static SAID: AtomicBool = AtomicBool::new(false);
     if on && !SAID.swap(true, Relaxed) {
         tracing::info!(
-            "Ray Reconstruction: the water's ray numbers move every 8 frames while Ray Reconstruction takes the \
-             frames (said once)"
+            "Ray Reconstruction: water samples use a per-pixel lookup with a new seed each render frame (said once)"
         );
     }
     Some((DWORD, word))
@@ -74,24 +93,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_word_moves_every_8_frames_to_32_places_and_is_0_without_ray_reconstruction() {
-        assert_eq!((0..8).map(|f| value(f, true)).collect::<Vec<_>>(), [0; 8]);
-        assert_eq!(value(8, true), 1);
-        assert_eq!(value(8 * 31, true), 31);
-        assert_eq!(value(8 * 32, true), 0);
-        assert!((0..1024).all(|f| value(f, false) == 0));
+    fn active_streams_are_distinct_and_change_each_frame_even_across_wrap() {
+        let mut seen = std::collections::HashSet::new();
+        for stream in [Stream::Opaque, Stream::OpaqueSsr, Stream::Water, Stream::WaterSsr] {
+            for frame in 0..1024 {
+                let word = value(frame, stream);
+                assert_ne!(word & 0x8000_0000, 0);
+                assert!(seen.insert(word));
+            }
+            assert_ne!(value((1 << 29) - 1, stream), value(1 << 29, stream));
+            assert_eq!(value(1 << 29, stream), value(0, stream));
+        }
     }
 
     #[test]
-    fn only_the_water_pre_passes_are_given_a_word() {
-        use larp_shader::RootType;
-        let reads = [UserData { index: DWORD, slot: 2, root: RootType::Constants, dword: 1, sparse: DWORD }];
+    fn only_water_passes_reading_the_seed_get_a_word_and_it_is_zero_with_rr_off() {
+        let user = [UserData { index: DWORD, slot: 2, root: larp_shader::RootType::Constants, dword: 1, sparse: DWORD }];
+        assert!(!crate::dlss::rr_active());
         for hash in crate::rr_layers::WATER_PRE_PASSES {
-            assert_eq!(word(hash, &reads), Some((DWORD, 0)), "{hash}");
-            assert_eq!(word(hash, &[]), None, "{hash}");
+            assert_eq!(word(hash, &user), Some((DWORD, 0)));
+            assert_eq!(word(hash, &[]), None);
         }
-        for other in ["7168dd781ca7efb9", "fd8393c7f4e0e3da", "441c0b3940ddfa2d", ""] {
-            assert_eq!(word(other, &reads), None, "{other}");
+        for hash in crate::rr_raw::PROGRAMS {
+            assert_eq!(word(hash, &user), None);
         }
     }
 }

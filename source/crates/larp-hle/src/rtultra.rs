@@ -16,6 +16,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
+mod ultra_plus;
+
 // Retail build ray-tracing quality table (stride 0x100): High (Q2) and Ultra (Q3) rows.
 const Q2: usize = 0x06B4_D960;
 const Q3: usize = 0x06B4_DA60;
@@ -660,7 +662,17 @@ pub fn install(base: usize) {
     BASE.store(base, Relaxed);
     // SAFETY: as `install`'s caller promises; the bytes are compared before anything is written.
     match unsafe { larp_loader::callhook::patch_bytes(base + ULTRA_PLUS_POOL, &ULTRA_PLUS_POOL_BYTES, &ULTRA_PLUS_POOL_FIXED) } {
-        Ok(()) => tracing::info!("RT Ultra: structure quality 4 (ultra_plus) gets level 3's structure pool (1,024 entries and 700 MiB for 384 and 500)"),
+        Ok(()) => {
+            tracing::info!("RT Ultra: structure quality 4 (ultra_plus) gets level 3's structure pool (1,024 entries and 700 MiB for 384 and 500)");
+            // (Fidelity 1.7.1) And twice that at level 4 itself: 2,048 entries and 1,400 MiB.
+            if std::env::var("LARP_RT_ULTRA_PLUS_POOL").map_or(true, |v| v.trim() != "0") {
+                // SAFETY: as `install`'s caller promises; every byte is compared before anything is written.
+                match unsafe { ultra_plus::install(base) } {
+                    Ok(()) => tracing::info!("RT Ultra: structure quality 4 picks its pool by level: 2,048 entries and 1,400 MiB (LARP_RT_ULTRA_PLUS_POOL=0 for level 3's)"),
+                    Err(e) => tracing::warn!("RT Ultra: structure quality 4 keeps level 3's structure pool: {e}"),
+                }
+            }
+        }
         Err(e) => tracing::warn!("RT Ultra: structure quality 4 keeps its own structure pool: {e}"),
     }
     // (local) see `LOD_RANGE_SITES`.

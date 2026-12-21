@@ -103,6 +103,10 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod execz_tests;
+#[cfg(test)]
+mod user_zero_rows_tests;
+#[cfg(test)]
+mod quad_swap_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{RrRtBlend, RrStrip, code_key, parse_rr_rt_blend, rr_rt_blend, rr_strip, rules_for, set_host_nvidia_windows, shadow_atlas_layout_hashes, submerged_volume_columns_hash};
 pub mod sites;
@@ -696,8 +700,15 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
-    let row = s.m.i32(0);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0, sparse: 0 }];
+    let mut row = s.m.i32(0);
+    if lower::user_zero_wanted(HwStage::Ps) {
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0, sparse: 1 });
+        let first_row = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+        let zero = s.m.extract(b, first_row, 1);
+        row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+    }
+    s.user_data = user_data.len() as u32;
     let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
@@ -705,7 +716,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0, sparse: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         global_sampler_regs: false,
@@ -972,16 +983,24 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let st = st?;
     // A pixel program whose samples with implicit derivatives sit behind per-lane branches:
     // those branches taken by each quad together, so derivatives read live lanes.
-    if native.stage == HwStage::Ps
-        && quad_branches_on()
-        && let Some(together) = quads_together(p, &st)
-    {
-        lower::take_quad_wide();
-        if let Ok(shader) = emit(c, native, p, &together, &io, &res) {
-            QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
-            return Ok(shader);
+    if native.stage == HwStage::Ps {
+        let samples = if quad_branches_on() {
+            quads_together(p, &st)
+        } else {
+            None
+        };
+        // FI quad swaps require their inactive sources regardless of the
+        // texture setting. Keep the original sampler form as the fallback.
+        // (Fidelity 1.7.0.)
+        let swaps = lower::fi_quad_branches(p, samples.as_ref().unwrap_or(&st));
+        for together in swaps.iter().chain(samples.iter()) {
+            lower::take_quad_wide();
+            if let Ok(shader) = emit(c, native, p, together, &io, &res) {
+                QUADS_TOGETHER.with(|n| n.set(n.get() + lower::take_quad_wide()));
+                return Ok(shader);
+            }
+            lower::take_quad_wide();
         }
-        lower::take_quad_wide();
     }
     emit(c, native, p, &st, &io, &res)
 }

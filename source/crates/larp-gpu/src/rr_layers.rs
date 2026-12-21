@@ -47,9 +47,16 @@
 //! the queue runs the lists in the title's order. A texture the title has
 //! released or replaced since is not taken, nor one of another format or
 //! size than the guide pass reads.
+//!
+//! The water's roughness bias is one word of the frame constants, which the
+//! card alone may hold (`crate::regions`: title memory is stale there, and
+//! the CPU's read of it is refused). The pre-pass's list copies the word
+//! where the card reads it, beside a ticket ([`pair_bias`], Fidelity
+//! 1.7.2), and the guide pass takes it if the ticket is the one it expects.
+//! The CPU's read is what it falls back to.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -98,6 +105,184 @@ struct WaterNote {
     bias: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BiasRead {
+    /// The fed heap or upload memory: whole before the list runs.
+    Stable,
+    /// A copy in the card's memory that earlier work of the card may have
+    /// written.
+    Live,
+}
+
+/// Where the card reads the bias's word, on the pre-pass's own list only: the
+/// copy of it made there keeps the guide pass clear of what is written there
+/// later.
+pub(crate) struct BiasSource {
+    pub buffer: ID3D12Resource,
+    pub offset: u64,
+    pub read: BiasRead,
+}
+
+/// The slots of [`Markers`]: more than the frames in flight.
+const MOST: usize = 8;
+
+/// The biases copied on the card: two words a slot, the copy's ticket and
+/// the bias. Zero at first, which no ticket is.
+pub(crate) struct Markers {
+    pub buffer: ID3D12Resource,
+    address: u64,
+}
+// SAFETY: a D3D12 resource, free-threaded.
+unsafe impl Send for Markers {}
+// SAFETY: as above.
+unsafe impl Sync for Markers {}
+
+/// The markers, made once.
+pub(crate) fn markers() -> Option<&'static Markers> {
+    static MADE: OnceLock<Option<Markers>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = crate::host::host()?;
+        let bytes = (MOST as u64 * 8).max(256);
+        let buffer = crate::rr_objects::buffer(&host.device, bytes, "the water's roughness biases")
+            .inspect_err(|e| tracing::warn!("Ray Reconstruction: the water's roughness bias is read by the CPU only: {e}"))
+            .ok()?;
+        // SAFETY: a plain query of a live buffer.
+        let address = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(Markers { buffer, address })
+    })
+    .as_ref()
+}
+
+/// Tickets: one for each copy expected, never 0.
+fn ticket() -> u32 {
+    static TICKETS: AtomicU32 = AtomicU32::new(1);
+    loop {
+        let t = TICKETS.fetch_add(1, Relaxed);
+        if t != 0 {
+            return t;
+        }
+    }
+}
+
+/// What a copy or a guide pass is of: the render frame, the generation and
+/// the water's host copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BiasKey {
+    frame: u64,
+    generation: u64,
+    textures: [usize; 3],
+}
+
+impl BiasKey {
+    fn new((frame, generation): (u64, u64), water: &WaterNote) -> Self {
+        let textures = [&water.surface, &water.depth, &water.distance].map(|t| Arc::as_ptr(&t.copy) as usize);
+        Self { frame, generation, textures }
+    }
+}
+
+/// A slot of [`Markers`] and the ticket it is to hold. A list that names the
+/// slot holds it until it has run, also where its partner never comes.
+#[derive(Clone)]
+struct BiasSlot {
+    index: Arc<u32>,
+    ticket: u32,
+}
+
+/// The pre-passes' copies and the guide passes that expect them, by key:
+/// threads record the two in either order.
+struct BiasBook {
+    slots: Vec<Arc<u32>>,
+    pending: Vec<(BiasKey, bool, BiasSlot)>,
+}
+
+impl BiasBook {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), pending: Vec::new() }
+    }
+
+    /// A pre-pass whose bias the card cannot be asked for: an earlier copy of
+    /// the same key is not taken for it. A guide pass recorded first still
+    /// waits.
+    fn missing(&mut self, key: BiasKey) {
+        self.pending.retain(|(k, writing, _)| !(*writing && *k == key));
+    }
+
+    /// The slot for one side of `key` (`writing`: the pre-pass's copy): the
+    /// one its partner reserved, else a new one, or none where every slot is
+    /// still held.
+    fn pair(&mut self, key: BiasKey, writing: bool) -> Option<BiasSlot> {
+        self.pending.retain(|(k, _, _)| (k.frame, k.generation) == (key.frame, key.generation));
+        if let Some(i) = self.pending.iter().position(|(k, _, _)| *k == key) {
+            let (_, producer, slot) = self.pending.swap_remove(i);
+            if producer != writing {
+                return Some(slot);
+            }
+            // Repeated producers record into different slots. A duplicate
+            // consumer must never displace an outstanding reservation.
+            if !writing {
+                self.pending.push((key, false, slot));
+                return None;
+            }
+        }
+        let index = if let Some(slot) = self.slots.iter().find(|s| Arc::strong_count(s) == 1) {
+            slot.clone()
+        } else {
+            if self.slots.len() == MOST {
+                return None;
+            }
+            let slot = Arc::new(self.slots.len() as u32);
+            self.slots.push(slot.clone());
+            slot
+        };
+        let slot = BiasSlot { index, ticket: ticket() };
+        self.pending.push((key, writing, slot.clone()));
+        Some(slot)
+    }
+}
+
+static BIASES: Mutex<BiasBook> = Mutex::new(BiasBook::new());
+
+/// One side of the bias's copy for `key` on `list`: with `source`, the
+/// pre-pass's, recorded here; without, the guide pass's, which reads the slot.
+/// The slot and the ticket it holds once the copy is made.
+fn pair_bias(list: &HostList, key: BiasKey, source: Option<BiasSource>) -> Option<(u32, u32)> {
+    use crate::barriers::{Wait, wait};
+    use crate::host::transition;
+    let markers = markers()?;
+    let slot = {
+        let mut book = lock(&BIASES);
+        if key.frame == 0 || key.frame != crate::frame::current() || key.generation != GENERATION.load(Relaxed) {
+            return None;
+        }
+        book.pair(key, source.is_some())?
+    };
+    let (index, ticket) = (*slot.index, slot.ticket);
+    list.hold(Box::new(slot));
+    if let Some(src) = source {
+        let offset = u64::from(index) * 8;
+        let publish = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: markers.address + offset, Value: ticket };
+        let mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        let (rest, dst) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list.keep(&src.buffer);
+        list.mark_work();
+        if src.read == BiasRead::Live {
+            wait(list, Wait::CopyBefore);
+        }
+        // SAFETY: an open list; four bytes inside each buffer, both live. The
+        // ticket is written after the copy, and no binding is changed.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&markers.buffer, rest, dst)]);
+            list.list.CopyBufferRegion(&markers.buffer, offset + 4, &src.buffer, src.offset, 4);
+            list.list7.WriteBufferImmediate(1, &publish, Some(&mode));
+            list.list.ResourceBarrier(&[transition(&markers.buffer, dst, rest)]);
+        }
+        if src.read == BiasRead::Live {
+            wait(list, Wait::CopyAfter);
+        }
+    }
+    Some((index, ticket))
+}
+
 /// The alpha resolve's views.
 #[derive(Clone)]
 struct GlassNote {
@@ -125,9 +310,15 @@ pub(crate) fn notes(hash: &str) -> bool {
     WATER_PRE_PASSES.contains(&hash) || hash == WATER_RESOLVE || hash == GLASS_RESOLVE
 }
 
-/// After an execution of `hash`, one of [`notes`]': its views, as `view`
-/// gives what a table root parameter's dword names.
-pub(crate) fn noted(hash: &str, view: impl Fn((usize, u64)) -> Option<View>) {
+/// After an execution of `hash` on `list`, one of [`notes`]': its views, as
+/// `view` gives what a table root parameter's dword names; `source`: where
+/// the card reads the water's roughness bias, for a pre-pass.
+pub(crate) fn noted(
+    list: &HostList,
+    hash: &str,
+    source: Option<BiasSource>,
+    view: impl Fn((usize, u64)) -> Option<View>,
+) {
     // The title texture a view names and its host copy, which the program's
     // use of it made.
     let tex = |at| {
@@ -146,8 +337,24 @@ pub(crate) fn noted(hash: &str, view: impl Fn((usize, u64)) -> Option<View>) {
         };
         let water = WaterNote { surface, depth, distance, bias: bias(&view) };
         let bias = water.bias;
-        if lock(&WATER).replace(now(water)).is_none() {
-            tracing::info!(hash, ?bias, "Ray Reconstruction: the water's layer noted at its ray pre-pass");
+        let note = now(water);
+        let key = BiasKey::new((note.frame, note.generation), &note.of);
+        let read = source.as_ref().map(|s| s.read);
+        let on_card = match source {
+            Some(s) => pair_bias(list, key, Some(s)).is_some(),
+            None => {
+                lock(&BIASES).missing(key);
+                false
+            }
+        };
+        if lock(&WATER).replace(note).is_none() {
+            tracing::info!(
+                hash,
+                ?bias,
+                on_card,
+                ?read,
+                "Ray Reconstruction: the water's layer noted at its ray pre-pass"
+            );
         }
     } else if hash == WATER_RESOLVE {
         if let Some(rays) = tex(RAYS) {
@@ -192,15 +399,22 @@ fn now<T>(of: T) -> Noted<T> {
     Noted { frame: crate::frame::current(), generation: GENERATION.load(Relaxed), of }
 }
 
+/// The frame constants' title bytes (address, size), if they hold the bias.
+pub(crate) fn frame_constants(view: &impl Fn((usize, u64)) -> Option<View>) -> Option<(u64, u64)> {
+    let (address, size) = match view(FRAME_CONSTANTS)? {
+        View::Constant(address, size) => (address, u64::from(size)),
+        other => crate::descriptor::host::buffer_range(&other)?,
+    };
+    address.checked_add(size)?;
+    (address != 0 && size >= BIAS_AT + 4).then_some((address, size))
+}
+
 /// The water's roughness bias of the frame, from the frame constants' bytes
 /// in title memory; none where the card holds them (`crate::regions`: the
 /// title's memory is stale there).
 fn bias(view: &impl Fn((usize, u64)) -> Option<View>) -> Option<f32> {
-    let Some(View::Constant(address, size)) = view(FRAME_CONSTANTS) else { return None };
-    if u64::from(size) < BIAS_AT + 4 {
-        return None;
-    }
-    let at = (address + BIAS_AT) as usize;
+    let (address, _) = frame_constants(view)?;
+    let at = usize::try_from(address + BIAS_AT).ok()?;
     if crate::regions::touches_taken(at, 4) {
         return None;
     }
@@ -216,6 +430,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// `crate::rrhit::invalidate` is called): no note is taken again.
 pub(crate) fn forget() {
     GENERATION.fetch_add(1, Relaxed);
+    lock(&BIASES).pending.clear();
     *lock(&WATER) = None;
     *lock(&WATER_RAYS) = None;
     *lock(&GLASS) = None;
@@ -230,9 +445,12 @@ pub(crate) struct Water {
     pub distance: ID3D12Resource,
     /// The rays' words, of the distances' size.
     pub rays: Option<ID3D12Resource>,
-    /// The frame's roughness bias: 0 where it was not read or is not a
-    /// number from -1 to 1.
+    /// The frame's roughness bias as the CPU read it: 0 where it was not
+    /// read or is not a number from -1 to 1.
     pub bias: f32,
+    /// The bias copied on the card: its slot of [`markers`] and the ticket
+    /// there once it is.
+    pub capture: Option<(u32, u32)>,
 }
 
 /// The glass's textures for a dispatch, made readable on its list.
@@ -260,11 +478,17 @@ fn fresh(noted: (u64, u64), now: (u64, u64)) -> bool {
 /// named on the list as read, their host copies held by it.
 pub(crate) fn found(list: &HostList, frame: u64, render: [u32; 2]) -> Found {
     let now = (frame, GENERATION.load(Relaxed));
-    let water = taken(&WATER, now);
+    // The textures carry over from the frame before, its bias does not.
+    let water = noted_at(&WATER, now).map(|mut n| {
+        if n.frame != frame {
+            n.of.bias = None;
+        }
+        n.of
+    });
     let rays = taken(&WATER_RAYS, now);
     let glass = taken(&GLASS, now);
     let mut held = Vec::new();
-    let water = water.and_then(|n| said(water_found(list, &n, rays.as_ref(), render, &mut held), "water"));
+    let water = water.and_then(|n| said(water_found(list, now, &n, rays.as_ref(), render, &mut held), "water"));
     let glass = glass.and_then(|n| said(glass_found(list, &n, render, &mut held), "glass"));
     if !held.is_empty() {
         list.hold(Box::new(held));
@@ -275,11 +499,16 @@ pub(crate) fn found(list: &HostList, frame: u64, render: [u32; 2]) -> Found {
 /// The note `m` holds if it is taken at `now` ([`fresh`]). One older than
 /// that is dropped, and the host copies it holds with it.
 fn taken<T: Clone>(m: &Mutex<Option<Noted<T>>>, now: (u64, u64)) -> Option<T> {
+    noted_at(m, now).map(|n| n.of)
+}
+
+/// As [`taken`], with the frame it was noted in.
+fn noted_at<T: Clone>(m: &Mutex<Option<Noted<T>>>, now: (u64, u64)) -> Option<Noted<T>> {
     let mut note = lock(m);
     let n = note.as_ref()?;
     let (taken, older) = (fresh((n.frame, n.generation), now), (n.generation, n.frame) < (now.1, now.0));
     if taken {
-        return note.as_ref().map(|n| n.of.clone());
+        return Some(n.clone());
     }
     if older {
         *note = None;
@@ -379,6 +608,7 @@ fn rays_match(desc: &D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
 
 fn water_found(
     list: &HostList,
+    now: (u64, u64),
     note: &WaterNote,
     rays: Option<&Tex>,
     render: [u32; 2],
@@ -411,7 +641,8 @@ fn water_found(
         .filter(|(_, d)| rays_match(d, size(&of_distance)))
         .map(|(t, _)| t);
     let bias = note.bias.filter(|b| b.is_finite() && b.abs() <= 1.0).unwrap_or(0.0);
-    Ok(Water { surface, depth, depth_format, distance, rays, bias })
+    let capture = pair_bias(list, BiasKey::new(now, note), None);
+    Ok(Water { surface, depth, depth_format, distance, rays, bias, capture })
 }
 
 fn glass_found(list: &HostList, note: &GlassNote, render: [u32; 2], held: &mut Vec<Arc<HostTexture>>) -> Result<Glass, String> {
@@ -443,6 +674,70 @@ fn glass_found(list: &HostList, note: &GlassNote, render: [u32; 2], held: &mut V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_bias_pairs_only_the_same_frames_views_in_either_order() {
+        let key = BiasKey { frame: 17, generation: 9, textures: [2, 3, 4] };
+        for producer in [true, false] {
+            for other in [
+                BiasKey { generation: 10, ..key },
+                BiasKey { frame: 18, ..key },
+                BiasKey { textures: [7, 3, 4], ..key },
+                BiasKey { textures: [2, 8, 4], ..key },
+                BiasKey { textures: [2, 3, 9], ..key },
+                key,
+            ] {
+                let mut book = BiasBook::new();
+                let a = book.pair(key, producer).unwrap();
+                let b = book.pair(other, !producer).unwrap();
+                assert_ne!(a.ticket, 0);
+                assert_eq!(a.ticket == b.ticket, other == key);
+                assert_eq!(Arc::ptr_eq(&a.index, &b.index), other == key);
+            }
+        }
+    }
+
+    #[test]
+    fn bias_reservations_cannot_recycle_a_live_slot() {
+        let mut book = BiasBook::new();
+        let key = |frame| BiasKey { frame, generation: 1, textures: [2, 3, 4] };
+        let mut held = Vec::new();
+        for i in 0..MOST {
+            let k = key(i as u64 + 1);
+            let a = book.pair(k, false).unwrap();
+            assert!(book.pair(k, false).is_none());
+            let b = book.pair(k, true).unwrap();
+            assert_eq!(a.ticket, b.ticket);
+            assert_eq!(*a.index as usize, i);
+            held.push(a);
+        }
+        let k = key(100);
+        assert!(book.pair(k, true).is_none());
+        let old_ticket = held.pop().unwrap().ticket;
+        assert_ne!(book.pair(k, true).unwrap().ticket, old_ticket);
+    }
+
+    #[test]
+    fn absent_bias_cancels_only_an_unmatched_producer() {
+        let key = BiasKey { frame: 7, generation: 4, textures: [1, 2, 3] };
+        let mut book = BiasBook::new();
+        let old = book.pair(key, true).unwrap();
+        book.missing(key);
+        let waiting = book.pair(key, false).unwrap();
+        assert_ne!(waiting.ticket, old.ticket);
+        book.missing(key);
+        assert_eq!(book.pair(key, true).unwrap().ticket, waiting.ticket);
+    }
+
+    #[test]
+    fn the_frame_constants_must_reach_the_bias() {
+        let at = |view: Option<View>| frame_constants(&move |_| view.clone());
+        assert_eq!(at(Some(View::Constant(0x1000, 0x268))), Some((0x1000, 0x268)));
+        assert_eq!(at(Some(View::Constant(0x1000, 0x264))), None);
+        assert_eq!(at(Some(View::Constant(0, 0x1000))), None);
+        assert_eq!(at(Some(View::Constant(u64::MAX - 4, 0x268))), None);
+        assert_eq!(at(None), None);
+    }
 
     #[test]
     fn a_note_is_taken_for_its_frame_and_the_one_after_in_its_generation() {

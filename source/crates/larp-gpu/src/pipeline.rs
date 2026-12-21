@@ -1304,6 +1304,15 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Where the quad mask variant of a title pipeline stands, without asking for
+/// it: a caller that waits for it must have asked ([`quad_pipeline`]).
+pub(crate) fn quad_variant(this: This) -> make::QuadVariant {
+    if this.is_null() {
+        return make::QuadVariant::Unavailable;
+    }
+    pipeline(this).quad.get().map_or(make::QuadVariant::Unavailable, |p| p.quad_variant())
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()

@@ -2,12 +2,9 @@
 //! programs before and beside the resolve (`larp_gpu`'s `rr_raw`, "From the rays on"),
 //! where Foxhound's beer 0.13.0 changes them for its raw reflections.
 //!
-//! The layer writes a word at user-data dword 7 of each, `s7` as a program is entered:
-//! 31 while Ray Reconstruction takes the frames and each pixel's reflection is its own
-//! (GI Ultra, resolved directly), 0 otherwise. By 0 each program computes what the
-//! title's code does; by 31 the cull gives every pixel a ray, the material mask marks
-//! no pixel for no ray by a dither, the two pre-passes move their sample table's texel
-//! every 8 frames, and the water's and the glass's resolves store each pixel's own ray.
+//! With RR active the two opaque pre-passes receive a seed at dword 7,
+//! the other four receive 31. All six receive zero on the shared grid or
+//! with RR off. The two water pre-passes have their own seed gate.
 //!
 //! What each rule replaces is held here as the title's words, as `reflection_raw.rs`
 //! does, and read from the text of the data file in the same layout.
@@ -105,17 +102,12 @@ fn table() -> Vec<(&'static str, usize, Vec<u32>, Vec<&'static str>, Vec<&'stati
                 "s_cselect_b32 s98, lit(0xb3800000), 0",
             ],
         ),
-        (SSR, 0x0, vec![0xD580_2E88, 0x03FE_4FDE, 0x08E5_56DB], vec![V_NOP], vec!["s_mov_b32 s97, s7", NOP, NOP]),
-        (SSR, 0x458, vec![0x7E00_0000], vec![V_NOP], vec!["s_lshr_b32 s100, s64, 3"]),
-        (SSR, 0x47c, vec![0xBF8C_C07F], vec![WAIT], vec!["s_and_b32 s100, s100, s97"]),
-        (SSR, 0x498, vec![0x7E00_0000], vec![V_NOP], vec!["s_mul_i32 s101, s100, 37"]),
-        (SSR, 0x4b0, vec![0xBF8C_C07F], vec![WAIT], vec!["s_mulk_i32 s100, 0x0059"]),
         (
             SSR,
             0x195c,
-            vec![0x3632_32FF, 0x0000_007F, 0x3434_3487],
-            vec!["v_and_b32 v25, lit(0x0000007f), v25", "v_lshlrev_b32 v26, 7, v26"],
-            vec!["v_add_nc_u32 v25, s101, v25", "v_add_lshl_u32 v26, v26, s100, 7"],
+            vec![0x3632_32FF, 0x0000_007F],
+            vec!["v_and_b32 v25, lit(0x0000007f), v25"],
+            vec!["v_and_b32 v25, lit(0x00003fff), v25"],
         ),
         (
             SSR,
@@ -124,17 +116,12 @@ fn table() -> Vec<(&'static str, usize, Vec<u32>, Vec<&'static str>, Vec<&'stati
             vec!["v_and_or_b32 v26, v26, lit(0x00003f80), v25"],
             vec!["v_bfi_b32 v26, lit(0x00003f80), v26, v25"],
         ),
-        (OPAQUE, 0x0, vec![0xD580_52A3, 0x03FE_9541, 0x273D_F3A0], vec![V_NOP], vec!["s_mov_b32 s97, s7", NOP, NOP]),
-        (OPAQUE, 0x438, vec![0x7E00_0000], vec![V_NOP], vec!["s_lshr_b32 s100, s56, 3"]),
-        (OPAQUE, 0x448, vec![0xBF8C_C07F], vec![WAIT], vec!["s_and_b32 s100, s100, s97"]),
-        (OPAQUE, 0x454, vec![0x7E00_0000], vec![V_NOP], vec!["s_mul_i32 s101, s100, 37"]),
-        (OPAQUE, 0x468, vec![0xBF8C_C07F], vec![WAIT], vec!["s_mulk_i32 s100, 0x0059"]),
         (
             OPAQUE,
             0x1914,
-            vec![0x3622_22FF, 0x0000_007F, 0x3424_2487],
-            vec!["v_and_b32 v17, lit(0x0000007f), v17", "v_lshlrev_b32 v18, 7, v18"],
-            vec!["v_add_nc_u32 v17, s101, v17", "v_add_lshl_u32 v18, v18, s100, 7"],
+            vec![0x3622_22FF, 0x0000_007F],
+            vec!["v_and_b32 v17, lit(0x0000007f), v17"],
+            vec!["v_and_b32 v17, lit(0x00003fff), v17"],
         ),
         (
             OPAQUE,
@@ -142,6 +129,34 @@ fn table() -> Vec<(&'static str, usize, Vec<u32>, Vec<&'static str>, Vec<&'stati
             vec![0xD771_0012, 0x0445_FF12, 0x0000_3F80],
             vec!["v_and_or_b32 v18, v18, lit(0x00003f80), v17"],
             vec!["v_bfi_b32 v18, lit(0x00003f80), v18, v17"],
+        ),
+        (
+            WATER_RAYS[0],
+            0x5f4,
+            vec![0x3634_34FF, 0x0000_007F],
+            vec!["v_and_b32 v26, lit(0x0000007f), v26"],
+            vec!["v_and_b32 v26, lit(0x00003fff), v26"],
+        ),
+        (
+            WATER_RAYS[0],
+            0x67c,
+            vec![0xD771_001F, 0x0469_FF1B, 0x0000_3F80],
+            vec!["v_and_or_b32 v31, v27, lit(0x00003f80), v26"],
+            vec!["v_bfi_b32 v31, lit(0x00003f80), v27, v26"],
+        ),
+        (
+            WATER_RAYS[1],
+            0x728,
+            vec![0x3626_26FF, 0x0000_007F],
+            vec!["v_and_b32 v19, lit(0x0000007f), v19"],
+            vec!["v_and_b32 v19, lit(0x00003fff), v19"],
+        ),
+        (
+            WATER_RAYS[1],
+            0x734,
+            vec![0xD771_0027, 0x044D_FF14, 0x0000_3F80],
+            vec!["v_and_or_b32 v39, v20, lit(0x00003f80), v19"],
+            vec!["v_bfi_b32 v39, lit(0x00003f80), v20, v19"],
         ),
     ];
     for (at, v) in [(0x3330, 6), (0x33ec, 6), (0x34a0, 5), (0x3714, 6), (0x37c4, 5), (0x3a4c, 6), (0x3afc, 5), (0x3ba8, 5)] {
@@ -213,7 +228,7 @@ fn table() -> Vec<(&'static str, usize, Vec<u32>, Vec<&'static str>, Vec<&'stati
 #[test]
 fn each_rule_replaces_what_the_title_has_there_and_nothing_else() {
     let table = table();
-    for fnv in [CULL, MASK, SSR, OPAQUE, WATER, GLASS] {
+    for fnv in [CULL, MASK, SSR, OPAQUE, WATER, GLASS, WATER_RAYS[0], WATER_RAYS[1]] {
         let rules = rules(fnv);
         let listed: Vec<_> = table.iter().filter(|e| e.0 == fnv).collect();
         assert_eq!(rules.len(), listed.len(), "{fnv}: the rules and the table");
@@ -229,8 +244,12 @@ fn each_rule_replaces_what_the_title_has_there_and_nothing_else() {
         }
         // One rule a program keeps the word, from `s7` as the program is entered.
         let keeps: Vec<&Rule> = rules.iter().filter(|r| r.words.contains(&0xBEE1_0307)).collect();
-        assert_eq!(keeps.len(), 1, "{fnv}");
-        assert_eq!((keeps[0].from, keeps[0].words[0]), (0x0, 0xBEE1_0307), "{fnv}");
+        if [SSR, OPAQUE, WATER_RAYS[0], WATER_RAYS[1]].contains(&fnv) {
+            assert!(keeps.is_empty());
+        } else {
+            assert_eq!(keeps.len(), 1, "{fnv}");
+            assert_eq!((keeps[0].from, keeps[0].words[0]), (0x0, 0xBEE1_0307), "{fnv}");
+        }
         // No two rules of a program overlap.
         for (a, b) in rules.iter().zip(rules.iter().skip(1)) {
             assert!(a.to <= b.from, "{fnv}: {:#x} and {:#x}", a.from, b.from);
@@ -264,22 +283,6 @@ fn by_the_word_each_program_computes_the_titles_values_or_beers() {
     for term in [0.0f32, 0.5, 0.999_999_9, 1.0, 1.5] {
         assert_eq!(term > noise, term >= 1.0, "{term}");
     }
-    // The sample cycle: `k = (frame >> 3) & word`; the texel is
-    // `bfi(0x3f80, (y + 89k) << 7, x + 37k)`, which by 0 is the title's
-    // `((y << 7) & 0x3f80) | (x & 127)` and by 31 moves every 8 frames to 32 places.
-    let texel = |x: u32, y: u32, frame: u32, word: u32| {
-        let k = (frame >> 3) & word;
-        let (sx, sy) = (x + 37 * k, (y + 89 * k) << 7);
-        (sy & 0x3f80) | (sx & !0x3f80)
-    };
-    for (x, y) in [(0u32, 0u32), (5, 9), (127, 128), (3839, 2159), (7679, 4319)] {
-        for frame in [0u32, 7, 8, 255, 1 << 20] {
-            assert_eq!(texel(x, y, frame, 0), ((y << 7) & 0x3f80) | (x & 127));
-            assert!(texel(x, y, frame, ON) < 128 * 128, "{x} {y} {frame}");
-        }
-        let places: std::collections::HashSet<u32> = (0..256).map(|frame| texel(x, y, frame, ON)).collect();
-        assert_eq!(places.len(), 32, "{x} {y}");
-    }
     // The resolves: `s[98:99]` is all ones by 31, 0 by 0, and `s58 & !s98` the weight of
     // the earlier frames: by 31 it is 0.0, and the colour stored, `current + (history -
     // current) * s58` (`v_sub_f32`, then `v_fmac_f32`), is the pixel's own ray. A pixel
@@ -300,71 +303,19 @@ fn by_the_word_each_program_computes_the_titles_values_or_beers() {
     assert_eq!(flag(ON, false), 0);
 }
 
-/// The water's two ray pre-passes (`larp_gpu`'s `rr_rays`): the layer gives them `k`
-/// itself at dword 7, their head makes `37k` and `89k` of it, and their texel moves by
-/// them as the opaque pre-pass's does.
+// The water's two ray pre-passes.
 const WATER_RAYS: [&str; 2] = [
     "0xd28b_9c54_f7b3_33fa", // 049459e0c78e0d50
     "0xdc7f_bbab_bafa_d7e6", // 11276d0c8bbe180a
 ];
 
 #[test]
-fn the_waters_pre_passes_move_their_texel_by_the_word() {
-    let head = vec!["s_mul_i32 s101, s7, 37", "s_mul_i32 s100, s7, lit(0x00000059)"];
-    let table: Vec<(&str, usize, Vec<u32>, Vec<&str>, Vec<&str>)> = vec![
-        (WATER_RAYS[0], 0x0, vec![0xD580_EDF5, 0x03FF_F309, 0x02F3_4E4E], vec![V_NOP], head.clone()),
-        (
-            WATER_RAYS[0],
-            0x5f4,
-            vec![0x3634_34FF, 0x0000_007F, 0x3436_3687],
-            vec!["v_and_b32 v26, lit(0x0000007f), v26", "v_lshlrev_b32 v27, 7, v27"],
-            vec!["v_add_nc_u32 v26, s101, v26", "v_add_lshl_u32 v27, v27, s100, 7"],
-        ),
-        (
-            WATER_RAYS[0],
-            0x67c,
-            vec![0xD771_001F, 0x0469_FF1B, 0x0000_3F80],
-            vec!["v_and_or_b32 v31, v27, lit(0x00003f80), v26"],
-            vec!["v_bfi_b32 v31, lit(0x00003f80), v27, v26"],
-        ),
-        (WATER_RAYS[1], 0x0, vec![0xD580_BE27, 0x03FF_BB01, 0xC677_9E5D], vec![V_NOP], head),
-        (
-            WATER_RAYS[1],
-            0x728,
-            vec![0x3626_26FF, 0x0000_007F, 0x3428_2887],
-            vec!["v_and_b32 v19, lit(0x0000007f), v19", "v_lshlrev_b32 v20, 7, v20"],
-            vec!["v_add_nc_u32 v19, s101, v19", "v_add_lshl_u32 v20, v20, s100, 7"],
-        ),
-        (
-            WATER_RAYS[1],
-            0x734,
-            vec![0xD771_0027, 0x044D_FF14, 0x0000_3F80],
-            vec!["v_and_or_b32 v39, v20, lit(0x00003f80), v19"],
-            vec!["v_bfi_b32 v39, lit(0x00003f80), v20, v19"],
-        ),
-    ];
-    for fnv in WATER_RAYS {
-        let rules = rules(fnv);
-        let listed: Vec<_> = table.iter().filter(|e| e.0 == fnv).collect();
-        assert_eq!(rules.len(), listed.len(), "{fnv}: the rules and the table");
-        for (rule, (_, at, title, was, now)) in rules.iter().zip(&listed) {
-            assert_eq!((rule.from, rule.to - rule.from), (*at, 4 * title.len()), "{fnv} {at:#x}");
-            assert_eq!(text_at(*at, title), *was, "{fnv} {at:#x}: the title's");
-            let mut words = rule.words.clone();
-            words.resize(title.len(), 0xBF80_0000);
-            assert_eq!(text_at(*at, &words), *now, "{fnv} {at:#x}: the rule's");
-        }
-    }
-    // The texel by the word `k`: the title's by 0, else moved by (37k, 89k), each mod 128.
-    for k in [0u32, 1, 17, 31] {
-        for (x, y) in [(0u32, 0u32), (127, 127), (1919, 1079), (3839, 2159)] {
-            let (s101, s100) = (37 * k, 89 * k);
-            let (vx, vy) = (x + s101, (y + s100) << 7); // v_add_nc_u32, v_add_lshl_u32
-            let texel = (0x3f80 & vy) | (!0x3f80 & vx); // v_bfi_b32
-            assert_eq!(texel, ((y + 89 * k) & 127) << 7 | ((x + 37 * k) & 127), "{k} ({x}, {y})");
-            if k == 0 {
-                assert_eq!(texel, ((y << 7) & 0x3f80) | (x & 127), "({x}, {y}): the title's");
-            }
+fn without_rr_the_wider_intermediate_keeps_the_exact_table_address() {
+    for x in 0..16384u32 {
+        for y in [0u32, 1, 127, 128, 1079, 4319, 16383] {
+            let index = ((y << 7) & 0x3f80) | ((x & 0x3fff) & !0x3f80);
+            assert_eq!(index, ((y & 127) << 7) | (x & 127));
+            assert!(index < 16384);
         }
     }
 }

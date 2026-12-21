@@ -5157,10 +5157,17 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
+/// The title released it; lists that still hold its copy keep it alive. An
+/// API resource can die before the title releases the allocation the GPU
+/// owns under it: that entry stays for later views until the allocation goes
+/// (`let_go_taken`), even when no host copy has been made yet (LMB #305).
 pub(crate) fn unregister(resource: usize, start: u64) {
     let (removed, dropped_radix) = {
         let mut table = buffers_mut();
+        let Some(entry) = table.map().get(&(start, resource)) else { return };
+        if entry.taken && crate::regions::in_taken(start as usize, entry.end.saturating_sub(start) as usize) {
+            return;
+        }
         // Another buffer or a window answers for its range from now on (told
         // under the lock).
         let (entry, radix_shadow) = table.remove(&(start, resource));
@@ -6537,6 +6544,30 @@ mod tests {
 mod window_reach_tests {
     use super::window_reach;
     use crate::regions::{take, touches_taken, untake};
+
+    #[test]
+    fn unregister_preserves_live_taken_entry_until_untake() {
+        const START_USIZE: usize = 0x7e00_4000_0000;
+        const LEN_USIZE: usize = 0x2000;
+        let start = u64::try_from(START_USIZE).expect("address fits u64");
+        let len = u64::try_from(LEN_USIZE).expect("length fits u64");
+        let res_key = 0xdead_beefusize;
+
+        assert!(take(START_USIZE, LEN_USIZE));
+        super::insert(res_key, start, len, super::Registered::Taken(false));
+
+        // A borrowed view of the same range still unregisters normally.
+        super::insert(res_key + 1, start, len, super::Registered::Mirrored);
+        super::unregister(res_key + 1, start);
+        assert!(!super::buffers().map().contains_key(&(start, res_key + 1)));
+
+        super::unregister(res_key, start);
+        assert!(super::buffers().map().contains_key(&(start, res_key)));
+
+        assert!(untake(START_USIZE));
+        assert!(super::let_go_taken(start));
+        assert!(!super::buffers().map().contains_key(&(start, res_key)));
+    }
 
     /// Whether an ask through a window would be said as reading a taken
     /// buffer, as `loose` decides it.

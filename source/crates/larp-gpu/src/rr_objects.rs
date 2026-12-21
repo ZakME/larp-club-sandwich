@@ -346,7 +346,7 @@ fn make() -> Result<Store, String> {
 /// A buffer of `bytes` on the card for unordered access, resting in common
 /// (as Fidelity's `convert::buffer` makes its buffers: only ever unordered
 /// access, by a buffer's promotion).
-fn buffer(device: &ID3D12Device, bytes: u64, what: &str) -> Result<ID3D12Resource, String> {
+pub(crate) fn buffer(device: &ID3D12Device, bytes: u64, what: &str) -> Result<ID3D12Resource, String> {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,

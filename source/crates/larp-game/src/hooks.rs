@@ -1399,6 +1399,11 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The far corners of the area in which nearby things are drawn at
+    /// full detail, worked out in double precision (`crate::cull_area`).
+    pub cull_area: Option<CullArea>,
+    /// The phone's exposure reset left out (`crate::phone_exposure`).
+    pub phone_exposure: Option<PhoneExposure>,
 }
 
 /// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes
@@ -1453,6 +1458,65 @@ pub struct FrameRing {
     pub page_size: usize,
     /// `DAT_14a943914` (u32 transient page count; stock `0xD8` = 216, fallback `0x20` = 32).
     pub page_count: usize,
+}
+
+/// The build of the cull view (title+0xA1C600), each frame, from a view
+/// slot asks a function for the points of the viewport's four corners at
+/// depth 0 and depth 1, and builds from them and the player's point the
+/// area in which nearby objects take their most detailed level. That
+/// function inverts the product of the slot's three matrices in f32, which
+/// moves the far corners by hundreds of units from frame to frame with the
+/// camera still (`crate::cull_area`). Its calls go to a hook that calls it,
+/// then works the far point out again in f64 (`apps/larp`
+/// `hooks/cull_area.rs`). From PengVIn (`cull_area.rs`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct CullArea {
+    /// `view_corner(slot, x, y, near, far)`: the point at depth 0 of the
+    /// viewport's `(x, y)` out at `near`, the one at depth 1 at `far`
+    /// (`[f32; 4]` each, `w` 1).
+    pub corner: usize,
+    /// Its prologue and its loads of the camera and projection from the
+    /// slot (`rcx`), compared before any call is changed.
+    pub corner_code: &'static [u8],
+    /// The cull view build's eight direct calls of it (`E8` and a 32-bit
+    /// displacement): four for the area of five points, four for the one of
+    /// eight.
+    pub calls: [(usize, [u8; 5]); 8],
+    /// Where the slot keeps its camera, projection and viewport: row-vector
+    /// 4x4 matrices of f32.
+    pub camera: usize,
+    pub projection: usize,
+    pub viewport: usize,
+}
+
+/// The phone's script sets a timecycle modifier as the phone comes up and
+/// clears it as the phone goes away; both ask the title to drop the auto
+/// exposure's history for 3 frames, which steps the scene's brightness
+/// (`crate::phone_exposure`). The set and the clear are detoured (`apps/larp`
+/// `hooks/phone_exposure.rs`). From PengVIn (`phone_exposure.rs`,
+/// GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneExposure {
+    /// `timecycle_set_script_modifier_by_hash(hash)`, the native
+    /// `_SET_TIMECYCLE_MODIFIER_BY_HASH`'s only callee.
+    pub set: Function,
+    /// `timecycle_clear_script_modifier()`, `CLEAR_TIMECYCLE_MODIFIER`.
+    pub clear: Function,
+    /// Offset in the image of the reset counter (u32): while above 0, the
+    /// exposure's update drops its averaged history and counts it down.
+    pub counter: usize,
+    /// Offset in the image of the script's modifier index (i32, -1 for none).
+    pub script_modifier: usize,
+    /// What the set and the clear write in the counter.
+    pub request: u32,
+    /// The phone's modifier (its hash).
+    pub phone: u32,
+    /// The stretches of the title's code the fix reads, `(offset, length,
+    /// FNV-1a 64)`, compared before anything is written: the set and the
+    /// clear whole (their writes of the script's modifier and their request
+    /// of 3), the request (the counter's write) and the counter's reader
+    /// (history dropped, counted down).
+    pub checked: [(usize, usize, u64); 4],
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2224,6 +2288,53 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    cull_area: Some(CullArea {
+        corner: 0x55C_A220,
+        // sub rsp, 88h; vmovaps [rsp+70h..0], xmm13..xmm6 (eight); vmovaps xmm5, [rcx+90h];
+        // vbroadcastss xmm0, [rcx+44h]; vmovaps xmm8, [rcx+0B0h]; vbroadcastss xmm9, [rcx+4Ch];
+        // vmovaps xmm6, [rcx+80h]; vbroadcastss xmm3, [rcx+40h]; vmovaps xmm7, [rcx+0A0h].
+        corner_code: &[
+            0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x6C, 0x24, 0x70, 0xC5, 0x78, 0x29, 0x64, 0x24,
+            0x60, 0xC5, 0x78, 0x29, 0x5C, 0x24, 0x50, 0xC5, 0x78, 0x29, 0x54, 0x24, 0x40, 0xC5, 0x78, 0x29, 0x4C, 0x24,
+            0x30, 0xC5, 0x78, 0x29, 0x44, 0x24, 0x20, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x10, 0xC5, 0xF8, 0x29, 0x34, 0x24,
+            0xC5, 0xF8, 0x28, 0xA9, 0x90, 0x00, 0x00, 0x00, 0xC4, 0xE2, 0x79, 0x18, 0x41, 0x44, 0xC5, 0x78, 0x28, 0x81,
+            0xB0, 0x00, 0x00, 0x00, 0xC4, 0x62, 0x79, 0x18, 0x49, 0x4C, 0xC5, 0xF8, 0x28, 0xB1, 0x80, 0x00, 0x00, 0x00,
+            0xC4, 0xE2, 0x79, 0x18, 0x59, 0x40, 0xC5, 0xF8, 0x28, 0xB9, 0xA0, 0x00, 0x00, 0x00,
+        ],
+        calls: [
+            (0xA1_C6C9, [0xE8, 0x52, 0xDB, 0xBA, 0x04]),
+            (0xA1_C6E6, [0xE8, 0x35, 0xDB, 0xBA, 0x04]),
+            (0xA1_C703, [0xE8, 0x18, 0xDB, 0xBA, 0x04]),
+            (0xA1_C720, [0xE8, 0xFB, 0xDA, 0xBA, 0x04]),
+            (0xA1_C8AB, [0xE8, 0x70, 0xD9, 0xBA, 0x04]),
+            (0xA1_C8CD, [0xE8, 0x4E, 0xD9, 0xBA, 0x04]),
+            (0xA1_C8EF, [0xE8, 0x2C, 0xD9, 0xBA, 0x04]),
+            (0xA1_C914, [0xE8, 0x07, 0xD9, 0xBA, 0x04]),
+        ],
+        camera: 0x40,
+        projection: 0x80,
+        viewport: 0x200,
+    }),
+    phone_exposure: Some(PhoneExposure {
+        // sub rsp, 28h; mov edx, ecx.
+        set: Function { rva: 0x3C2_3680, entry: &[0x48, 0x83, 0xEC, 0x28, 0x89, 0xCA], rip_relative: &[] },
+        // mov rax, 3F800000FFFFFFFFh (no modifier, strength 1).
+        clear: Function {
+            rva: 0x3C3_5F40,
+            entry: &[0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x3F],
+            rip_relative: &[],
+        },
+        counter: 0x765_9800,
+        script_modifier: 0xAB4_BB04,
+        request: 3,
+        phone: 0x89FC_4A95,
+        checked: [
+            (0x3C2_3680, 0x30, 0x2ED4_31B6_379C_CEA2),
+            (0x3C3_5F40, 0x2C, 0xAC2B_57C5_5CDE_C7C1),
+            (0x5B7_D8F0, 7, 0x6479_7BED_5051_5227),
+            (0x555_30A0, 0x1A5, 0x9E59_3AF1_0098_09AC),
+        ],
+    }),
     letterbox: Some(Letterbox {
         // `vmovsd xmm2, [rip + 0x7facd92]` (0x1914932).
         before: (0x191_4932, &[0xc5, 0xfb, 0x10, 0x15, 0x92, 0xcd, 0xfa, 0x07]),
@@ -2742,6 +2853,52 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    /// Every call the cull area's hook takes over is a direct call of the
+    /// corner function, so the hook stands in for that function and no
+    /// other; the slot's three matrices do not overlap.
+    #[test]
+    fn the_cull_area_calls_all_call_the_corner_function() {
+        for h in HOOKS {
+            let Some(c) = h.cull_area else { continue };
+            for (at, call) in c.calls {
+                assert_eq!(call[0], 0xE8, "a call rel32 at title+{at:#x}");
+                let rel = i32::from_le_bytes(call[1..].try_into().unwrap()) as i64;
+                assert_eq!(at as i64 + 5 + rel, c.corner as i64, "the call at title+{at:#x}");
+            }
+            let mut matrices = [c.camera, c.projection, c.viewport];
+            matrices.sort_unstable();
+            assert!(matrices.windows(2).all(|w| w[1] - w[0] >= 64), "three 4x4 matrices of f32");
+            assert!(c.corner_code.len() >= 5);
+        }
+        let c = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.cull_area)
+            .expect("1.0.2.1 cull_area entry");
+        assert_eq!(c.corner, 0x55C_A220);
+        assert_eq!(c.corner_code.len(), 104);
+    }
+
+    /// The phone's set and clear are detoured over their first whole
+    /// instructions, which are the start of the stretches checked for
+    /// them, and hold nothing RIP-relative.
+    #[test]
+    fn the_phone_exposure_detours_start_the_checked_stretches() {
+        for h in HOOKS {
+            let Some(p) = h.phone_exposure else { continue };
+            for f in [p.set, p.clear] {
+                assert!((5..=19).contains(&f.entry.len()), "detour prologue of title+{:#x}", f.rva);
+                assert!(f.rip_relative.is_empty());
+                let (at, len, _) = p.checked.iter().find(|c| c.0 == f.rva).expect("a checked stretch");
+                assert!(*len >= f.entry.len(), "the stretch at title+{at:#x} covers the detour");
+            }
+            assert_eq!(p.request, 3);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.phone_exposure)
+            .expect("1.0.2.1 phone_exposure entry");
+        assert_eq!((p.set.rva, p.clear.rva), (0x3C2_3680, 0x3C3_5F40));
+        assert_eq!((p.counter, p.script_modifier, p.phone), (0x765_9800, 0xAB4_BB04, 0x89FC_4A95));
     }
 
     /// The trap becomes `jmp short` back to the take's own empty return,

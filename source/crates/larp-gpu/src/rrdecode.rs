@@ -28,6 +28,9 @@
 //! - the water and the glass (`crate::rr_layers`): where either is in front of
 //!   the G-buffer's surface its depth, normal, roughness, F0 (0.02, 0.04) and
 //!   its own rays' distance are the guides', the room behind glass darkened;
+//!   the water's normal and roughness are filtered over the pixel's
+//!   neighbours as its ray pre-pass filters them, and a pane's motion is its
+//!   own, not the room's behind it (Fidelity 1.7.2);
 //! - the hit distance snapshot read in its own format, and at GI Ultra as the
 //!   mirror image's view depth (`HitKind::mirror`) turned into a distance.
 
@@ -46,14 +49,14 @@ const HEAPS: usize = 16;
 /// Shader resource views in a heap: the three targets, the hit distance
 /// snapshot, the depth, the title's motion vectors, the water's surface,
 /// depth, rays' distances and words, the glass layer and its rays' distances
-/// and words.
-const SRVS: u32 = 13;
+/// and words, the water's roughness bias copied on the card.
+const SRVS: u32 = 14;
 /// Views in a heap: the shader resource views, then the five outputs and
 /// the reflection trace's hit words and the instances' pairs of transforms
 /// (`crate::rr_objects`; null views where they are not read).
 const VIEWS: u32 = SRVS + 7;
 /// Root constants (`Constants` in [`SOURCE`]).
-const CONSTANTS: usize = 40;
+const CONSTANTS: usize = 41;
 
 // The pass's flags (constant 2; `SOURCE`).
 const HIT: u32 = 1;
@@ -70,13 +73,16 @@ const LAYER_WATER: u32 = 1;
 const LAYER_WATER_RAYS: u32 = 2;
 const LAYER_GLASS: u32 = 4;
 const LAYER_GLASS_RAYS: u32 = 8;
+/// With [`LAYER_WATER`]: the water's rays were made from its filtered surface
+/// (`crate::rr_rays`: its pre-pass has a seed).
+const WATER_FOOTPRINT: u32 = 16;
 
 /// The state the outputs are in between passes and when handed over.
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=13), UAV(u0, numDescriptors=7))";
+const ROOT: &str = "RootConstants(num32BitConstants=41, b0), DescriptorTable(SRV(t0, numDescriptors=14), UAV(u0, numDescriptors=7))";
 
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
@@ -105,9 +111,10 @@ cbuffer Constants : register(b0)
     float2 previous_projection; // the last frame's view-to-clip [0][0] and [1][1]
     float2 mv_scale;            // a motion vector's value to render pixels (MV.Scale)
     uint layers;                // the LAYER_ bits (crate::rr_layers)
-    float water_bias;           // the water's roughness bias of the frame
+    float water_bias;           // the water's roughness bias of the frame, as the CPU read it
     uint words_pitch;           // the reflection trace's hit words' texels across (0: not bound; crate::rr_objects)
     uint words_shift;           // and a pixel's texel is pixel >> words_shift
+    uint bias_ticket;           // the ticket bias_marker holds once this frame's bias is there (0: none is expected)
 };
 
 #define HIT 1u
@@ -119,6 +126,7 @@ cbuffer Constants : register(b0)
 #define LAYER_WATER_RAYS 2u // with LAYER_WATER: water_rays_in too
 #define LAYER_GLASS 4u      // glass_in and glass_hit_in are bound
 #define LAYER_GLASS_RAYS 8u // with LAYER_GLASS: glass_rays_in too
+#define WATER_FOOTPRINT 16u // with LAYER_WATER: its rays were made from the filtered surface (water_footprint)
 
 static const float FAR = 65504.0;
 
@@ -140,6 +148,8 @@ Texture2D<uint> water_rays_in : register(t9);
 Texture2D<uint2> glass_in : register(t10);
 Texture2D<float2> glass_hit_in : register(t11);
 Texture2D<uint> glass_rays_in : register(t12);
+// The water's roughness bias copied on the card by its ray pre-pass's list: the copy's ticket, the bias.
+Buffer<uint> bias_marker : register(t13);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> normal_roughness_out : register(u1);
 RWTexture2D<float4> specular_out : register(u2);
@@ -243,11 +253,85 @@ uint water_mask(float4 w)
     return (uint)(saturate(w.a) * 255.0 + 0.5) & 63u;
 }
 
-// The water's normal: 24 bits over red, green and blue, as the G-buffer's.
-float3 water_normal(float4 w)
+// The water's roughness bias of the frame: the pre-pass's own word, copied on the card, where this
+// frame's copy is there and is a number from -1 to 1; else as the CPU read it.
+float water_frame_bias()
 {
-    uint3 b = (uint3)(saturate(w.rgb) * 255.0 + 0.5);
-    return oct_bits(b.x | (b.y << 8) | (b.z << 16));
+    [branch] if (bias_ticket != 0u && bias_marker[0] == bias_ticket)
+    {
+        uint bits = bias_marker[1];
+        if ((bits & 0x7fffffffu) <= 0x3f800000u)
+            return asfloat(bits);
+    }
+    return water_bias;
+}
+
+// The water's normal: 24 bits over red, green and blue, as the G-buffer's.
+uint water_oct12(float3 rgb)
+{
+    uint3 b = (uint3)(saturate(rgb) * 255.0 + 0.5);
+    return b.x | (b.y << 8) | (b.z << 16);
+}
+
+float2 water_coords(uint bits)
+{
+    return float2(bits & 4095u, bits >> 12);
+}
+
+// The water's surface over the pixel, as its ray pre-pass filters it before it makes the rays
+// (Lower::water_footprint in larp-shader's lower.rs, and to be kept the same): the direction in the
+// 12-bit octahedral chart, the roughness widened by the variance of the unit normals. The centre
+// and every tap of a weight lie on the unfolded upper hemisphere ((1024 + 256) * sqrt(2) < 2047.5).
+float3 water_unit(float2 q)
+{
+    float2 d = q - 2047.5;
+    float3 v = float3(d, 2047.5 - abs(d.x) - abs(d.y));
+    return v * rsqrt(dot(v, v));
+}
+
+// Each axis's pair of taps on its own: a pair lost at an edge gives its weight to the centre, so
+// nothing pulls to one side. A read past the border is 0, which no water code is.
+void water_pair(float4 a, float4 b, float alpha, float2 centre, float3 n,
+                out float2 offset, out float3 first, out float second)
+{
+    float2 qa = water_coords(water_oct12(a.rgb));
+    float2 qb = water_coords(water_oct12(b.rgb));
+    float2 da = qa - centre;
+    float2 db = qb - centre;
+    float edge = max(dot(da, da), dot(db, db));
+    float fade = saturate((65536.0 - edge) * (1.0 / 49152.0));
+    float w = (a.a == alpha && b.a == alpha) ? 0.125 * fade : 0.0;
+    offset = w * (da + db);
+    float3 na = water_unit(qa) - n;
+    float3 nb = water_unit(qb) - n;
+    first = w * (na + nb);
+    second = w * (dot(na, na) + dot(nb, nb));
+}
+
+void water_footprint(int2 p, float alpha, inout uint bits, inout uint code)
+{
+    float2 centre = water_coords(bits);
+    float2 tilt = centre - 2047.5;
+    [branch] if (dot(tilt, tilt) < 1048576.0)
+    {
+        float3 n = water_unit(centre);
+        float2 oy, ox;
+        float3 my, mx;
+        float sy, sx;
+        water_pair(water_in.Load(int3(p + int2(0, -1), 0)), water_in.Load(int3(p + int2(0, 1), 0)),
+                   alpha, centre, n, oy, my, sy);
+        water_pair(water_in.Load(int3(p + int2(-1, 0), 0)), water_in.Load(int3(p + int2(1, 0), 0)),
+                   alpha, centre, n, ox, mx, sx);
+        uint2 q = (uint2)(centre + round(oy + ox));
+        bits = q.x | (q.y << 12);
+        // E[|N-n|^2] - |E[N-n]|^2: opposite tilts keep the direction but still have variance. One third of
+        // its strength, in units of the six-bit roughness to the fourth.
+        float3 mean = my + mx;
+        float variance = max(0.0, sy + sx - dot(mean, mean));
+        float r2 = (float)(code * code);
+        float wide = sqrt(sqrt(r2 * r2 + 5250987.0 * variance)); // 63^4 / 3
+        code += (uint)round(clamp(wide - (float)code, 0.0, 2.0));
+    }
 }
 
 Layer no_layer(float rz)
@@ -270,17 +354,17 @@ Layer layer_at(int2 p, float rz)
 {
     Layer l = no_layer(rz);
     int3 p3 = int3(p, 0);
+    float4 w = 0.0;
+    uint mask = 0u;
     [branch] if ((layers & LAYER_WATER) != 0u)
     {
-        float4 w = water_in.Load(p3);
+        w = water_in.Load(p3);
         float wrz = rz_of(water_depth_in.Load(p3));
-        uint mask = water_mask(w);
+        mask = water_mask(w);
         if (any(w.rgb) && mask != 0u && wrz > 0.0 && wrz >= rz * 0.999)
         {
             l.on = true;
             l.rz = wrz;
-            l.normal = water_normal(w);
-            l.roughness = saturate((float)mask / 63.0 + water_bias);
             l.f0 = 0.02;
         }
     }
@@ -297,6 +381,15 @@ Layer layer_at(int2 p, float rz)
             l.roughness = (float)((g.x >> 24) & 31u) / 31.0;
             l.f0 = 0.04;
         }
+    }
+    // The water's normal and roughness, only where it is the layer in front.
+    [branch] if (l.on && !l.glass)
+    {
+        uint bits = water_oct12(w.rgb);
+        [branch] if ((layers & WATER_FOOTPRINT) != 0u && mask <= 20u)
+            water_footprint(p, w.a, bits, mask);
+        l.normal = oct_bits(bits);
+        l.roughness = saturate((float)mask / 63.0 + water_frame_bias());
     }
     return l;
 }
@@ -462,6 +555,16 @@ float3 instance_motion(int2 p, float3 h)
     return moved;
 }
 
+// A motion vector the output (RG16F) can hold: `v`, else the surface's own,
+// else none. Tested as bits, which no fast math leaves out: a vector that is
+// no number, or overflows a half, spoils Ray Reconstruction's history around it.
+float2 motion_for_rr(float2 v, float2 own)
+{
+    if (all((asuint(v) & 0x7fffffffu) <= asuint(FAR)))
+        return v;
+    return all((asuint(own) & 0x7fffffffu) <= asuint(FAR)) ? own : float2(0.0, 0.0);
+}
+
 // The specular motion vector at pixel p, in the units of the title's motion
 // vectors: its own vector there plus how far the reflection's mirror image
 // (on the view ray `ray`, one along the view, `hit` metres beyond the surface
@@ -470,10 +573,21 @@ float3 instance_motion(int2 p, float3 h)
 // screen from the surface itself; where the reflected thing is a moving
 // ray-tracing instance (not under a layer: `plane`), with its motion mirrored
 // across the surface (normal n). A flat mirror; the title's vector where
-// that is not known (no surface, behind the last eye).
-float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, float roughness, float hit)
+// that is not known (no surface, behind the last eye). The title's vector at
+// a `pane` is of the room behind it, on another depth: the pane's own point
+// is taken instead, as if it kept its place (none behind the last eye).
+float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, bool pane, float roughness, float hit)
 {
-    float2 mv = vectors_in.Load(int3(p, 0)).xy;
+    float2 mv;
+    [branch] if (pane)
+    {
+        float2 was;
+        bool ahead = previous_pixel(z * ray, was);
+        mv = ahead ? (was - ((float2)p + 0.5)) / mv_scale : float2(0.0, 0.0);
+    }
+    else
+        mv = vectors_in.Load(int3(p, 0)).xy;
+    mv = motion_for_rr(mv, float2(0.0, 0.0));
     float alpha = roughness * roughness;
     float smooth = saturate(1.0 - alpha);
     float follow = smooth * (sqrt(smooth) + alpha);
@@ -493,9 +607,8 @@ float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, float 
         float2 to;
         bool known = previous_pixel(surface, from);
         known = previous_pixel(image, to) && known;
-        float2 moved = mv + (to - from) / mv_scale;
-        if (known && all(isfinite(moved)))
-            r = moved;
+        if (known)
+            r = motion_for_rr(mv + (to - from) / mv_scale, mv);
     }
     return r;
 }
@@ -518,9 +631,8 @@ void toksvig_guides(int2 p, float rz, inout float3 n, inout float roughness)
     float3 ray = ray_at((float2)p + 0.5);
     float3 centre = z * ray;
     float tolerance = max(0.025, 0.015 * z);
-    // Accumulate differences from the centre, whose weight is two.
+    // Accumulate normal differences from the centre, whose weight is two.
     float3 delta_n = 0.0;
-    float delta_r = 0.0;
     float total = 2.0;
     [unroll] for (uint i = 0u; i < 8u; ++i)
     {
@@ -545,15 +657,15 @@ void toksvig_guides(int2 p, float rz, inout float3 n, inout float roughness)
         float material = saturate((0.25 - abs(dr)) / 0.18);
         float weight = plane_weight * facing * material * (i < 4u ? 1.0 : 0.70710678);
         delta_n += weight * (normal - n);
-        delta_r += weight * dr;
         total += weight;
     }
     float3 mean_n = n + delta_n / total;
     float len = length(mean_n);
     float3 axis = mean_n / max(len, 1e-4);
     float variance = saturate((1.0 - len) / max(len, 0.25));
-    float mean_r = roughness + delta_r / total;
-    float broadened = sqrt(saturate(mean_r * mean_r + 0.15 * max(variance - 0.01, 0.0)));
+    // The neighbours' roughness only gates their normals: the centre's own is broadened by the spread of
+    // the accepted normals, so a fine detail does not take the finish around it (Fidelity 1.7.0).
+    float broadened = sqrt(saturate(roughness * roughness + 0.15 * max(variance - 0.01, 0.0)));
     float grazing = saturate((0.85 - abs(dot(axis, normalize(ray)))) / 0.55);
     float amount = RR_TOKSVIG * saturate((0.65 - roughness) / 0.20)
                  * max(0.96 * grazing, 0.85 * saturate(14.0 * variance));
@@ -591,7 +703,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
         hit_distance_out[id.xy] = 64.0;
         // Nothing reflects there: the sky's own motion.
         if (smv)
-            specular_mv_out[id.xy] = vectors_in.Load(int3(id.xy, 0)).xy;
+            specular_mv_out[id.xy] = motion_for_rr(vectors_in.Load(int3(id.xy, 0)).xy, float2(0.0, 0.0));
         return;
     }
     alb = float3(valid_sample(alb.x, 0.0), valid_sample(alb.y, 0.0), valid_sample(alb.z, 0.0));
@@ -675,14 +787,16 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
                     float zq = has_depth ? linear_depth(depth_in.Load(int3(dq, 0))) : 0.0;
                     if (tested && (zq <= 0.0 || abs(zq - zc) > eps))
                         continue;
-                    // GI Ultra: the mirror image's view depth; the hit distance is the stretch of
-                    // the view ray beyond the surface (Fidelity's mirror_distance).
+                    // The full-grid resolve: the surface's view depth plus the ray's length, so the hit distance
+                    // is what is left without the depth. Times the view ray's length per unit of depth, as it
+                    // was here, came out too long toward the screen's edges (Fidelity 1.7.0's mirror_distance,
+                    // measured there against the trace's own ray length).
                     [branch] if (mirror)
                     {
                         if (d >= FAR)
                             d = FAR;
                         else if (zq > 0.0)
-                            d = (d - zq) * length(ray_at(float2(dq) + 0.5));
+                            d = d - zq;
                         else
                             d = 0.0;
                         if (!(d > 1e-3))
@@ -703,7 +817,10 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     }
     hit_distance_out[id.xy] = hit;
     [branch] if (smv)
-        specular_mv_out[id.xy] = specular_motion(int2(id.xy), zc, view_ray, normal, layer.on, rough, mirror_hit > 0.0 ? mirror_hit : FAR);
+    {
+        bool pane = layer.glass && layer.rz != rz_of(raw_depth);
+        specular_mv_out[id.xy] = specular_motion(int2(id.xy), zc, view_ray, normal, layer.on, pane, rough, mirror_hit > 0.0 ? mirror_hit : FAR);
+    }
 }
 "#;
 
@@ -1108,7 +1225,11 @@ pub(crate) fn record_with(
     words[36..38].copy_from_slice(&layer_words(
         water.map(|w| (w.rays.is_some(), w.bias)),
         glass.map(|g| g.rays.is_some()),
+        crate::rr_rays::water_seeded(),
     ));
+    // The water's roughness bias copied on the card (`crate::rr_layers::markers`).
+    let bias = water.and_then(|w| w.capture).and_then(|c| crate::rr_layers::markers().map(|m| (c, &m.buffer)));
+    words[40] = bias.map_or(0, |((_, ticket), _)| ticket);
     // The reflected objects' motion, for the specular motion vectors: its
     // passes run here, ahead of the pass (they set the list's compute
     // bindings: ours are set after).
@@ -1179,6 +1300,21 @@ pub(crate) fn record_with(
         view(glass.map(|g| &g.layer), DXGI_FORMAT_R32G32_UINT, 10);
         view(glass.map(|g| &g.distance), DXGI_FORMAT_R16G16_FLOAT, 11);
         view(glass.and_then(|g| g.rays.as_ref()), DXGI_FORMAT_R32_UINT, 12);
+        // t13 the water's roughness bias: its slot's two words.
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: bias.map_or(0, |((index, _), _)| 2 * u64::from(index)),
+                    NumElements: 2,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        device.CreateShaderResourceView(bias.map(|(_, buffer)| buffer), Some(&desc), at(13));
         for (i, (out, format)) in outs.iter().zip(out_formats).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: format,
@@ -1250,13 +1386,16 @@ fn specular_motion(depth: bool, vectors: bool, last_camera: bool) -> bool {
 }
 
 /// The layers' constants (36 and 37): their bits and the water's roughness
-/// bias (Fidelity's `layer_words`).
-fn layer_words(water: Option<(bool, f32)>, glass: Option<bool>) -> [u32; 2] {
+/// bias (Fidelity's `layer_words`). `water`: whether its rays' words are
+/// bound, and the bias; `glass`: whether its rays' words are; `seeded`:
+/// whether the water's pre-pass had a seed, so it filtered its surface.
+fn layer_words(water: Option<(bool, f32)>, glass: Option<bool>, seeded: bool) -> [u32; 2] {
     let bits = [
         (water.is_some(), LAYER_WATER),
         (water.is_some_and(|(rays, _)| rays), LAYER_WATER_RAYS),
         (glass.is_some(), LAYER_GLASS),
         (glass == Some(true), LAYER_GLASS_RAYS),
+        (water.is_some() && seeded, WATER_FOOTPRINT),
     ];
     let bits = bits.iter().filter(|(on, _)| *on).fold(0, |all, (_, bit)| all | bit);
     [bits, water.map_or(0.0f32, |(_, bias)| bias).to_bits()]
@@ -1601,6 +1740,7 @@ mod tests {
             ("LAYER_WATER_RAYS", LAYER_WATER_RAYS),
             ("LAYER_GLASS", LAYER_GLASS),
             ("LAYER_GLASS_RAYS", LAYER_GLASS_RAYS),
+            ("WATER_FOOTPRINT", WATER_FOOTPRINT),
         ] {
             assert!(SOURCE.contains(&format!("#define {name} {value}u")), "{name}");
         }
@@ -1610,6 +1750,7 @@ mod tests {
         let inputs = [
             "albedo_in", "normals_in", "specular_in", "hit_in", "depth_in", "vectors_in", "water_in",
             "water_depth_in", "water_hit_in", "water_rays_in", "glass_in", "glass_hit_in", "glass_rays_in",
+            "bias_marker",
         ];
         assert_eq!(inputs.len(), SRVS as usize);
         for (n, input) in inputs.iter().enumerate() {
@@ -1627,13 +1768,17 @@ mod tests {
 
     #[test]
     fn the_layers_bits_say_which_layers_and_words_are_bound() {
-        assert_eq!(layer_words(None, None), [0, 0]);
-        assert_eq!(layer_words(Some((true, 0.25)), None), [LAYER_WATER | LAYER_WATER_RAYS, 0.25f32.to_bits()]);
+        assert_eq!(layer_words(None, None, true), [0, 0]);
+        assert_eq!(layer_words(Some((true, 0.25)), None, false), [LAYER_WATER | LAYER_WATER_RAYS, 0.25f32.to_bits()]);
         assert_eq!(
-            layer_words(Some((false, -0.5)), Some(true)),
+            layer_words(Some((true, 0.25)), Some(true), true),
+            [LAYER_WATER | LAYER_WATER_RAYS | LAYER_GLASS | LAYER_GLASS_RAYS | WATER_FOOTPRINT, 0.25f32.to_bits()]
+        );
+        assert_eq!(
+            layer_words(Some((false, -0.5)), Some(true), false),
             [LAYER_WATER | LAYER_GLASS | LAYER_GLASS_RAYS, (-0.5f32).to_bits()]
         );
-        assert_eq!(layer_words(None, Some(false)), [LAYER_GLASS, 0]);
+        assert_eq!(layer_words(None, Some(false), true), [LAYER_GLASS, 0]);
     }
 
     /// A world-to-view matrix (row vectors) of an eye at `eye` with the

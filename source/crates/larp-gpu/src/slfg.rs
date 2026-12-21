@@ -1431,6 +1431,8 @@ struct State {
     pending_mvec_depth: [u32; 2],
     pending_ui_recomp: bool,
     applied_ui_recomp: bool,
+    /// (local) Frames in a row that had the interface's layer (`crate::hudless::layer`).
+    ui_run: u32,
     /// Stall/dropout watchdog state (60 focused 1x frames -> OFF/ON re-arm with cooldown).
     stall_frames: u32,
     last_rearm_at: Option<std::time::Instant>,
@@ -1652,14 +1654,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     let wanted = if menu_paused { 0 } else { gate(state, asked_now) };
     // SAFETY: `shown` is the live backbuffer/shown texture for this present.
     let shown_format = unsafe { shown.GetDesc().Format.0 };
-    let hudless_with_fmt = crate::hudless::presented(shown).and_then(|color| {
+    let hudless_with_fmt = crate::hudless::presented_with_layer(shown).and_then(|(color, layer)| {
         // SAFETY: the captured texture remains live through this tag.
         let desc = unsafe { color.GetDesc() };
-        ([desc.Width as u32, desc.Height] == size).then_some((color, desc.Format.0))
+        ([desc.Width as u32, desc.Height] == size).then_some((color, desc.Format.0, layer))
     });
-    let hudless_fmt = hudless_with_fmt.as_ref().map(|(_, fmt)| *fmt);
-    let hudless = hudless_with_fmt.map(|(color, _)| color);
-    let ui_capture = crate::hudless::presented_ui(shown, size);
+    let hudless_fmt = hudless_with_fmt.as_ref().map(|(_, fmt, _)| *fmt);
+    let (hudless, over_it) = hudless_with_fmt.map_or((None, None), |(color, _, layer)| (Some(color), layer));
+    // (local) The interface's layer, of the same size as the picture without it.
+    use crate::hudless::layer;
+    let ui_capture = over_it.map(|ui| (ui, layer::STATE.0 as u32, layer::FORMAT.0));
     let ui_fmt = ui_capture.as_ref().map(|(_, _, fmt)| *fmt);
     let inputs = crate::dlssfg::for_streamline(asked_now != 0 && frame != 0);
     let formats = normalize_dlssg_formats(
@@ -1673,7 +1677,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         state.applied_formats.color != 0 && state.applied_formats.color != formats.color;
     state.pending_formats = Some(formats);
     state.pending_mvec_depth = inputs.as_ref().map_or(size, |f| f.render);
-    state.pending_ui_recomp = ui_capture.is_some();
+    state.pending_ui_recomp = layer::recomposed(state.on, state.applied_ui_recomp, &mut state.ui_run, ui_capture.is_some());
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
@@ -1719,6 +1723,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     });
     let reset_needed =
         state.force_reset || NEEDS_REARM.load(Acquire) || previous_sizes != sizes || color_format_changed;
+    let mut ui_refused = false;
     let tagged = inputs.as_ref().zip(sizes).is_some_and(|(f, sizes)| {
         let constants = f.constants(reset_needed);
         // SAFETY: constants for this frame and viewport.
@@ -1746,7 +1751,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
             abi::VALID_UNTIL_PRESENT,
             picture,
         );
-        let tags = [
+        let mut tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             hudless_tag,
@@ -1755,7 +1760,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let send = |tags: &[abi::ResourceTag]| unsafe {
+            (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut())
+        };
+        let mut code = send(&tags);
+        if code != 0 && ui_capture.is_some() {
+            // (local) Once more without the interface's layer before the frame is given up.
+            tags[3].resource = std::ptr::null_mut();
+            let refused = std::mem::replace(&mut code, send(&tags));
+            if code == 0 {
+                layer::refuse(refused);
+                ui_refused = true;
+            }
+        }
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -1777,6 +1794,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         );
         true
     });
+    if ui_refused {
+        state.pending_ui_recomp = false;
+    }
     let decision = decide_before_present(state.on, wanted, true, tagged, state.untagged_streak, tag_drop_grace());
     if decision.clear_null_tags {
         TAG_DROPS.fetch_add(1, Relaxed);
@@ -1983,7 +2003,7 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
     let on = on && wanted != 0;
     let formats = state.resolved_formats();
     let mvec_depth = if state.pending_mvec_depth == [0, 0] { size } else { state.pending_mvec_depth };
-    let ui_recomp = state.pending_ui_recomp;
+    let mut ui_recomp = state.pending_ui_recomp;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -2033,7 +2053,7 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32, target: Option<u32>| -> i32 {
+    let set_with = |enable: bool, gen_count: u32, target: Option<u32>, ui_recomp: bool| -> i32 {
         let mode = match (enable, target) {
             (false, _) => abi::DLSSG_OFF,
             (true, None) => abi::DLSSG_ON,
@@ -2057,10 +2077,19 @@ fn set_switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, s
     let was_on = state.on;
     let began = std::time::Instant::now();
     if rearm && state.on {
-        return Some(rearm_off_step(state, try_set(false, 0, None), began));
+        return Some(rearm_off_step(state, set_with(false, 0, None, false), began));
     }
     let mut attempt = Attempt { on, generated, ..Attempt::default() };
-    let mut code = try_set(on, generated, target);
+    let mut code = set_with(on, generated, target, ui_recomp);
+    if on && ui_recomp && !dlssg_result_ok(code) {
+        // (local) The same frames without the interface's layer, before fewer of them.
+        let without = set_with(on, generated, target, false);
+        if dlssg_result_ok(without) {
+            crate::hudless::layer::refuse(code);
+            (code, ui_recomp) = (without, false);
+        }
+    }
+    let try_set = |enable: bool, gen_count: u32, target: Option<u32>| set_with(enable, gen_count, target, ui_recomp);
     if let Some(fps) = target && !dlssg_result_ok(code) {
         attempt.dynamic_rejected = Some((fps, code));
         state.dynamic_supported = false;

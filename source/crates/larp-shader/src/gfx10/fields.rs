@@ -775,7 +775,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. A16 packs the coordinates and
+/// trailing LOD/clamp/mip in pairs.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -820,8 +821,23 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         packed += 1;
     }
     if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+        // Clamped cube gradients (Legend 7bd1f37334, GPL-3.0-or-later, by way of Fidelity 1.7.0).
+        // Only G16 packs the gradients. Keep the other opcodes unchanged.
+        let per_axis = if dim == 3 && name == "image_sample_d_cl" {
+            derivs
+        } else {
+            derivs.div_ceil(2)
+        };
+        whole + 2 * per_axis + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
     }
+}
+
+#[test]
+fn clamped_cube_gradient_addresses_keep_all_four_derivatives() {
+    // dx.xy, dy.xy, then s/t and face/clamp in two or four registers.
+    assert_eq!(image_addr_dwords("image_sample_d_cl", 3, true), 6);
+    assert_eq!(image_addr_dwords("image_sample_d_cl", 3, false), 8);
+    assert_eq!(image_addr_dwords("image_sample_d_cl_g16", 3, true), 4);
 }

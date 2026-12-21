@@ -3864,6 +3864,12 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+mod cull_area;
+mod phone_exposure;
+
+pub use cull_area::cull_area;
+pub use phone_exposure::phone_exposure;
+
 static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);

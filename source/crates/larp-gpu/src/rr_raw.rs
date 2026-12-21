@@ -19,18 +19,21 @@
 //!
 //! From the rays on: at GI Ultra the word goes to six programs more. Given [`ON`], the ray budget's
 //! cull (`CS_RayBudgeting_Cull_RayBinning`) gives every pixel with a reflection a ray, not the title's
-//! pick of each 2x2 block; the material mask marks no pixel for no ray by a dither; the two opaque ray
-//! pre-passes (`CS_RayPrePass_Opaque_SSR` and the one without screen-space steps) move the texel of
-//! their sample table every 8 frames; and the water's and the glass's resolves
-//! (`CS_TemporalResolveWater`, `CS_TemporalResolveAlpha`) store each pixel's own ray. Each reads its
-//! word at dword 7 and is given [`ON`] only where each pixel's reflection is its own; below GI Ultra,
-//! where the cull and the SSR pre-pass run too, each is given 0.
+//! pick of each 2x2 block; the material mask marks no pixel for no ray by a dither; and the water's and
+//! the glass's resolves (`CS_TemporalResolveWater`, `CS_TemporalResolveAlpha`) store each pixel's own
+//! ray. The two opaque ray pre-passes (`CS_RayPrePass_Opaque_SSR` and the one without screen-space
+//! steps) are given the frame's seed in place of [`ON`] and pick each pixel's sample texel by it
+//! ([`crate::rr_rays`], Fidelity 1.7.0). Each of the six reads its word at dword 7 and is given it only
+//! where each pixel's reflection is its own; below GI Ultra, where the cull and the SSR pre-pass run
+//! too, each is given 0.
 //!
 //! The rules that read the word are `larp-shader`'s `emit/by_hash/code.rs` ("Raw reflections ...").
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::UserData;
+
+use crate::rr_rays::{self as rays, Stream};
 
 /// The programs, sorted: the ray budget's cull, the glass's resolve at GI Ultra, the opaque resolve at
 /// GI Ultra ([`crate::rrhit::ULTRA_RESOLVE`]), the water's resolve at GI Ultra, `SpatialFilter_Std`, the
@@ -83,6 +86,7 @@ fn runs_raw(program: usize, per_pixel: bool) -> bool {
 pub(crate) const DWORDS: [u32; 11] = [7, 7, 7, 7, 6, 7, 6, 6, 7, 7, 6];
 
 /// Shift count while Ray Reconstruction takes the frames (31 clears positive counts/weights; 0 keeps).
+/// Only the two opaque ray pre-passes are given a seed instead ([`payload`]).
 pub(crate) const ON: u32 = 31;
 
 static TAKES: AtomicBool = AtomicBool::new(false);
@@ -156,6 +160,20 @@ fn word_at(program: usize, reads: bool, watching: bool, takes: bool, per_pixel: 
     reads.then(|| given(program, watching, takes, per_pixel))
 }
 
+fn pre_pass(hash: &str) -> Option<Stream> {
+    match hash {
+        "7168dd781ca7efb9" => Some(Stream::OpaqueSsr),
+        "fd8393c7f4e0e3da" => Some(Stream::Opaque),
+        _ => None,
+    }
+}
+
+/// Convert the raw flag only after accounting for the dispatch. All other programs rely on the exact
+/// shift count, and a disabled pass must get 0.
+fn payload(hash: &str, flag: u32) -> u32 {
+    if flag == ON { pre_pass(hash).map_or(flag, rays::seed) } else { flag }
+}
+
 /// For an execution of the compute program `hash`, whose translation reads the user data `user_data`:
 /// the dword to write the word at ([`DWORDS`]) and the word, if it is one of [`PROGRAMS`] and reads it.
 /// Always one for them, 0 too: their rules read the dword, and what the title's root argument holds
@@ -203,7 +221,7 @@ pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
             }
         }
     }
-    Some((dword, word))
+    Some((dword, payload(hash, word)))
 }
 
 #[cfg(test)]
@@ -302,12 +320,40 @@ mod tests {
 
     #[test]
     fn the_rules_read_the_dword_the_word_is_written_at() {
+        // The two pre-passes read the seed directly in lowering. All other programs copy user-data
+        // dword n with s_mov_b32 s97, s<n>.
         let rules = include_str!("../../larp-shader/src/emit/by_hash/code.rs");
+        let mut copies = Vec::new();
+        for (hash, dword) in PROGRAMS.into_iter().zip(DWORDS) {
+            if pre_pass(hash).is_some() {
+                assert_eq!(dword, rays::DWORD);
+            } else {
+                copies.push(dword);
+            }
+        }
+        assert_eq!(copies.len(), PROGRAMS.len() - 2);
         for dword in [6, 7] {
             let read = format!("0xBEE1_03{dword:02X}, //");
-            assert_eq!(rules.matches(&read).count(), DWORDS.iter().filter(|&&d| d == dword).count(), "{dword}");
+            assert_eq!(rules.matches(&read).count(), copies.iter().filter(|&&d| d == dword).count(), "{dword}");
         }
-        assert_eq!(rules.matches("0xBEE1_03").count(), PROGRAMS.len());
+        assert_eq!(rules.matches("0xBEE1_03").count(), copies.len());
+    }
+
+    #[test]
+    fn only_active_full_grid_opaque_pre_passes_get_a_seed() {
+        for (program, hash) in PROGRAMS.into_iter().enumerate() {
+            for full in [false, true] {
+                for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let flag = given(program, watching, takes, full);
+                    let sent = payload(hash, flag);
+                    if matches!(hash, "7168dd781ca7efb9" | "fd8393c7f4e0e3da") && watching && takes && full {
+                        assert_ne!(sent & 0x8000_0000, 0);
+                    } else {
+                        assert_eq!(sent, flag, "{hash}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

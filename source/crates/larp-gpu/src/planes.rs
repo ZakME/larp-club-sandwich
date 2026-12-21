@@ -167,8 +167,18 @@ pub fn exposure_status() -> String {
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
+/// How a plane goes into its target: in place of what is there, blended over
+/// it, or (a cutscene's bars into the interface's layer, [`record_bars`]) its
+/// colours alone, the target's alpha kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    Replace,
+    Blend,
+    Colours,
+}
+
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, and a pipeline for each back buffer format and [`Output`]
 /// (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -177,7 +187,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Output, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -273,32 +283,31 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// The pipeline that draws into a target of `format` as `output` says.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, output: Output) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, output)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, output) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, ?output, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, output, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, output: Output) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: blend.into(),
+            BlendEnable: (output == Output::Blend).into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -306,7 +315,11 @@ impl Pass {
             DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOpAlpha: D3D12_BLEND_OP_ADD,
             LogicOp: D3D12_LOGIC_OP_NOOP,
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            RenderTargetWriteMask: if output == Output::Colours {
+                (D3D12_COLOR_WRITE_ENABLE_ALL.0 & !D3D12_COLOR_WRITE_ENABLE_ALPHA.0) as u8
+            } else {
+                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8
+            },
             ..Default::default()
         };
         let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
@@ -454,8 +467,49 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    let whole = RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 };
+    let output = if blend { Output::Blend } else { Output::Replace };
+    record_plane(host, list, back, size, format, plane, viewed, output, &[whole])
+}
+
+/// The rows of `picture` outside `[top, end]`, a cutscene's bars, into `layer` (a render target of
+/// `size` and `format`; `picture` has its size), solid there whatever the picture's alpha is
+/// (Fidelity 1.7.0). As [`record`] otherwise.
+pub(crate) fn record_bars(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    layer: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    picture: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    [top, end]: [u32; 2],
+) -> bool {
+    let [width, height] = size.map(|v| v as i32);
+    let rows = [
+        RECT { left: 0, top: 0, right: width, bottom: top as i32 },
+        RECT { left: 0, top: end as i32, right: width, bottom: height },
+    ];
+    // SAFETY: an open list; a live render target.
+    unsafe { list.ClearRenderTargetView(host.rtv(0, Some(layer), None), &[0.0, 0.0, 0.0, 1.0], Some(&rows)) };
+    record_plane(host, list, layer, size, format, picture, viewed, Output::Colours, &rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_plane(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    output: Output,
+    rects: &[RECT],
+) -> bool {
+    let blend = output == Output::Blend;
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, output) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -505,14 +559,16 @@ pub(crate) fn record(
         }
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        if !blend && window_viewport.is_some() {
+        if output == Output::Replace && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
+        for rect in rects {
+            list.RSSetScissorRects(std::slice::from_ref(rect));
+            list.DrawInstanced(3, 1, 0, 0);
+        }
     }
     true
 }

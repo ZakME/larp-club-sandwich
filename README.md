@@ -22,6 +22,12 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 **Sun shadows**
 - With Ray Reconstruction off, ray-traced sun shadows keep a longer history so they don't sparkle.
 
+**Brought over from other forks**
+- Newer fixes from [Larp More Better](https://github.com/larp-more-better/larp-more-better) (up to 0.8.1), [Fidelity](https://git.gtahub.st/808squigg/Fidelity) (up to 1.7.2) and [Vodka](https://github.com/skuza-oss/vodka) (up to 0.9.0-rc.4). [CREDITS.md](CREDITS.md) says who made what.
+- Picture: the HUD smearing with frame generation, Ray Reconstruction dropping out for a frame at a hitch, ripples in headlight shadows, distant windows flickering at night, dark speckles on the road in headlights, the brightness jump when you take out the phone, small things next to you blinking out.
+- The rest: DualSense triggers staying stiff, texture streaming when VRAM is tight, a driver crash on a shader's first use.
+- All on by default. `env.example.ini` has switches to turn off the bigger ones.
+
 **From my old fork**
 - Lighting fix for flickering wet sand and similar.
 - Minimap route and zoom fix.
