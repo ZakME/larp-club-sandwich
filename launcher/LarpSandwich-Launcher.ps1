@@ -192,13 +192,13 @@ $GfxPresets = [ordered]@{
         Title = "PS5 PRO — CONSOLE REFERENCE"
         Intro = "A community recreation of the PS5 Pro's settings, kept for comparison. It sits outside the Potato → Cinematic ladder."
         VramGb = 10; StreamBudget = 0
-        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "ultra"; GfxDecals = "high"; GfxDirShadows = "low"
+        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "ultra+"; GfxDecals = "high"; GfxDirShadows = "low"
         GfxGi = "high"; GfxGrassLod = "default"; GfxGrassShadows = "high"; GfxImposters = "default"; GfxLighting = "high"
         GfxLocalShadows = "low"; GfxLodScale = "default"; GfxMirrors = "high"; GfxParticles = "high"; GfxPartShadows = "on"
         GfxPom = "high"; GfxReflections = "high"; GfxRtDirShadows = "medium"; GfxRtLocalShadows = "default"; GfxSoftShadows = "high"; GfxSss = "high"
         GfxTessellation = "high"; GfxTexStreaming = "medium"; GfxTrees = "default"; GfxTreeTess = "off"; GfxVolumetrics = "high"
         GfxWaterQuality = "high"; GfxWaterTess = "default"; GfxWaterWaves = "high"; RayReconstruction = "On"; UpscalerScale = "quality"
-        Ini = @{ ped_max_texture_quality = "high"; ped_prop_max_texture_quality = "high"; vehicle_max_texture_quality = "ultra"; vehicle_hd_count = "2"; weapon_max_texture_quality = "medium"; volumetrics_lighting_quality = "medium"; volumetrics_raymarch_resolution_unclamped = "on"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_shadow_quality = "high"; shadow_alpha_tinted_shadows = "on"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; fur_display_quality = "high"; hair_gpu_memory_budget = "high"; hair_simulation_quality = "high"; deepsurface_quality = "high"; map_msaa = "on"; timecycle_quality = "medium"; rt_lod_light_shadows = "on"; texture_quality = "high"; async_compute_enabled = "on"; damage_models_enabled = "on"; decoration_resolution_shift = "0"; graphics_quality_preset = "3"; desired_fps = "60" }
+        Ini = @{ ped_max_texture_quality = "high"; ped_prop_max_texture_quality = "high"; vehicle_max_texture_quality = "ultra"; vehicle_hd_count = "2"; weapon_max_texture_quality = "medium"; volumetrics_lighting_quality = "medium"; volumetrics_raymarch_resolution_unclamped = "on"; water_lighting_quality = "high"; water_simulation_quality = "high"; shadow_alpha_shadow_quality = "high"; shadow_alpha_tinted_shadows = "on"; shadow_long_shadows = "on"; directional_screen_space_shadow_quality = "2"; fur_display_quality = "high"; hair_gpu_memory_budget = "high"; hair_simulation_quality = "high"; deepsurface_quality = "high"; map_msaa = "on"; timecycle_quality = "medium"; rt_lod_light_shadows = "on"; rt_dynamic_shadows = "on"; texture_quality = "high"; async_compute_enabled = "on"; damage_models_enabled = "on"; decoration_resolution_shift = "0"; graphics_quality_preset = "3"; desired_fps = "60" }
         Env = @{  }
     }
 }
@@ -817,7 +817,7 @@ $TabItems = @{
            Desc = "Controls the sharpness and detail of ray-traced and glossy reflections on windows, vehicles, and wet streets." }
         @{ Key = "GfxLighting"; Label = "Lighting Quality"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
            Desc = "Adjusts direct sunlight, artificial lights, and deferred lighting precision across the scene." }
-        @{ Key = "GfxBvh"; Label = "Ray-Tracing Detail"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
+        @{ Key = "GfxBvh"; Label = "Ray-Tracing Detail"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra", "ultra+");
            Desc = "Controls how much distant geometry is included in ray-traced reflections and lighting. Higher settings keep far buildings and props sharp in glass and car paint." }
         @{ Key = "GfxDirShadows"; Label = "Sun Shadows"; Type = "Cycle"; Options = @("default", "low", "medium", "high", "ultra");
            Desc = "Sets the resolution and sharpness of shadows cast by the sun and moon." }
@@ -2218,9 +2218,18 @@ $LaunchAction = {
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $psi.CreateNoWindow = $true
     $psi.UseShellExecute = $false
-    foreach ($k in $envMap.Keys) {
+    # (local) env.ini beside the launcher: NAME = value lines set after the launcher's own (the player's
+    # own switches: test spots, GTA+, the GPS fix and the like). A line with no value takes one away.
+    $envIni = Join-Path $Root "env.ini"
+    if (Test-Path $envIni) {
+        foreach ($line in (Get-Content -Path $envIni -Encoding UTF8)) {
+            $t = ($line -replace '[#;].*$', '').Trim()
+            if ($t -match '^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') { $envMap[$Matches[1]] = $Matches[2].Trim() }
+        }
+    }
+    foreach ($k in @($envMap.Keys)) {
         $v = $envMap[$k]
-        if ($v -ne "") { $psi.EnvironmentVariables[$k] = [string]$v }
+        if ($v -ne "") { $psi.EnvironmentVariables[$k] = [string]$v } else { [void]$psi.EnvironmentVariables.Remove($k) }
     }
     [void][System.Diagnostics.Process]::Start($psi)
 }
