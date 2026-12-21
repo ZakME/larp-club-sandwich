@@ -99,6 +99,20 @@ static const uint SUN_LEAF_BLOCK_MARK = 0u;
 // test before the site's body runs; read by the third path (sun_alpha_commits).
 static bool sun_cand_front = true;
 
+// (local) The kinds (R[r] & 7, bit k = kind k) the third path leaves rejected, as the console rejects them. Kind 1:
+// seen in play (RTX 5070 Ti, RT sun shadows Medium, Ray Reconstruction) on a character's top, whose cut-out mesh,
+// committed by its alpha, drew a hard dark band on the skin along its neckline that the console's code does not draw.
+// Not established: what else is of kind 1 (a fence or grating of that kind no longer shadows from the sun).
+#ifndef LARP_SUN_THIRD_PATH_SKIP_KINDS
+#define LARP_SUN_THIRD_PATH_SKIP_KINDS 2u
+#endif
+
+// (local) A test word of the layer's, user-data dword 2 (crate::rr_sun, `sun_dbg` in the live folder's switch.txt;
+// 0 in play), set by each program's comp_main before its rays: bit 0 = the third path is off (every candidate of a
+// kind other than 3 is rejected); bit 1 = no kind is left out (Fidelity's third path as it came); bits 8..15 = more
+// kinds the third path leaves rejected.
+static uint sun_live_word = 0u;
+
 bool sun_note_front(bool front)
 {
     sun_cand_front = front;
@@ -176,6 +190,11 @@ bool sun_alpha_commits(bool whole, uint records, uint at, uint primitive, float2
     // The third path counts a see-through hit as the game's alpha pass does (header): never with R[r] bit 9,
     // and on the triangle's back face only where the material is two-sided (bit 8).
     if (!whole && ((0u != (512u & kinds)) || (!sun_cand_front && (0u == (256u & kinds)))))
+    {
+        return false;
+    }
+    uint sun_skip_kinds = ((0u != (2u & sun_live_word)) ? 0u : LARP_SUN_THIRD_PATH_SKIP_KINDS) | (255u & (sun_live_word >> 8u));
+    if (!whole && ((0u != (1u & sun_live_word)) || (0u != (1u & (sun_skip_kinds >> (7u & kinds))))))
     {
         return false;
     }

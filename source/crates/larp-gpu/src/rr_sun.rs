@@ -102,6 +102,9 @@ pub(crate) const ON: u32 = 0x5252_3173;
 /// dispatches, a new value each frame.
 pub(crate) const SEED_DWORD: usize = 1;
 
+/// (local) The user-data dword of the programs' test word (`sun_live_word` of `sun_leaf_alpha.hlsli`).
+pub(crate) const TEST_DWORD: usize = 2;
+
 /// The last upscaler dispatch was Ray Reconstruction's.
 static TAKES: AtomicBool = AtomicBool::new(false);
 /// Upscaler dispatches recorded, one a frame: the frame's seed.
@@ -148,7 +151,7 @@ fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_RR_SUN").map_or(true, |v| v.trim() != "0"))
 }
 
-pub(crate) fn words(hash: &str) -> Option<[(usize, u32); 2]> {
+pub(crate) fn words(hash: &str) -> Option<[(usize, u32); 3]> {
     PROGRAMS.binary_search(&hash).ok()?;
     if !crate::dlss::rr_active() {
         return None;
@@ -170,7 +173,9 @@ pub(crate) fn words(hash: &str) -> Option<[(usize, u32); 2]> {
     } else {
         DENOISED.fetch_add(1, Relaxed);
     }
-    Some([(DWORD, word), (SEED_DWORD, seed)])
+    // (local) `sun_dbg <n>` in switch.txt: the programs' test word (sun_leaf_alpha.hlsli, sun_live_word), 0 without.
+    let test = crate::live::switch("sun_dbg").map_or(0, |v| v as u32);
+    Some([(DWORD, word), (SEED_DWORD, seed), (TEST_DWORD, test)])
 }
 
 #[cfg(test)]
