@@ -236,6 +236,7 @@ fn sync_active_hooks() {
     let active = enabled();
     larp_loader::vehicle_notch::set_active(active);
     larp_loader::ps5_rumble::set_active(active);
+    larp_loader::speed_limiter::set_active(active);
 }
 
 pub(super) fn clear_triggers() {
@@ -606,6 +607,10 @@ pub(super) fn install_hook() {
     unsafe {
         larp_loader::vehicle_notch::install(base, size, log, active);
         larp_loader::ps5_rumble::install(base, size, active);
+        // (local) The PS5's Adaptive Speed Limiter behind the R2 notch.
+        let limiter = std::env::var("LARP_DS_SPEED_LIMITER")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        larp_loader::speed_limiter::install(base, size, log, active, limiter);
     }
 }
 

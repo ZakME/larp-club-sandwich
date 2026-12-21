@@ -25,6 +25,7 @@ mod console_insn;
 mod crash;
 mod detour;
 mod fixup_miss;
+pub mod gtaplus;
 mod hooks;
 pub mod prepare;
 mod rea_prof;
@@ -34,6 +35,8 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+#[cfg(windows)]
+pub mod speed_limiter;
 mod stacks;
 mod threads;
 mod thunks;

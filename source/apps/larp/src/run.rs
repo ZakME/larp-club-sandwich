@@ -227,6 +227,16 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    // (local) LARP_GTAPLUS=1: the title's GTA+ membership check answers active, for a user
+    // whose own account has GTA+ (`larp_loader::gtaplus`; off and unpatched otherwise).
+    if let Some(base) = larp_hle::runtime::main_image() {
+        // SAFETY: the mapped title image; `SizeOfImage` from its headers; no title code runs yet.
+        unsafe {
+            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            let size = ((nt + 0x50) as *const u32).read_unaligned() as usize;
+            larp_loader::gtaplus::install(base, size);
+        }
+    }
     // Release DualSense adaptive triggers and stop pad rumble if `run` returns
     // normally or unwinds after startup.
     struct PadReleaseGuard;
@@ -408,6 +418,12 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // (local) Test spots: player, camera, time and weather put back the same every time.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::dbgtele::install(&hash, image.base()) };
+    // (local) Minimap route and zoom (`LARP_GPS_FIX=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::gpsfix::install(&hash, image.base()) };
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };

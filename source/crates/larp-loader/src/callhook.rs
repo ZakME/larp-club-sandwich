@@ -200,6 +200,12 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
     unsafe { write_code(at, new) }
 }
 
+/// (local) A fresh zeroed read-write page within `rel32` reach of `near_to`: values of ours that
+/// title code is repointed to (`larp_hle::gpsfix`).
+pub fn near_data(near_to: usize) -> Result<*mut u8> {
+    crate::tls::near(near_to, 0)
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {

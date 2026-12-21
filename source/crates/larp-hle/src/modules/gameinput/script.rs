@@ -395,6 +395,116 @@ impl Source for Scripted {
     }
 }
 
+/// (local) How long an auto start press is held.
+const AUTO_PRESS: Duration = Duration::from_millis(100);
+
+/// (local) `LARP_AUTO_START`: the gap between presses, `None` when not asked for.
+/// `1` / `on` / `true` / `yes` give one second; a number from 200 up is the gap in ms.
+pub(super) fn auto_start_gap() -> Option<Duration> {
+    let raw = std::env::var("LARP_AUTO_START").ok()?;
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        "1" | "on" | "true" | "yes" => Some(Duration::from_millis(1000)),
+        other => other.parse::<u64>().ok().filter(|ms| *ms >= 200).map(Duration::from_millis),
+    }
+}
+
+/// (local) `LARP_AUTO_START=1`: a boot nobody sits at. Presses A on pad slot 0 at every gap
+/// from the first reading until the title's first in-game tick (`super::world_started`),
+/// then never again: from there slot 0 is the host pad (neutral when there is none).
+struct AutoStart {
+    host: Box<dyn Source>,
+    gap: Duration,
+    next: Instant,
+    up_at: Option<Instant>,
+    presses: u32,
+    done: bool,
+    /// When the right stick is next nudged, and until when (see [`AutoStart::nudge`]).
+    nudge_at: Instant,
+    nudge_until: Option<Instant>,
+}
+
+impl AutoStart {
+    /// Whether A is down at this reading.
+    fn a_down(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
+        if super::world_started() {
+            self.done = true;
+            self.up_at = None;
+            tracing::info!(presses = self.presses, "auto start: the world runs, no more presses");
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(up) = self.up_at {
+            if now < up {
+                return true;
+            }
+            self.up_at = None;
+        }
+        if now >= self.next {
+            self.next = now + self.gap;
+            self.up_at = Some(now + AUTO_PRESS);
+            self.presses += 1;
+            return true;
+        }
+        false
+    }
+}
+
+impl AutoStart {
+    /// With nobody at the pad the title starts its idle camera (black bars) after a while. While
+    /// a test spot holds the camera (`crate::dbgtele`), the right stick is pushed for a moment
+    /// every few seconds: input as far as the title knows, and nothing to see, the camera
+    /// being held.
+    fn nudge(&mut self) -> bool {
+        if !self.done || !crate::dbgtele::camera_held() || !crate::dbgtele::idle_nudge_wanted() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(until) = self.nudge_until {
+            if now < until {
+                return true;
+            }
+            self.nudge_until = None;
+        }
+        if now >= self.nudge_at {
+            self.nudge_at = now + Duration::from_secs(6);
+            self.nudge_until = Some(now + Duration::from_millis(120));
+            return true;
+        }
+        false
+    }
+}
+
+impl Source for AutoStart {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let host = self.host.pad(slot);
+        if slot != 0 {
+            return host;
+        }
+        let mut pad = host.unwrap_or_default();
+        if self.a_down() {
+            pad.buttons |= A;
+        }
+        if self.nudge() && pad.right_x == 0.0 && pad.right_y == 0.0 {
+            pad.right_x = 0.5;
+        }
+        Some(pad)
+    }
+    fn keys(&mut self) -> Vec<super::KeyState> {
+        self.host.keys()
+    }
+    fn connection(&self, slot: usize) -> super::PadConnection {
+        if slot == 0 { super::PadConnection::Synthetic } else { self.host.connection(slot) }
+    }
+    fn rumbler(&self) -> super::Rumbler {
+        self.host.rumbler()
+    }
+}
+
 /// When the process was created; the script's seconds count from it.
 fn process_start() -> Instant {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -450,6 +560,11 @@ pub(super) fn init_source(
         if bench_locked {
             tracing::info!("LARP_BENCH_LOCK_PHYSICAL_INPUT=1: physical controllers, keys, and mouse locked; exposing synthetic neutral slot 0 only");
             return Box::new(LockedNeutralPad);
+        }
+        // (local) LARP_AUTO_START: A until the world runs, on top of the host pad.
+        if let Some(gap) = auto_start_gap() {
+            tracing::info!(gap_ms = gap.as_millis() as u64, "auto start: pressing A on pad slot 0 until the title's first in-game tick");
+            return Box::new(AutoStart { host: make_host(), gap, next: Instant::now(), up_at: None, presses: 0, done: false, nudge_at: Instant::now(), nudge_until: None });
         }
         return make_host();
     };
