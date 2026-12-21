@@ -23,6 +23,9 @@ use crate::modules::gameinput::mouse;
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
+// (local) The plain Dear ImGui menu's side of the settings.
+pub(super) mod dear;
+
 /// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
@@ -778,12 +781,22 @@ fn console_name(series_s: bool) -> &'static str {
 }
 
 fn view(s: &State) -> View {
+    view_at(s, None)
+}
+
+/// (local) [`view`] with the tab and the row picked by `focus` where it is given, not by the painted
+/// look's own place (the Dear ImGui menu reads every tab's rows and one row's help: `dear`).
+fn view_at(s: &State, focus: Option<(usize, usize)>) -> View {
     let chinese = larp_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
-    let search = searching(s);
-    let tab = if search { tabs.len() - 1 } else { s.menu.look.tab.min(tabs.len().saturating_sub(1)) };
+    let search = focus.is_none() && searching(s);
+    let tab = match focus {
+        Some((tab, _)) => tab.min(tabs.len().saturating_sub(1)),
+        None if search => tabs.len() - 1,
+        None => s.menu.look.tab.min(tabs.len().saturating_sub(1)),
+    };
     let list = rows(&tabs[tab]);
-    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let at = focus.map_or_else(|| s.menu.look.row.get(tab).copied().unwrap_or(0), |f| f.1).min(list.len().saturating_sub(1));
     let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();

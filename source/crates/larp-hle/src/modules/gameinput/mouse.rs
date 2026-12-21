@@ -4066,7 +4066,33 @@ pub fn handle_window_message(
     wparam: usize,
     lparam: isize,
 ) -> bool {
-    window_message(hwnd, message, wparam, lparam, larp_gpu::overlay::ingame::is_open, mnk_enabled)
+    window_message(hwnd, message, wparam, lparam, sheet_or_dear_open, mnk_enabled)
+}
+
+/// (local) The Quick Sheet or the plain Dear ImGui menu is open: the wheel and the left button are
+/// the open one's.
+#[cfg(windows)]
+fn sheet_or_dear_open() -> bool {
+    larp_gpu::overlay::ingame::is_open() || larp_gpu::overlay::dear::is_open()
+}
+
+/// (local) The pointer and the wheel notches turned since the last call, for the plain Dear ImGui
+/// menu while it is open (`crate::settings`); nothing of either while the game's window is not in front.
+#[cfg(windows)]
+pub(crate) fn dear_pointer() -> (Option<larp_gpu::overlay::dear::Pointer>, f32) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON};
+    let notches = f32::from(overlay_wheel_notches(larp_gpu::overlay::dear::is_open()));
+    if !game_window_focused() {
+        return (None, 0.0);
+    }
+    let right = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON)) } as u16 & 0x8000 != 0;
+    let pointer = overlay_pointer().map(|p| larp_gpu::overlay::dear::Pointer { x: p.x, y: p.y, client: p.client, left: p.left, right });
+    (pointer, notches)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn dear_pointer() -> (Option<larp_gpu::overlay::dear::Pointer>, f32) {
+    (None, 0.0)
 }
 
 /// [`handle_window_message`] with whether the Quick Sheet is open and whether the mouse drives the game.

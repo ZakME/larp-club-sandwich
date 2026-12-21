@@ -539,6 +539,10 @@ pub(super) fn step(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> 
         s.menu.swallow = false;
         return false;
     }
+    // (local) The plain Dear ImGui menu takes the input whole: its own keys, pointer and lists.
+    if overlay::dear::selected() {
+        return super::look::dear::poll(s, held, raw_vks);
+    }
     // The new look's search takes typed keys first (`/` opens it, Esc closes it).
     if !classic(s) && super::look::search_keys(s, raw_vks) {
         show(s);
@@ -580,6 +584,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.note = None;
     s.menu.swallow = true;
     overlay::hide();
+    overlay::dear::set_open(false);
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -1354,6 +1359,11 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
+    // (local) The plain Dear ImGui menu in place of both (`larp_gpu::overlay::dear`).
+    if overlay::dear::selected() {
+        super::look::dear::publish(s);
+        return;
+    }
     if !classic(s) && super::look::show(s) {
         return;
     }

@@ -1857,8 +1857,14 @@ fn progress() {
             };
             if legacy && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_painted_at_top(crate::overlay::painted::progress_painter(made, of, loading_cache));
+                // (local) The plain Dear ImGui interface draws the progress itself (`overlay::dear`).
+                if crate::overlay::dear::selected() {
+                    crate::overlay::dear::set_progress(shown);
+                } else {
+                    crate::overlay::show_painted_at_top(crate::overlay::painted::progress_painter(made, of, loading_cache));
+                }
             } else if !legacy && shown.take().is_some() {
+                crate::overlay::dear::set_progress(None);
                 crate::overlay::hide_top();
             }
         }

@@ -14,6 +14,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub mod dear;
 mod font;
 pub mod ingame;
 pub mod perf;
@@ -256,12 +257,20 @@ pub(crate) fn show_painted_at_top(painter: Painter) {
 
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
+    // (local) The plain Dear ImGui interface's progress with it (`dear`).
+    dear::set_progress(None);
     take_away(Place::Top);
 }
 
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || dear::wants_frame()
+}
+
+/// (local) The shader's two encoding words for a back buffer of `format` now, for the Dear ImGui pass
+/// (`dear::render`), as the painted panels' ([`blend::hdr_blend_modes`]).
+pub(crate) fn dear_hdr_modes(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> (u32, u32) {
+    blend::hdr_blend_modes(format, crate::hdr::hdr_active())
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1127,9 +1136,11 @@ mod copy {
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
-        let buffers: Vec<ID3D12Resource> = super::recorded(shown, super::perf::ingame_owns_corner())
+        let mut buffers: Vec<ID3D12Resource> = super::recorded(shown, super::perf::ingame_owns_corner())
             .filter_map(|place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
+        // (local) The plain Dear ImGui interface over them (`super::dear`).
+        buffers.extend(super::dear::record(host, list, back, format, width, height));
         (!buffers.is_empty()).then_some(buffers)
     }
 

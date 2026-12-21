@@ -1352,6 +1352,8 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    // (local) The plain Dear ImGui interface keeps its look beside the settings.
+    larp_gpu::overlay::dear::set_style_file(path.with_file_name("imgui_style.ini"));
     let lmb_active = lmb_config::active_path();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()

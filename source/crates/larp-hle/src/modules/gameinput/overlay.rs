@@ -373,6 +373,10 @@ fn focused() -> bool {
 
 #[cfg(windows)]
 fn pointer(bridge: &mut Bridge, focused: bool) {
+    // (local) The plain Dear ImGui menu reads the wheel and the pointer itself while it is open.
+    if larp_gpu::overlay::dear::is_open() {
+        return;
+    }
     let notches = super::mouse::overlay_wheel_notches(ingame::is_open());
     if focused && notches != 0 {
         ingame::route_wheel(notches);
