@@ -182,8 +182,12 @@ impl Figures {
     /// [`reserve`](Self::reserve) of the target, or past the compaction
     /// threshold on a tight budget.
     pub(crate) fn idle_trim_due(&self) -> bool {
+        self.near_target() || self.used > compaction_threshold_for(*self, self.tight_budget())
+    }
+
+    /// The use within the [`reserve`](Self::reserve) of the target (LMB 0.8.0).
+    pub(crate) fn near_target(&self) -> bool {
         self.used.saturating_add(self.reserve()) >= self.target()
-            || self.used > compaction_threshold_for(*self, self.tight_budget())
     }
 }
 
@@ -295,6 +299,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
     let prev_state = LookState::of(prev_figures);
     let next_state = LookState::of(l.figures);
     LOOK_STATE.store(next_state as u8, Relaxed);
+    publish_headroom(&HEADROOM, l.figures);
     let budget_moved = match (prev_figures, l.figures) {
         (Some(prev), Some(curr)) => {
             curr.budget < prev.budget
@@ -1303,6 +1308,51 @@ pub(crate) fn look_state() -> LookState {
         3 => LookState::PastBudget,
         _ => LookState::Unknown,
     }
+}
+
+/// How much room the last look left on the card, read without the look's lock (LMB 0.8.0): the
+/// DLSS layer keeps an idle Super Resolution feature resident under Ray Reconstruction only while
+/// this is [`Headroom::Clear`] (`crate::dlss::sr_room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Headroom {
+    Unpublished = 0,
+    Unreported = 1,
+    NearTarget = 2,
+    Clear = 3,
+    PastTarget = 4,
+}
+
+impl Headroom {
+    pub(crate) fn of(figures: Option<Figures>) -> Self {
+        match figures {
+            Some(f) if f.budget == 0 || f.used == 0 => Self::Unreported,
+            Some(f) if f.used > f.target() => Self::PastTarget,
+            Some(f) if f.near_target() => Self::NearTarget,
+            Some(_) => Self::Clear,
+            None => Self::Unreported,
+        }
+    }
+}
+
+static HEADROOM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Headroom::Unpublished as u8);
+
+pub(crate) fn publish_headroom(word: &std::sync::atomic::AtomicU8, figures: Option<Figures>) {
+    word.store(Headroom::of(figures) as u8, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn read_headroom(word: &std::sync::atomic::AtomicU8) -> Headroom {
+    match word.load(std::sync::atomic::Ordering::Acquire) {
+        1 => Headroom::Unreported,
+        2 => Headroom::NearTarget,
+        3 => Headroom::Clear,
+        4 => Headroom::PastTarget,
+        _ => Headroom::Unpublished,
+    }
+}
+
+pub(crate) fn headroom() -> Headroom {
+    read_headroom(&HEADROOM)
 }
 
 /// Current streaming pressure level (`0..=MOST_PRESSURE`), lock-free.
@@ -2368,10 +2418,12 @@ mod ledger_tests {
 #[cfg(test)]
 mod pressure_tests {
     use std::ffi::OsStr;
+    use std::sync::atomic::AtomicU8;
 
     use super::{
-        BOUNCE_FRAMES, CARD_OVER_MOST, Figures, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, adaptive_drop, band_drop_with, compaction_threshold_for, parse_pressure, refusals_since,
+        BOUNCE_FRAMES, CARD_OVER_MOST, Figures, Headroom, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure,
+        RAISE_FRAMES, Sample, adaptive_drop, band_drop_with, compaction_threshold_for, figures_readonly, headroom,
+        hold_look_for_test, parse_pressure, publish_headroom, read_headroom, refusals_since,
     };
 
     const GIB: u64 = 1 << 30;
@@ -2386,6 +2438,52 @@ mod pressure_tests {
 
     fn card(budget: u64, used: u64) -> Figures {
         Figures { budget, system: budget, used, non_local: [0, 0] }
+    }
+
+    #[test]
+    fn headroom_comes_only_from_a_reported_budget_and_use() {
+        let roomy = card(32 * GIB, 16 * GIB);
+        let (target, reserve) = (roomy.target(), roomy.reserve());
+        for (figures, headroom) in [
+            (None, Headroom::Unreported),
+            (Some(card(0, 16 * GIB)), Headroom::Unreported),
+            (Some(card(32 * GIB, 0)), Headroom::Unreported),
+            (Some(roomy), Headroom::Clear),
+            (Some(card(32 * GIB, target - reserve - 1)), Headroom::Clear),
+            (Some(card(32 * GIB, target - reserve)), Headroom::NearTarget),
+            (Some(card(32 * GIB, target)), Headroom::NearTarget),
+            (Some(card(32 * GIB, target + 1)), Headroom::PastTarget),
+            (Some(card(32 * GIB, 33 * GIB)), Headroom::PastTarget),
+        ] {
+            assert_eq!(Headroom::of(figures), headroom, "{figures:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_look_never_hides_published_headroom() {
+        let word = AtomicU8::new(Headroom::Unpublished as u8);
+        assert_eq!(read_headroom(&word), Headroom::Unpublished);
+        for (figures, published) in [(card(32 * GIB, 16 * GIB), Headroom::Clear), (card(32 * GIB, 31 * GIB), Headroom::PastTarget)] {
+            publish_headroom(&word, Some(figures));
+            hold_look_for_test(|| {
+                assert!(figures_readonly(false).is_none(), "try_lock on a held look reads no figures");
+                assert_eq!(read_headroom(&word), published);
+                let _ = headroom();
+            });
+        }
+        publish_headroom(&word, None);
+        assert_eq!(read_headroom(&word), Headroom::Unreported);
+    }
+
+    #[test]
+    fn the_near_target_flag_is_the_use_within_the_reserve_of_the_target() {
+        for budget in [6 * GIB, 10 * GIB, 16 * GIB] {
+            let f = card(budget, 0);
+            let edge = f.target() - f.reserve();
+            assert!(!card(budget, edge - 1).near_target());
+            assert!(card(budget, edge).near_target());
+            assert!(card(budget, f.target() + 1).near_target());
+        }
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub use larp_gpu::list::thin_drain;
 pub mod spin_floor;
 pub mod ui_text;
 pub mod vehicle;
+pub mod water_order;
 pub mod spatial_fallback;
 
 pub use host::HostPolicy;

@@ -6766,32 +6766,20 @@ impl State {
                 for (shadow, from, to) in spans.iter() {
                     const EVERY: u64 = 1;
                     if shadow.unwatched() {
-                        shadow.refresh_whole_once(frame, EVERY, || {
-                            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+                        shadow.refresh_whole_once(frame, EVERY, *from, *to, |from, to| {
+                            shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
                         });
                     } else {
                         shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
                     }
                 }
             } else {
-                static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-                let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-                let whole = whole_guard.get_or_insert_with(Default::default);
+                // (LMB 0.8.0) By byte range, not by frame alone: a second span of the same unwatched
+                // copy in the frame refreshes what the first did not cover (`Shadow::unrefreshed_in_frame`).
                 for (shadow, from, to) in spans.iter() {
-                    if shadow.unwatched() {
-                        // By the copy's number: a copy made where one let go was
-                        // (`shadow::let_go_idle`) has never been refreshed.
-                        let key = shadow.id() as usize;
-                        // At most one whole refresh of it a frame.
-                        const EVERY: u64 = 1;
-                        match whole.get(&key) {
-                            Some(&last) if frame < last + EVERY => continue,
-                            _ => {
-                                whole.insert(key, frame);
-                            }
-                        }
+                    for (from, to) in shadow.unrefreshed_in_frame(frame, *from, *to).into_iter().flatten() {
+                        shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
                     }
-                    shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
                 }
             }
             if let Some((d, stamp)) = done_gate {

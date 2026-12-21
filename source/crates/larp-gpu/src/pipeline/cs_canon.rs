@@ -102,8 +102,10 @@ fn unsigned_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+const PLAIN_ANISOTROPIC: u32 = 0x55;
+
 pub(crate) fn promote_static_sampler(mut s: StaticSampler, promote_aniso_16: bool) -> StaticSampler {
-    if promote_aniso_16 && (s.filter & 0x7f) == 0x55 && s.max_anisotropy < 16 {
+    if promote_aniso_16 && s.filter == PLAIN_ANISOTROPIC && s.max_anisotropy < 16 {
         s.max_anisotropy = 16;
     }
     s
@@ -1188,6 +1190,33 @@ mod tests {
 
     fn global_root(kind: CsCanonKind, aniso16: bool) -> CsCanonRootKey {
         CsCanonRootKey::GlobalTitle { kind, root_data: RootDataStatic::Off, aniso16, nvapi_extn: false }
+    }
+
+    fn static_with(filter: u32, max_anisotropy: u32) -> StaticSampler {
+        StaticSampler {
+            filter,
+            address: [1, 1, 1],
+            mip_lod_bias: 0.0,
+            max_anisotropy,
+            comparison: 1,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 12.0,
+        }
+    }
+
+    #[test]
+    fn only_plain_anisotropic_static_samplers_are_promoted_to_16x() {
+        assert_eq!(promote_static_sampler(static_with(0x55, 4), true).max_anisotropy, 16);
+        assert_eq!(promote_static_sampler(static_with(0x55, 4), false).max_anisotropy, 4);
+        for reduction in 1..=3u32 {
+            let reduced = static_with(0x55 | reduction << 7, 4);
+            assert_eq!(promote_static_sampler(reduced, true), reduced, "reduction {reduction}");
+        }
+        let bilinear = static_with(0x15, 1);
+        assert_eq!(promote_static_sampler(bilinear, true), bilinear);
+        let point = static_with(0x00, 1);
+        assert_eq!(promote_static_sampler(point, true), point);
     }
 
     #[test]
