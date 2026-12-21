@@ -49,6 +49,11 @@ static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
 /// One of the title's frames reached the host's present while F9 shows.
 pub(super) fn frame(presents: u64) {
+    // (local) The plain Dear ImGui interface draws the read-out itself (`super::dear`).
+    if super::dear::selected() {
+        super::dear::title_frame();
+        return;
+    }
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     let size = super::perf::size();
     if size == super::perf::Size::Off {
