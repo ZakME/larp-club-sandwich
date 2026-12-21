@@ -26,7 +26,7 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 - Lighting fix for flickering wet sand and similar.
 - Minimap route and zoom fix.
 - DualSense speed limiter on the triggers.
-- Test-spot toolkit: save a spot (position, camera, time, weather) and jump back to it with `tele.cmd`.
+- Test-spot toolkit: save a spot (position, camera, time, weather) and jump back to it with `tele.cmd`. More under [Testing tools](#testing-tools).
 
 **Launcher**
 - Reads `env.ini` next to it for your own switches. Copy `env.example.ini` to get started.
@@ -47,6 +47,100 @@ Copy `target\release\larp.exe` into `bin`, add the runtime DLLs from a LarpSandw
 - Reflections of see-through things (decals on glass and so on) still flicker a bit.
 - Your character's body can go missing in glass when the camera is right behind his head.
 - The imgui menu is new. If something in it acts up, switch back with `LARP_UI = legacy`.
+
+## Testing tools
+
+For people who change shaders or chase picture bugs. You don't need any of it to play. The switches go in `env.ini` like the others.
+
+### Live controls
+
+Set `LARP_LIVE_DIR = D:/some/folder`. The game then reads a few text files in that folder about three times a second, so you can change things while it runs.
+
+| File | What it does |
+|---|---|
+| `dump` | Make this file (any content) and the game writes `drawn.txt`: every pipeline it ran in the next half second, with its stages, shader hashes and how often. This is where you get a shader's hash from. |
+| `skip.txt` | Shader hashes (16 hex digits each). Any draw or dispatch that uses one is dropped. Empty the file and they are back. |
+| `variant.txt` | The live shader swapper, see below. |
+| `switch.txt` | `name number` lines for test switches in the code. So far: `rr_sun 0` / `rr_sun 1` (the raw sun shadow under Ray Reconstruction) and `sun_dbg <n>` (test bits of the sun shadow alpha test, explained in `source/shaders/replace/sun_leaf_alpha.hlsli`). |
+| `set.txt` | `key choice` lines with the names from `settings.ini`, like `rt_dynamic_shadows off` or `bvh_quality ultra` (`default` for the game's own). Applied like a pick in F10, for this run only, nothing is saved. Only a change to the file counts, so what is in it at the start is not applied. |
+
+What the game took is written back: `skip.applied`, `variant.applied`, `switch.applied`, and one line per result in `set.log` and `variant.log`.
+
+### Live shader swapper
+
+For rewriting how a shader is translated and comparing it with the original on the same scene, without restarting.
+
+1. In the translator (`source/crates/larp-shader`), put your change behind `larp_shader::emit::live_variant()`. It is 0 for the normal translation and the number from `variant.txt` while a variant is made, so you can treat it as bits and keep a few versions side by side.
+2. Build, and start the game with `LARP_LIVE_DIR` set.
+3. Write `<shader hash> <number>` into `variant.txt` (no number means 1). Every pipeline with that shader switches to a second translation made with that number.
+4. Empty the file and the original is back at once.
+
+`variant.log` says for each variant whether it translated and how big it came out. A variant is made once and kept until the game closes, and it never touches the shader cache.
+
+What it can't do yet:
+- Nothing in this tree reads the number so far. Until you add your own check, the variant is the same shader as the original.
+- It swaps translations only. The hand-written `.dxil` files in `bin\shader-replace\` are loaded once at the start and can't be flipped live. Compare those with `LARP_SHADER_REPLACE` and a restart (see below).
+- Pixel shaders drawn through their quad mask variant are not swapped.
+
+### Test spots
+
+`LARP_DBG_TELE = 1` turns on saved spots: the player's place, the camera, the time of day and the weather, the same every time, for before and after shots. Game build 1.0.2.1 only.
+
+From a command prompt, with the game in the world:
+
+| Command | What it does |
+|---|---|
+| `tele save <spot>` | Saves where you are now (replaces a spot of that name). |
+| `tele go <spot>` | Player, camera, time and weather of the spot. The camera is held there. |
+| `tele goaim <spot>` | The same, but the game's own camera is turned to the view instead of held. Use this when you measure something that builds up over frames. |
+| `tele cam off` / `cam on` | Gives the camera back / holds it where it is. |
+| `tele time 23:00` / `time off` | Holds the time of day / lets it run. |
+| `tele weather <id>` / `weather off` | Locks the weather / unlocks it. |
+| `tele freeze on` / `off` | Stops the world (the picture is still drawn). |
+| `tele freecam on` / `off` | Free camera. |
+| `tele hide on` / `off` | The player is not drawn. |
+| `tele wp` / `wp on` / `wp off` | Go to the map marker once / every time one is put down. |
+| `tele idle on` / `off` | Lets the game's idle camera start again (it is kept away while the toolkit is on). |
+| `tele list` | Shows the saved spots. |
+
+Keys: F11 saves `spot-<n>`, F3 free camera, F4 waypoint travel, F5 hides the player, F6 stops the world, `[` and `]` step the time an hour (ten minutes with Shift). F6 is also the first-person key, so give the freeze its own, for example `LARP_DBG_TELE_FREEZE_KEY = 0x71` (F2). In the free camera: W A S D, Q / E down and up, the arrows look, Shift fast, Ctrl slow, `-` / `=` field of view, T brings the player to the camera.
+
+`LARP_DBG_TELE_ON_LOAD = <spot>` goes to a spot as soon as the world runs (`LARP_DBG_TELE_ON_LOAD_AIM = 1` does it the `goaim` way). The spots are in `dbg-tele.txt` next to `tele.cmd`, one line each, and `LARP_DBG_TELE_FILE` names another file. The last answer is in `dbg-tele.status`. The rest of the switches are listed at the top of `source/crates/larp-hle/src/dbgtele.rs`.
+
+### Switches read at the start
+
+Each change of these is a restart.
+
+| Switch | Use |
+|---|---|
+| `LARP_SHADER_REPLACE = <folder>` | Another folder of `.dxil` replacements instead of `bin\shader-replace\`, to compare two sets. `0` (or `off`, `none`) runs without replacements. |
+| `LARP_SKIP_PIPELINES = <hash>,<hash>` | Drops every draw or dispatch that uses one of these shaders. The fixed form of `skip.txt`. |
+| `LARP_SHADER_OPT = 0`, `LARP_SHADER_D2 = 0` | Turn off the translator's optimisation passes, to see whether one of them makes a difference. |
+| `LARP_AUTO_START = 1` | Presses A on the pad until the world runs, for a boot nobody sits at. |
+| `LARP_CARD_TIMES = 1` | Adds to the log's frame line where the graphics card's time went, summed by kind of work. |
+
+### Frame capture and pass recorder
+
+These need a diagnostics build: `cargo build --release -p larp --features diagnostics`. Only that build has the debug log lines too, for example `LARP_LOG = info,larp_gpu::rt=debug` (a plain build stops at info).
+
+- `LARP_CAPTURE = <folder>`: press F7, or make a file named `now` in the folder, and the next frame is saved whole: the picture, `frame-<n>-ops.txt` with every draw, dispatch and copy, and every target the frame wrote. That is a few thousand files and the game stands still meanwhile. `LARP_CAPTURE_FRAMES = <n>` takes n frames in a row. `local-tools\measure\capdiff.py` then shows which targets change from frame to frame.
+- `LARP_RECORD = <hash>,<hash>:c`: records everything the named shaders read and write (8 or 16 hex digits each, `:c` for the constants only, no textures). F8 starts and stops it, and the records go to `record-toggle-<frame>\` in the capture folder (the data folder if there is none). `LARP_RECORD_CROP = x,y,w,h` (fractions of a texture) keeps a part of each texture only, and `LARP_RECORD_FIRST = <n>` is how many runs of a shader are recorded in full each frame (4 without it). `local-tools\measure\recdash.py` reads a record of the glass reflection resolve.
+
+### Scripts in `local-tools`
+
+My own scripts, as I use them. Each says how to call it in its first lines. The `.sh` ones have my folders written into them (`D:\larp-sw` for this build, `D:\larp-mb\test` for the measuring scripts and the results), so change those first. They want Git Bash, and Python 3 with `numpy` and `Pillow`.
+
+| Script | What it does |
+|---|---|
+| `sw-boot.ps1` | Starts the game the way the launcher's PLAY does, without the window. `-Preset`, `-Set` and `-Ini` change settings for that start only, `-ToolEnv <file>` adds switches, `-DryRun` only prints what it would start. It uses `tooldata\` (your own copy of `data\`) and not your real saves, unless you pass `-Data user`. |
+| `tele-boot.sh` | Unattended boot straight to a test spot. Waits until the spot is ready and leaves the game running. |
+| `spotshots.sh` | One boot, then a screenshot and a flicker map at each spot you name. |
+| `f9run.sh` | One boot to my reflection test spot and three flicker measurements of it. |
+| `keys.ps1` | Brings the game's window to the front and plays key presses, clicks and wheel turns to it, for checking the menus. |
+| `defaults-check.ps1` | Prints what a first start of the launcher would begin with. |
+| `*.env` | Small sets of switches for `-ToolEnv`, one per thing I compared. |
+| `measure\` | `flickmap.py`, `calmflick.py`, `outliers.py`, `grainwatch.py` and `speckle.py` measure flicker and grain on the screen. `skipsheet.py`, `setsheet.py` and `swsheet.py` step through `skip.txt`, `set.txt` or `switch.txt` and make a labelled sheet of the results. `wingrab.py` grabs the game's window even with something on top of it, `shot.ps1` the whole screen. `capdiff.py` and `recdash.py` read a frame capture or a pass record. |
+| `lodres\` | Read-only helpers for looking through the game's executable (how the reflection detail range was found). Needs `capstone`. The executable's path is at the top of `pe.py`, and the scripts name their own folder as `D:\larp-sw\local-tools\lodres`. |
 
 Everything below is LarpSandwich's own readme.
 
