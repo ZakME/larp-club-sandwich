@@ -87,6 +87,8 @@ $CardBudgetMax = if ($script:VramMb -gt 0) { [int]([Math]::Min(32000, [Math]::Ma
 function Get-DefaultPreset {
     if ($script:VramMb -gt 0 -and $script:VramMb -le 6656) { return "Low" }
     if ($script:VramMb -gt 0 -and $script:VramMb -le 8704) { return "Medium" }
+    # (local) Cards of 12 GB and up start on the PS5 Pro preset (Ultra+ reflections), what this fork is tuned on.
+    if ($script:VramMb -ge 11264) { return "PS5 Pro" }
     return "Optimized"
 }
 
@@ -192,7 +194,7 @@ $GfxPresets = [ordered]@{
         Title = "PS5 PRO — CONSOLE REFERENCE"
         Intro = "A community recreation of the PS5 Pro's settings, kept for comparison. It sits outside the Potato → Cinematic ladder."
         VramGb = 10; StreamBudget = 0
-        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "default"; GfxBvh = "ultra+"; GfxDecals = "high"; GfxDirShadows = "low"
+        Console = "series-x"; Dlss5Mode = "Off"; DlssPreset = "L"; GfxBvh = "ultra+"; GfxDecals = "high"; GfxDirShadows = "low"
         GfxGi = "high"; GfxGrassLod = "default"; GfxGrassShadows = "high"; GfxImposters = "default"; GfxLighting = "high"
         GfxLocalShadows = "low"; GfxLodScale = "default"; GfxMirrors = "high"; GfxParticles = "high"; GfxPartShadows = "on"
         GfxPom = "high"; GfxReflections = "high"; GfxRtDirShadows = "medium"; GfxRtLocalShadows = "default"; GfxSoftShadows = "high"; GfxSss = "high"
@@ -249,7 +251,7 @@ $Defaults = [ordered]@{
     FgGenerator       = "dlss"
     FgBackend         = "streamline"
     SlBuffers         = "3"
-    Reflex            = "on"
+    Reflex            = "boost"
     Dlss5Mode         = "Off"
     Dlss5Preset       = "Default"
     Dlss5Scale        = "85%"
@@ -309,7 +311,7 @@ $Defaults = [ordered]@{
     GfxImposters      = "ultra"
     GfxDof            = "off"
     GfxVignette       = "off"
-    GfxMotionBlur     = "off"
+    GfxMotionBlur     = "on"
     GfxSharpening     = "off"
     GfxMipBias        = "-0.5"
     # Extra LOD/tessellation/shadow knobs (controlled by presets & synced to settings.ini)
@@ -324,6 +326,14 @@ $Defaults = [ordered]@{
     GfxGrassShadows   = "high"
     GfxPartShadows    = "default"
     GfxSoftShadows    = "low"
+}
+# (local) A first start has the default preset's own values, not only its name.
+if ($GfxPresets.Contains($Defaults.GfxPreset)) {
+    $startPreset = $GfxPresets[$Defaults.GfxPreset]
+    foreach ($k in @($startPreset.Keys)) {
+        if ($k -notin @("Title", "Intro", "VramGb", "StreamBudget", "Ini", "Env", "CardBudget") -and $Defaults.Contains($k)) { $Defaults[$k] = $startPreset[$k] }
+    }
+    $Defaults.GfxBase = $Defaults.GfxPreset
 }
 
 function Get-TitleSettingsIniPaths {
@@ -2218,8 +2228,13 @@ $LaunchAction = {
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $psi.CreateNoWindow = $true
     $psi.UseShellExecute = $false
+    # (local) On unless env.ini says otherwise: the minimap route fix and the DualSense trigger limiter; and room
+    # for the Ultra+ ray-tracing structures' geometry where they are picked (only what is used is mapped).
+    $envMap["LARP_GPS_FIX"] = "1"
+    $envMap["LARP_DS_SPEED_LIMITER"] = "1"
+    if ($c.GfxBvh -eq "ultra+") { $envMap["LARP_RT_POSITIONS_MB"] = "2048" }
     # (local) env.ini beside the launcher: NAME = value lines set after the launcher's own (the player's
-    # own switches: test spots, GTA+, the GPS fix and the like). A line with no value takes one away.
+    # own switches: test spots and the like). A line with no value takes one away.
     $envIni = Join-Path $Root "env.ini"
     if (Test-Path $envIni) {
         foreach ($line in (Get-Content -Path $envIni -Encoding UTF8)) {

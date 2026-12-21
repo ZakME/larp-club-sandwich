@@ -129,11 +129,14 @@ fn given(program: usize, watching: bool, takes: bool, per_pixel: bool) -> u32 {
 /// the test spot spot-7 (2026-12-20). Share of the frame's pixels brighter than 150, full grid
 /// on: 11.1% as shipped, 1.1% with this resolve kept, 1.1% with full grid off; the material mask
 /// kept instead 5.7%, the ray budget 10.4%, the two ray pre-passes 9.9%, the blur 1.7%. Water's
-/// and glass's own resolves stay raw. `none` keeps none (LarpSandwich's and Fidelity's behaviour).
+/// and glass's own resolves are kept too (the default since 2026-12-20): a see-through surface in a
+/// reflection (a decal on glass) is hit or passed from frame to frame with the sub-pixel jitter, and
+/// raw that is rectangles flashing lit and unlit; blended it is calm, for a little less sharpness.
+/// `4031c6c05fa7ec48` alone leaves them raw. `none` keeps none (LarpSandwich's and Fidelity's behaviour).
 fn kept(program: usize) -> bool {
     static KEPT: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
     KEPT.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_RAW_KEEP").unwrap_or_else(|_| "4031c6c05fa7ec48".to_owned());
+        let raw = std::env::var("LARP_RR_RAW_KEEP").unwrap_or_else(|_| "4031c6c05fa7ec48,441c0b3940ddfa2d,1069ceb574bc92ca".to_owned());
         let named: Vec<String> = raw.split(',').map(|h| h.trim().to_ascii_lowercase()).collect();
         let kept: Vec<bool> = PROGRAMS.iter().map(|p| named.iter().any(|n| n == p)).collect();
         if kept.iter().any(|&k| k) {
