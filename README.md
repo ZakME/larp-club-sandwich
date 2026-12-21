@@ -15,7 +15,7 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 **Reflections**
 - PS5 Pro preset uses the hidden Ultra+ ray-tracing detail, so people in glass have faces and fingers and cars have shadows under them.
 - Rough surfaces no longer go glossy/chrome with full-grid reflections.
-- Glass and water reflections flicker a lot less (optional line in `env.ini`).
+- Glass reflections don't flicker in blocks anymore, and glass and water stay crisp.
 - `LARP_RT_LOD_RANGE` keeps detailed people and cars in reflections farther out.
 - A specular filter from [Fidelity](https://git.gtahub.st/808squigg/Fidelity) that calms shimmer on small shiny things.
 
@@ -50,7 +50,6 @@ Copy `target\release\larp.exe` into `bin`, add the runtime DLLs from a LarpSandw
 
 ## Heads up
 
-- Reflections of see-through things (decals on glass and so on) still flicker a bit.
 - Your character's body can go missing in glass when the camera is right behind his head.
 - The imgui menu is new. If something in it acts up, switch back with `LARP_UI = legacy`.
 

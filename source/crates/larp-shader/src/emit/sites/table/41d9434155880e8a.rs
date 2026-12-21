@@ -28,10 +28,18 @@
 // 1 are a group (each under its own lanes, read at the join): their loads after X are those
 // after both, listed with the first. The third walk culls nothing and takes every triangle
 // as not opaque; its body keeps the nearest front face's t and a back face commits.
+//
+// Own lanes: the alpha test picks the candidate's vertex buffer (the UVs) by a bare first lane's
+// read of the record's +16 (0x1838, 0x2d70), and
+// takes the index buffer's offsets and the UVs' place, stride and format the same way.
+// On the host the lanes that run the body together each have a candidate of their own, often of
+// different meshes, and the first lane's buffer gave the others another mesh's UVs: rays passed
+// through solid panels or stopped at holes, by the wave they were in, so they changed every
+// frame (reflections in glass flickered). Each lane takes its own (`own_lane_check`).
 Entry {
     hash: 0x41d9_4341_5588_0e8a,
     unread: &[],
-    own_lanes: &[],
+    own_lanes: &[0x1620, 0x1838, 0x186c, 0x1870, 0x188c, 0x18a8, 0x18ac, 0x2b50, 0x2c0c, 0x2d70, 0x2da0, 0x2da4, 0x2de0, 0x2de4],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x80 (s[12:15], loaded at 0x600); the root pointer loaded at

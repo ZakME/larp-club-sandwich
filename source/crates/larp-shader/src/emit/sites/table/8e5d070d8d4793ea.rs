@@ -20,10 +20,17 @@
 // on the lanes where v30 is all ones (set at 0x6f58 on the lanes that wrote it; 0 on the others
 // of EXEC s17, 0x6c14); its reads at 0x7148 and 0x72fc are under the EXEC of 0x70e0, the lanes
 // the radius test took out of site 1's, where no walk ran.
+//
+// Own lanes: the alpha test picks the candidate's vertex buffer (the UVs) by a bare first lane's
+// read of the record's +16.
+// On the host the lanes that run the body together each have a candidate of their own, often of
+// different meshes, and the first lane's buffer gave the others another mesh's UVs: rays passed
+// through solid panels or stopped at holes, by the wave they were in, so they changed every
+// frame (reflections in glass flickered). Each lane takes its own (`own_lane_check`).
 Entry {
     hash: 0x8e5d_070d_8d47_93ea,
     unread: &[47],
-    own_lanes: &[],
+    own_lanes: &[0x18b8, 0x2ea0, 0x4eb0, 0x6508, 0x81f0, 0x9850],
     unrolled: &[],
     sites: &[
         // s6 2, past the radius: view at table +0x20 (s[24:27], loaded at 0x5fc); the root

@@ -123,24 +123,28 @@ fn given(program: usize, watching: bool, takes: bool, per_pixel: bool) -> u32 {
     if runs_raw(program, per_pixel) && !kept(program) { value(watching, takes) } else { 0 }
 }
 
-/// (local) `LARP_RR_RAW_KEEP=<hash>,<hash>`: programs of [`PROGRAMS`] that are always given 0, so they
-/// compute what the title has them compute while the others run raw. Unset: the opaque resolve at
-/// GI Ultra and full grid (4031c6c05fa7ec48, `CS_TemporalResolveOpaque_FrameStatistics`), whose raw
-/// rule mixes no earlier frame in where a pixel has a ray of its own. The title gives a rough
+/// (local) What [`kept`] keeps when `LARP_RR_RAW_KEEP` is unset: the opaque resolve at GI Ultra and
+/// full grid (`CS_TemporalResolveOpaque_FrameStatistics`), whose raw rule mixes no earlier frame in
+/// where a pixel has a ray of its own. The title gives a rough
 /// surface a ray only some frames (the material mask's dither), and it is the blend over frames
 /// that makes that a faint reflection: without it a rough surface shows single rays at full
 /// strength, white glossy streaks on a wooden door frame and a painted band saw gone chrome at
 /// the test spot spot-7 (2026-12-20). Share of the frame's pixels brighter than 150, full grid
 /// on: 11.1% as shipped, 1.1% with this resolve kept, 1.1% with full grid off; the material mask
 /// kept instead 5.7%, the ray budget 10.4%, the two ray pre-passes 9.9%, the blur 1.7%. Water's
-/// and glass's own resolves are kept too (the default since 2026-12-20): a see-through surface in a
-/// reflection (a decal on glass) is hit or passed from frame to frame with the sub-pixel jitter, and
-/// raw that is rectangles flashing lit and unlit; blended it is calm, for a little less sharpness.
-/// `4031c6c05fa7ec48` alone leaves them raw. `none` keeps none (LarpSandwich's and Fidelity's behaviour).
+/// and glass's own resolves stay raw. (They were kept as well for a day, to hide rectangles that
+/// flashed in glass reflections: those were rays reading another mesh's UVs in their alpha test,
+/// fixed where they are traced, `own_lanes` of `6d7fe7745ab9c6d8` in `larp-shader`.)
+const KEEP: &str = "4031c6c05fa7ec48";
+
+/// (local) `LARP_RR_RAW_KEEP=<hash>,<hash>`: programs of [`PROGRAMS`] that are always given 0, so they
+/// compute what the title has them compute while the others run raw. Unset: [`KEEP`]. `none` keeps
+/// none (LarpSandwich's and Fidelity's behaviour).
 fn kept(program: usize) -> bool {
     static KEPT: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
     KEPT.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_RAW_KEEP").unwrap_or_else(|_| "4031c6c05fa7ec48,441c0b3940ddfa2d,1069ceb574bc92ca".to_owned());
+        // (the tests check the raw rules of every program, so they keep none)
+        let raw = std::env::var("LARP_RR_RAW_KEEP").unwrap_or_else(|_| if cfg!(test) { "none" } else { KEEP }.to_owned());
         let named: Vec<String> = raw.split(',').map(|h| h.trim().to_ascii_lowercase()).collect();
         let kept: Vec<bool> = PROGRAMS.iter().map(|p| named.iter().any(|n| n == p)).collect();
         if kept.iter().any(|&k| k) {
@@ -272,6 +276,17 @@ mod tests {
         }
         assert_eq!(NAMES.len(), PROGRAMS.len());
         assert_eq!(DWORDS.len(), PROGRAMS.len());
+    }
+
+    /// Kept on the title's blend by default: the opaque resolve at GI Ultra alone, so water and
+    /// glass are crisp.
+    #[test]
+    fn water_and_glass_are_not_kept_by_default() {
+        assert_eq!(KEEP, crate::rrhit::ULTRA_RESOLVE);
+        assert!(PROGRAMS.contains(&KEEP));
+        for crisp in [crate::rr_layers::WATER_RESOLVE, crate::rr_layers::GLASS_RESOLVE] {
+            assert!(PROGRAMS.contains(&crisp) && !KEEP.contains(crisp), "{crisp}");
+        }
     }
 
     #[test]

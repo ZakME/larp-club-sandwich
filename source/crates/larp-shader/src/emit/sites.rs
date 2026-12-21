@@ -2300,7 +2300,7 @@ pub(crate) fn own_lane_read(ordinal: u32, offset: usize) -> bool {
 /// offset, and to its index or offset VGPRs where it has them: the same word in every lane
 /// where they are. Under a record's index (`idxen`) a listed load of the candidate triangle's
 /// geometry is allowed as well: a record of a title buffer at the instance's contribution plus
-/// the geometry index (`0fa0a1fcb90a8d21` at 0x1794, read at 0x1a98: the
+/// the geometry index (as in `0fa0a1fcb90a8d21` at 0x1794, read at 0x1a98: the
 /// record's +16, a table offset), one record per geometry of the instance. That is no proof:
 /// lanes at one instance may have candidates in different geometries, and the console's first
 /// lane there reads the record of one of them, that of the first of the lanes it runs the body
@@ -2308,8 +2308,10 @@ pub(crate) fn own_lane_read(ordinal: u32, offset: usize) -> bool {
 /// instance: which one is the lanes' order either way, as in the 64-bit form, whose bodies
 /// take any lanes together (6d7fe7745ab9c6d8's). So it is allowed only where it picks a
 /// descriptor: the read's value is read by nothing but scalar loads, as their offset (a table
-/// entry, `s_load_dwordx4 s[16:19], s[10:11], s16` at 0x1aa0). (Nor can the read be the lanes'
-/// own, [`own_lane_check`]: a scalar load's address is one for the wave.)
+/// entry, `s_load_dwordx4 s[16:19], s[10:11], s16` at 0x1aa0). List such a read as the lanes' own
+/// instead ([`Entry::own_lanes`]), as all six reflection programs do: left to the first lane, the
+/// other lanes tested their triangles with another geometry's UVs, and glass reflections flashed
+/// in blocks (seen in game, 2026-12-21).
 fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &Range, own: &[usize]) -> Result<(), String> {
     // (where each value is made: an instruction or a phi)
     let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::default();
@@ -5813,7 +5815,7 @@ mod tests {
 
     /// The lanes' own reads an entry lists lie in its sites' candidate bodies; the loops it
     /// takes pass by pass lie after its walks. Only the shadow programs at a quarter and an
-    /// eighth list any.
+    /// eighth and the reflections' V-buffer list any.
     #[test]
     fn own_lanes_lie_in_bodies() {
         for e in table() {
@@ -5825,7 +5827,22 @@ mod tests {
             }
         }
         let listing: Vec<u64> = table().iter().filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty()).map(|e| e.hash).collect();
-        assert_eq!(listing, [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0xcaf9_6a32_2914_5fa6]);
+        let mut want = [
+            0x0e64_f14f_ae06_0d04,
+            0x96cc_b14e_f981_fd85,
+            0xcaf9_6a32_2914_5fa6,
+            // (the reflections' V-buffer)
+            0x08e5_0a38_1bf0_a55d,
+            0x0fa0_a1fc_b90a_8d21,
+            0x381e_f164_94cc_782d,
+            0x41d9_4341_5588_0e8a,
+            0x6d7f_e774_5ab9_c6d8,
+            0x8e5d_070d_8d47_93ea,
+        ];
+        let mut listing = listing;
+        want.sort_unstable();
+        listing.sort_unstable();
+        assert_eq!(listing, want);
     }
 
     /// A first lane's read the entry makes the lane's own: a vector instruction's operand in the

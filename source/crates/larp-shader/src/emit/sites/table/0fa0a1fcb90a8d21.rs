@@ -13,8 +13,7 @@
 // (0x1db4). Their scalar loads make them run once per candidate instance; the instance node
 // they read is an SGPR (`Meaning::Instance` among the body's scalars) and its offset three
 // others (`Meaning::Offset`). The records are read with buffer loads at the geometry index in
-// descriptors made from the first lane's values (0x1794 to 0x1a98), which the first-lane check
-// takes as the console's own reading of one geometry for its lanes, as 6d7fe7745ab9c6d8's. Each
+// descriptors made from each lane's own values (0x1794 to 0x1a98), as 6d7fe7745ab9c6d8's. Each
 // walk counts its passes and sets a flag where the count reaches the constant buffer's cap: the
 // query has no cap, the flag is 0. After X each of sites 0 and 1 reads the committed hit's
 // instance contribution, geometry, the bottom structure's header +60, the triangle's order byte
@@ -22,10 +21,18 @@
 // field, as in 6d7f), the instance's object-to-world rows and index, and the triangle's
 // primitive. The third walk culls nothing and takes every triangle as not opaque; its body
 // keeps the nearest front face's t and a back face commits.
+//
+// Own lanes: the alpha test picks the candidate's vertex buffer (the UVs) by a bare first lane's
+// read of the record's +16 (0x1a98, 0x3090), and in site 0
+// the UVs' stride bits too (0x1ad0).
+// On the host the lanes that run the body together each have a candidate of their own, often of
+// different meshes, and the first lane's buffer gave the others another mesh's UVs: rays passed
+// through solid panels or stopped at holes, by the wave they were in, so they changed every
+// frame (reflections in glass flickered). Each lane takes its own (`own_lane_check`).
 Entry {
     hash: 0x0fa0_a1fc_b90a_8d21,
     unread: &[],
-    own_lanes: &[],
+    own_lanes: &[0x1a98, 0x1ad0, 0x3090],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x60 (s[24:27], loaded at 0x6d8); the root pointer loaded at

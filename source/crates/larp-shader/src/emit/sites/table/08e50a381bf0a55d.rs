@@ -9,10 +9,18 @@
 // non-opaque candidates of the cmpx at 0x12d0 and 0x2b68), with the same first-lane buffer
 // loads, and the same reads after X. The third walk culls nothing, takes every triangle as not
 // opaque, keeps the nearest front face's t, and a back face commits.
+//
+// Own lanes: the alpha test picks the candidate's vertex buffer (the UVs) by a bare first lane's
+// read of the record's +16 (0x19c0, 0x2fb8), and in site 0
+// the UVs' stride bits too (0x19f8).
+// On the host the lanes that run the body together each have a candidate of their own, often of
+// different meshes, and the first lane's buffer gave the others another mesh's UVs: rays passed
+// through solid panels or stopped at holes, by the wave they were in, so they changed every
+// frame (reflections in glass flickered). Each lane takes its own (`own_lane_check`).
 Entry {
     hash: 0x08e5_0a38_1bf0_a55d,
     unread: &[],
-    own_lanes: &[],
+    own_lanes: &[0x19c0, 0x19f8, 0x2fb8],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x80 (s[24:27], loaded at 0x600); the root pointer loaded at
