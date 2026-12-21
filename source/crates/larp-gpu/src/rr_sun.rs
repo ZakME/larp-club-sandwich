@@ -141,12 +141,21 @@ fn value(takes: bool) -> u32 {
 /// the program is one of
 /// [`PROGRAMS`]. Otherwise nothing is written, and the program finds the
 /// dwords as it always did, 0.
+/// (local) `LARP_RR_SUN=0`: the programs are always given 0, so with Ray Reconstruction on they keep the
+/// title's averaging and blur (for comparing the raw sun shadow against it).
+fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RR_SUN").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(crate) fn words(hash: &str) -> Option<[(usize, u32); 2]> {
     PROGRAMS.binary_search(&hash).ok()?;
     if !crate::dlss::rr_active() {
         return None;
     }
-    let word = value(TAKES.load(Relaxed));
+    // (local) `rr_sun 0|1` in the live folder's `switch.txt` overrides `LARP_RR_SUN` while the game runs.
+    let on = crate::live::switch("rr_sun").map_or_else(wanted, |v| v != 0);
+    let word = value(TAKES.load(Relaxed) && on);
     let seed = if word == ON { FRAMES.load(Relaxed) } else { 0 };
     if word == ON {
         RAW.fetch_add(1, Relaxed);

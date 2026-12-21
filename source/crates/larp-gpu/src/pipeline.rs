@@ -1177,12 +1177,84 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
+    // (local) `LARP_LIVE_DIR`, `variant.txt`: a second translation of one of its shaders, once made.
+    if crate::live::any_variant()
+        && let Some(alt) = live_alt(this, p)
+    {
+        return Some(alt);
+    }
     if !crate::dof::enabled() && p.dof_action == crate::dof::Action::SubstituteSkipComposite {
         if let Some(sub) = DOF_SKIP_COMPOSITE.get().and_then(|pending| make::ready(pending)) {
             return Some(sub);
         }
     }
     make::ready(&p.host)
+}
+
+/// (local) The host pipelines made for `variant.txt` (`crate::live`), by title pipeline and the
+/// variant of each of its shaders; `None` for one whose variant did not translate. Kept for the run.
+type LiveAlts = Mutex<Option<HashMap<(usize, Vec<u32>), Option<&'static Arc<make::Pending>>>>>;
+static LIVE_ALTS: LiveAlts = Mutex::new(None);
+
+/// (local) The host pipeline of `p` with the live variants of its shaders, once it is made; until
+/// then, and when a variant does not translate, the stock one goes on.
+fn live_alt<'a>(this: This, p: &Pipeline) -> Option<&'a host::HostPipeline> {
+    let picks: Vec<u32> = p.shaders.iter().map(|s| crate::live::variant(&s.hash).unwrap_or(0)).collect();
+    if picks.iter().all(|&v| v == 0) {
+        return None;
+    }
+    let pending = {
+        let mut alts = LIVE_ALTS.lock().unwrap_or_else(|e| e.into_inner());
+        *alts.get_or_insert_with(HashMap::new).entry((this as usize, picks.clone())).or_insert_with(|| {
+            let mut shaders = Vec::with_capacity(p.shaders.len());
+            for (s, &v) in p.shaders.iter().zip(&picks) {
+                shaders.push(if v == 0 { s.clone() } else { live_variant_shader(s, v)? });
+            }
+            let made = make::created(make::Pending::new(shaders, p.host.graphics.clone()));
+            Some(&*Box::leak(Box::new(made)))
+        })
+    }?;
+    make::ready(pending)
+}
+
+/// (local) `s` translated again with the translator's live variant `v`: a shader of its own (its
+/// hash is its code's, so its pipelines and their blobs are apart from the stock ones), never
+/// taken from nor put in the shader cache.
+fn live_variant_shader(s: &Arc<Shader>, v: u32) -> Option<Arc<Shader>> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let programs = Container::parse(&s.container).ok().and_then(|c| match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).ok(),
+        None => Some(Vec::new()),
+    })?;
+    let host = match larp_shader::emit::with_live_variant(v, || larp_shader::emit::translate(&s.container)) {
+        Ok(host) => host,
+        Err(e) => {
+            crate::live::say(&format!("variant {v} of {} {}: does not translate: {e}", s.stage, s.hash));
+            return None;
+        }
+    };
+    let mut t = native_half(host, programs);
+    let hash = blake3::hash(&t.host.dxil).to_hex()[..16].to_owned();
+    let bytes = t.host.dxil.len();
+    crate::halves::translated(&hash, s.stage, &t.host);
+    t.dxil.primary = true;
+    t.dxil.recipe = None;
+    t.dxil.seal(std::mem::take(&mut t.host.dxil), true);
+    crate::live::say(&format!("variant {v} of {} {}: translated, {bytes} bytes, runs as {hash}", s.stage, s.hash));
+    Some(Arc::new(Shader {
+        stage: s.stage,
+        hash,
+        cull: s.cull,
+        shadow: s.shadow,
+        container: catalog::ContainerBytes::Owned(s.container[..].into()),
+        translated: OnceLock::from(Some(t)),
+        unreplaced: OnceLock::new(),
+        quad: OnceLock::new(),
+        flicker_foliage: s.flicker_foliage,
+        flicker_transform: s.flicker_transform,
+        rr_strip: OnceLock::new(),
+    }))
 }
 
 /// Stable pipeline key and first shader hash for an indirect-drop report.
@@ -1314,6 +1386,13 @@ pub(crate) fn is_skipped(this: This) -> bool {
         return false;
     }
     let p = pipeline(this);
+    // (local) `LARP_LIVE_DIR`: the live skip list and the `dump` listing (`crate::live`).
+    if crate::live::busy() {
+        crate::live::note(|| p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect::<Vec<_>>().join(" + "));
+        if p.shaders.iter().any(|s| crate::live::skipped(&s.hash)) {
+            return true;
+        }
+    }
     p.skipped || dof_should_skip(p.dof_action, crate::dof::enabled(), dof_skip_composite_ready())
 }
 
@@ -1421,6 +1500,7 @@ fn hand_out(
         let _ = DOF_SKIP_COMPOSITE.set(host.clone());
     }
     let quad = OnceLock::new();
+    crate::live::start();
     let skipped = skipped_shader(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),

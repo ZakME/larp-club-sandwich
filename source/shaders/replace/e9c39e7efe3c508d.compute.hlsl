@@ -156,6 +156,8 @@ float2 spvUnpackHalf2x16(uint value)
 // pixel's; at the group's decision the visibility is the mean of the four. Those first sites:
 // 0, 6.
 #include "sun_supersample.hlsli"
+// (local) The history cap and the blur divisor without Ray Reconstruction.
+#include "sun_long.hlsli"
 
 // The candidate body of site 0 (console C 0x2798 .. J 0x29dc): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _205, a1 _1744, a2 _3416, a3 _1753, a4 _3417, a5 _1740, a6 _3415, a7 _64.
@@ -8446,7 +8448,7 @@ void comp_main()
                         float _29530 = WaveActiveMin(0.0f);
                         uint _29531 = asuint(_29530);
                         bool _29539 = 0u == _29493;
-                        precise float _29540 = 1.0f / ((((_29531 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_29531 & 1065353216u) : max(_29530, 1.0f));
+                        precise float _29540 = 1.0f / ((((_29531 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_29531 & 1065353216u) : max(min(_29530, LARP_SUN_BLUR_MOST), 1.0f));
                         float _29544 = asfloat(_29524);
                         precise float _29545 = _29544 + _29544;
                         uint _29546 = asuint(_29545);
@@ -14965,7 +14967,7 @@ void comp_main()
                         float _58434 = WaveActiveMin(0.0f);
                         uint _58435 = asuint(_58434);
                         bool _58443 = 0u == _58401;
-                        precise float _58444 = 1.0f / ((((_58435 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_58435 & 1065353216u) : max(_58434, 1.0f));
+                        precise float _58444 = 1.0f / ((((_58435 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_58435 & 1065353216u) : max(min(_58434, LARP_SUN_BLUR_MOST), 1.0f));
                         float _58447 = asfloat(_58429);
                         precise float _58448 = _58447 + _58447;
                         uint _58449 = asuint(_58448);

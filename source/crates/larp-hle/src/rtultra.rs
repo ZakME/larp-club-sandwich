@@ -501,8 +501,173 @@ unsafe fn full_grid(base: usize) {
     );
 }
 
+// (local, from Fidelity's `apps/larp/src/hooks.rs` `ultra_plus_structures`, GPL-3.0-or-later; found by
+// sov87) The set-up of the title's ray-tracing structure pool (title+0x325e740) knows level 3 (Ultra)
+// by `cmp ecx, 3; je`: the fifth level, 4 (`bvh_quality = ultra_plus`, which the title's menu does not
+// offer), got what levels 1 and 2 get: tables of 384 entries for 1,024 and a 500 MiB arena for 700,
+// with wider build radii to fill them, so objects that did not fit were left out of ray tracing.
+// `jge` for the `je` gives level 4 level 3's pool; levels 0 to 3 take the branches they took.
+const ULTRA_PLUS_POOL: usize = 0x0325_e744;
+const ULTRA_PLUS_POOL_BYTES: [u8; 5] = [0x83, 0xf9, 0x03, 0x74, 0x3e];
+const ULTRA_PLUS_POOL_FIXED: [u8; 5] = [0x83, 0xf9, 0x03, 0x7d, 0x3e];
+
+// (local) `LARP_RT_LOD_RANGE`: how far from the camera the title's main ray-tracing structure (the
+// one at title+0x8527dc8, whose settings title+0x5c137b0 writes per structure quality level, 0 to
+// 4, from `bvh_quality`) keeps people and vehicles at their better models, which is what
+// reflections of them show. Read in build 1.0.2.1 (b99f876b):
+//
+// - The structure's list is gathered at title+0x2601a20, which asks title+0x4e72170 for each
+//   object's level of detail, 0 the best to 4 the stand-in. For a person (entity type 3), a vehicle
+//   (type 2) and two more classes of moving object it is by distance (title+0x4e72700): level i + 1
+//   past `table[i] * s + the object's size`, with `s` a float of the title's frame variables
+//   (title+0xab48f54 for people, +0xab48f50 for vehicles, 1.0 else: not a setting, and not
+//   `lod_scale`) and `table` four floats of the structure's settings: people's at +0xc0, vehicles'
+//   at +0x90, the other class's (two used) at +0xb0.
+// - The level function loads each table whole from the title's constants: per level, in metres,
+//   people 0/4/8/12 (levels 0 and 1), 4/8/12/16 (2 and 3), 12/24/36/48 (4); vehicles
+//   0/8/24/512, 4/8/24/512, 6/12/24/512 (2 and 3), 16/32/64/512; the other class 0/8, 4/12, 6/16
+//   (2 and 3), 12/24.
+//
+// A number here multiplies those distances: each of the level function's fifteen table loads
+// (`vmovaps xmm, [rip + disp32]`) is pointed at a copy of ours with the distances scaled, so the
+// title's own constants stay as they are (levels 2 and 3 share theirs with another structure's
+// set-up, title+0x5b28af0). The 512 m ends of the vehicles' tables and the two unread lanes of
+// the other class's are copied as they are. Clamped to 0.25 to 4: at 4 every scaled table is
+// still in order under its 512 m end (vehicles' third distance 256 m) and people's last distance
+// (192 m at level 4) is inside the structure's radius (600 m, 400 m at levels 0 and 1); past
+// that the title's own counts decide (people above the stand-in at once: the settings' +0x70,
+// 16 at level 4). Unset, nothing is read or written. Not changed: the +2 that levels 0 to 3 add
+// to a person's level (settings +0xd0; level 4's part does not write it), the counts, and the
+// arena (`ULTRA_PLUS_POOL`).
+const LOD_RANGE_MIN: f32 = 0.25;
+const LOD_RANGE_MAX: f32 = 4.0;
+
+/// One table load of the level function: its RVA, its 8 bytes as shipped (the displacement the
+/// last 4), the table it loads as shipped, and how many of the table's first lanes are scaled.
+struct LodRangeSite {
+    rva: usize,
+    code: [u8; 8],
+    stock: [f32; 4],
+    lanes: usize,
+}
+
+const fn lod_site(rva: usize, code: [u8; 8], stock: [f32; 4], lanes: usize) -> LodRangeSite {
+    LodRangeSite { rva, code, stock, lanes }
+}
+
+// Per level 4 to 0: vehicles' (+0x90), the other class's (+0xb0), people's (+0xc0).
+static LOD_RANGE_SITES: [LodRangeSite; 15] = [
+    lod_site(0x05C1_3C42, [0xc5, 0xf8, 0x28, 0x15, 0x96, 0xa9, 0x55, 0x00], [16.0, 32.0, 64.0, 512.0], 3),
+    lod_site(0x05C1_3C4A, [0xc5, 0xf8, 0x28, 0x0d, 0x9e, 0xa9, 0x55, 0x00], [12.0, 24.0, 512.0, 12.0], 2),
+    lod_site(0x05C1_3C70, [0xc5, 0xf8, 0x28, 0x15, 0x88, 0xa9, 0x55, 0x00], [12.0, 24.0, 36.0, 48.0], 4),
+    lod_site(0x05C1_3D2E, [0xc5, 0xf8, 0x28, 0x15, 0xca, 0xa3, 0x55, 0x00], [6.0, 12.0, 24.0, 512.0], 3),
+    lod_site(0x05C1_3D36, [0xc5, 0xf8, 0x28, 0x0d, 0xd2, 0xa3, 0x55, 0x00], [6.0, 16.0, 512.0, 6.0], 2),
+    lod_site(0x05C1_3D5C, [0xc5, 0xf8, 0x28, 0x15, 0xbc, 0xa3, 0x55, 0x00], [4.0, 8.0, 12.0, 16.0], 4),
+    lod_site(0x05C1_3850, [0xc5, 0xf8, 0x28, 0x0d, 0xa8, 0xa8, 0x55, 0x00], [6.0, 12.0, 24.0, 512.0], 3),
+    lod_site(0x05C1_3862, [0xc5, 0xf8, 0x28, 0x15, 0xa6, 0xa8, 0x55, 0x00], [6.0, 16.0, 512.0, 6.0], 2),
+    lod_site(0x05C1_387B, [0xc5, 0xf8, 0x28, 0x0d, 0x9d, 0xa8, 0x55, 0x00], [4.0, 8.0, 12.0, 16.0], 4),
+    lod_site(0x05C1_3B29, [0xc5, 0xf8, 0x28, 0x0d, 0x4f, 0xab, 0x55, 0x00], [4.0, 8.0, 24.0, 512.0], 3),
+    lod_site(0x05C1_3B3B, [0xc5, 0xf8, 0x28, 0x15, 0x4d, 0xab, 0x55, 0x00], [4.0, 12.0, 512.0, 4.0], 2),
+    lod_site(0x05C1_3B54, [0xc5, 0xf8, 0x28, 0x0d, 0x44, 0xab, 0x55, 0x00], [0.0, 4.0, 8.0, 12.0], 4),
+    lod_site(0x05C1_3A0F, [0xc5, 0xf8, 0x28, 0x0d, 0xf9, 0xac, 0x55, 0x00], [0.0, 8.0, 24.0, 512.0], 3),
+    lod_site(0x05C1_3A3F, [0xc5, 0xf8, 0x28, 0x0d, 0xd9, 0xac, 0x55, 0x00], [0.0, 8.0, 512.0, 0.0], 2),
+    lod_site(0x05C1_3A2A, [0xc5, 0xf8, 0x28, 0x15, 0x6e, 0xac, 0x55, 0x00], [0.0, 4.0, 8.0, 12.0], 4),
+];
+
+/// `LARP_RT_LOD_RANGE` as a scale: none unset or empty, none (said) for what is not a number above
+/// 0, else the number within [`LOD_RANGE_MIN`] and [`LOD_RANGE_MAX`].
+fn parse_lod_range(raw: Option<&str>) -> Option<f32> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<f32>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Some(v.clamp(LOD_RANGE_MIN, LOD_RANGE_MAX)),
+        _ => {
+            tracing::warn!("LARP_RT_LOD_RANGE={raw}: expected a number, {LOD_RANGE_MIN} to {LOD_RANGE_MAX}; the title's distances stay");
+            None
+        }
+    }
+}
+
+/// Points the level function's table loads at copies with their distances times `scale`
+/// ([`LOD_RANGE_SITES`]), if every load and every table is as the build ships it; else nothing is
+/// changed.
+///
+/// # Safety
+/// `base` is the mapped retail image; no title code runs yet.
+unsafe fn lod_range(base: usize, scale: f32) {
+    for s in &LOD_RANGE_SITES {
+        let disp = i32::from_le_bytes([s.code[4], s.code[5], s.code[6], s.code[7]]);
+        let table = (s.rva as i64 + 8 + i64::from(disp)) as usize;
+        // SAFETY: the image's code and constants, by contract; read only.
+        let (code, was) = unsafe { (std::slice::from_raw_parts((base + s.rva) as *const u8, 8), read::<[f32; 4]>(base, table)) };
+        if code != &s.code[..] || was.map(f32::to_bits) != s.stock.map(f32::to_bits) {
+            tracing::warn!(
+                "RT Ultra: LARP_RT_LOD_RANGE not applied: title+{:#x} is {code:02x?} loading {was:?}, expected {:02x?} loading {:?}",
+                s.rva,
+                s.code,
+                s.stock
+            );
+            return;
+        }
+    }
+    let page = match larp_loader::callhook::near_data(base) {
+        Ok(page) => page as usize,
+        Err(e) => {
+            tracing::warn!("RT Ultra: LARP_RT_LOD_RANGE not applied: no page of ours near the title: {e}");
+            return;
+        }
+    };
+    let mut loads = Vec::with_capacity(LOD_RANGE_SITES.len());
+    for (i, s) in LOD_RANGE_SITES.iter().enumerate() {
+        // 16 bytes each on a fresh page: aligned, as `vmovaps` needs.
+        let at = page + i * 16;
+        let Ok(disp) = i32::try_from(at as i64 - (base + s.rva + 8) as i64) else {
+            tracing::warn!("RT Ultra: LARP_RT_LOD_RANGE not applied: our page is out of the title's reach");
+            return;
+        };
+        let mut table = s.stock;
+        for lane in &mut table[..s.lanes] {
+            *lane *= scale;
+        }
+        // SAFETY: our fresh page, 4,096 bytes; fifteen tables of 16.
+        unsafe { (at as *mut [f32; 4]).write(table) };
+        let mut new = s.code;
+        new[4..].copy_from_slice(&disp.to_le_bytes());
+        loads.push(new);
+    }
+    for (s, new) in LOD_RANGE_SITES.iter().zip(&loads) {
+        // SAFETY: as this function's caller promises; a whole instruction of the same length, compared
+        // before it is written, that loads a table of ours of the same shape.
+        if let Err(e) = unsafe { larp_loader::callhook::patch_bytes(base + s.rva, &s.code, new) } {
+            tracing::warn!("RT Ultra: LARP_RT_LOD_RANGE stopped at title+{:#x} (the loads before it are changed): {e}", s.rva);
+            return;
+        }
+    }
+    tracing::info!(
+        scale,
+        "RT Ultra: LARP_RT_LOD_RANGE: the structures' detail distances of people, vehicles and moving objects are the \
+         title's times {scale} at every structure quality (level 4: people's 12/24/36/48 m are {}/{}/{}/{} m)",
+        12.0 * scale,
+        24.0 * scale,
+        36.0 * scale,
+        48.0 * scale
+    );
+}
+
 pub fn install(base: usize) {
     BASE.store(base, Relaxed);
+    // SAFETY: as `install`'s caller promises; the bytes are compared before anything is written.
+    match unsafe { larp_loader::callhook::patch_bytes(base + ULTRA_PLUS_POOL, &ULTRA_PLUS_POOL_BYTES, &ULTRA_PLUS_POOL_FIXED) } {
+        Ok(()) => tracing::info!("RT Ultra: structure quality 4 (ultra_plus) gets level 3's structure pool (1,024 entries and 700 MiB for 384 and 500)"),
+        Err(e) => tracing::warn!("RT Ultra: structure quality 4 keeps its own structure pool: {e}"),
+    }
+    // (local) see `LOD_RANGE_SITES`.
+    if let Some(scale) = parse_lod_range(std::env::var("LARP_RT_LOD_RANGE").ok().as_deref()) {
+        // SAFETY: as `install`'s caller promises; every byte is compared before anything is written.
+        unsafe { lod_range(base, scale) };
+    }
     if larp_gpu::dlss::rr_asked() && std::env::var("LARP_RR_FULL_GRID").map_or(true, |v| v.trim() != "0") {
         // SAFETY: as `install`'s caller promises.
         unsafe { full_grid(base) };

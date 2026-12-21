@@ -300,6 +300,27 @@ pub(crate) fn flm3_enabled() -> bool {
 }
 
 thread_local! {
+    /// (local) The live variant the translation under way on this thread is made as (0: none).
+    static LIVE_VARIANT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// (local) The live variant of the translation under way on this thread: a set of bits a rule may
+/// read to translate one program another way for a look at the running game
+/// (`larp_gpu`'s `live`, `variant.txt`). 0 outside [`with_live_variant`]. No bit is taken yet in
+/// this tree.
+pub fn live_variant() -> u32 {
+    LIVE_VARIANT.with(std::cell::Cell::get)
+}
+
+/// (local) Runs `f` with [`live_variant`] at `v` on this thread.
+pub fn with_live_variant<T>(v: u32, f: impl FnOnce() -> T) -> T {
+    let was = LIVE_VARIANT.with(|c| c.replace(v));
+    let out = f();
+    LIVE_VARIANT.with(|c| c.set(was));
+    out
+}
+
+thread_local! {
     static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W14_FINITE_LEGACY_MUL_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

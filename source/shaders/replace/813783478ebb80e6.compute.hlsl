@@ -156,6 +156,8 @@ float2 spvUnpackHalf2x16(uint value)
 // pixel's; at the group's decision the visibility is the mean of the four. Those first sites:
 // 0, 1, 4, 5, 8, 9.
 #include "sun_supersample.hlsli"
+// (local) The history cap and the blur divisor without Ray Reconstruction.
+#include "sun_long.hlsli"
 
 // The candidate body of site 0 (console C 0x2960 .. J 0x2ba4): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _133, a1 _1948, a2 _3694, a3 _1952, a4 _3696, a5 _1963, a6 _3695, a7 _68.
@@ -9367,7 +9369,7 @@ void comp_main()
                                         _25561 = 0u;
                                     }
                                     bool _25562 = 0u == _25332;
-                                    uint _25568 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_580 || _13200))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), 1082130432u);
+                                    uint _25568 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_580 || _13200))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), LARP_SUN_HISTORY_CAP);
                                     uint _26247;
                                     uint _26248;
                                     uint _26249;
@@ -9651,7 +9653,7 @@ void comp_main()
                                     float _26268 = asfloat(_25561);
                                     precise float _26269 = _26268 + _26268;
                                     uint _26270 = asuint(_26269);
-                                    precise float _26284 = 1.0f / ((((_26266 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_26266 & 1065353216u) : max(_26265, 1.0f));
+                                    precise float _26284 = 1.0f / ((((_26266 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_26266 & 1065353216u) : max(min(_26265, LARP_SUN_BLUR_MOST), 1.0f));
                                     precise float _26286 = 0.5f + asfloat(_26247);
                                     uint _26291 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _25562)))) ? ((_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_13214 && (0u != _992)))))) ? _26270 : _25561) : _26270;
                                     uint _26292 = uint(_26286);
@@ -17302,7 +17304,7 @@ void comp_main()
                                         _51287 = 0u;
                                     }
                                     bool _51288 = 0u == _51061;
-                                    uint _51294 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_26520 || _38933))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), 1082130432u);
+                                    uint _51294 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_26520 || _38933))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), LARP_SUN_HISTORY_CAP);
                                     uint _51968;
                                     uint _51969;
                                     uint _51970;
@@ -17586,7 +17588,7 @@ void comp_main()
                                     float _51988 = asfloat(_51287);
                                     precise float _51989 = _51988 + _51988;
                                     uint _51990 = asuint(_51989);
-                                    precise float _52004 = 1.0f / ((((_51986 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_51986 & 1065353216u) : max(_51985, 1.0f));
+                                    precise float _52004 = 1.0f / ((((_51986 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_51986 & 1065353216u) : max(min(_51985, LARP_SUN_BLUR_MOST), 1.0f));
                                     precise float _52006 = 0.5f + asfloat(_51968);
                                     uint _52011 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _51288)))) ? ((_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_38947 && (0u != _26910)))))) ? _51990 : _51287) : _51990;
                                     uint _52012 = uint(_52006);
@@ -25231,7 +25233,7 @@ void comp_main()
                                     _76953 = 0u;
                                 }
                                 bool _76954 = 0u == _76728;
-                                uint _76960 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_52189 || _64617))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), 1082130432u);
+                                uint _76960 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_52189 || _64617))))) ? 1065353216u : sun_rr_frames(asuint(_62_m0[0u].x), LARP_SUN_HISTORY_CAP);
                                 uint _77633;
                                 uint _77634;
                                 if (_76954)
@@ -25504,7 +25506,7 @@ void comp_main()
                                 float _77652 = asfloat(_76953);
                                 precise float _77653 = _77652 + _77652;
                                 uint _77654 = asuint(_77653);
-                                precise float _77668 = 1.0f / ((((_77650 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_77650 & 1065353216u) : max(_77649, 1.0f));
+                                precise float _77668 = 1.0f / ((((_77650 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_77650 & 1065353216u) : max(min(_77649, LARP_SUN_BLUR_MOST), 1.0f));
                                 uint _77673 = (_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : _76954)))) ? ((_312 ? false : (_314 ? false : (_316 ? false : (_317 ? false : (_64631 && (0u != _52579)))))) ? _77654 : _76953) : _77654;
                                 precise float _77675 = 0.5f + asfloat(_77633);
                                 float _77683 = (((1073741824u | _77673) & 2147483647u) == 0u) ? asfloat(1073741824u & _77673) : max(2.0f, asfloat(_77673));

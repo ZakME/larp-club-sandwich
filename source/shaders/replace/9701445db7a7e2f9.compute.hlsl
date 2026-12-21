@@ -146,6 +146,8 @@ float2 spvUnpackHalf2x16(uint value)
 // pixel's; at the group's decision the visibility is the mean of the four. Those first sites:
 // 0, 1.
 #include "sun_supersample.hlsli"
+// (local) The history cap and the blur divisor without Ray Reconstruction.
+#include "sun_long.hlsli"
 
 // The candidate body of site 0 (console C 0x27b0 .. J 0x29ec): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _164, a1 _1897, a2 _3699, a3 _1895, a4 _3698, a5 _1907, a6 _3700, a7 _64.
@@ -3036,7 +3038,7 @@ void comp_main()
                     {
                         _8545 = 0u;
                     }
-                    uint _8547 = (_568 || _8241) ? 1065353216u : 1082130432u;
+                    uint _8547 = (_568 || _8241) ? 1065353216u : LARP_SUN_HISTORY_CAP;
                     uint _9207;
                     uint _9208;
                     uint _9209;
@@ -3342,7 +3344,7 @@ void comp_main()
                     uint _9219 = asuint(_9218);
                     float _9228 = asfloat(_8545);
                     precise float _9229 = _9228 + _9228;
-                    precise float _9231 = 1.0f / ((((_9219 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_9219 & 1065353216u) : max(_9218, 1.0f));
+                    precise float _9231 = 1.0f / ((((_9219 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_9219 & 1065353216u) : max(min(_9218, LARP_SUN_BLUR_MOST), 1.0f));
                     precise float _9235 = 0.5f + _9217;
                     uint _9236 = (0.000244140625f <= asfloat(_9211)) ? _9211 : 0u;
                     uint _9239 = ((uint(countbits(_8245.x) != 0u) != 0u) ? ((0u != _949) || _8450) : _8450) ? asuint(_9229) : _8545;
@@ -7202,7 +7204,7 @@ void comp_main()
                     {
                         _20072 = 0u;
                     }
-                    uint _20074 = (_12240 || _19777) ? 1065353216u : 1082130432u;
+                    uint _20074 = (_12240 || _19777) ? 1065353216u : LARP_SUN_HISTORY_CAP;
                     uint _20730;
                     uint _20731;
                     uint _20732;
@@ -7507,7 +7509,7 @@ void comp_main()
                     uint _20741 = asuint(_20740);
                     float _20750 = asfloat(_20072);
                     precise float _20751 = _20750 + _20750;
-                    precise float _20753 = 1.0f / ((((_20741 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_20741 & 1065353216u) : max(_20740, 1.0f));
+                    precise float _20753 = 1.0f / ((((_20741 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_20741 & 1065353216u) : max(min(_20740, LARP_SUN_BLUR_MOST), 1.0f));
                     precise float _20756 = 0.5f + _20739;
                     uint _20757 = (0.000244140625f <= asfloat(_20734)) ? _20734 : 0u;
                     uint _20760 = ((uint(countbits(_19781.x) != 0u) != 0u) ? ((0u != _12658) || _19984) : _19984) ? asuint(_20751) : _20072;
