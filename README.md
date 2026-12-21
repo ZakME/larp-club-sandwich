@@ -1,3 +1,57 @@
+# larp-club-sandwich
+
+[LarpSandwich](https://git.gtahub.st/MochaMishu/LarpSandwich) with a few more layers on it. Same base, same launcher, plus the stuff from my old fork and a pile of reflection and shadow fixes.
+
+Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No release build yet, you build it yourself.
+
+## What's different
+
+**Menu**
+- F10 is a plain Dear ImGui window now. Same settings, tabs and a filter box, works with mouse, keyboard or pad.
+- F9 is a small FPS read-out, press again for the frame-time graph.
+- Style tab: six themes (Vice is the default) plus imgui's own three, and you can change every colour, the rounding, opacity and font. Save keeps it in `imgui_style.ini`.
+- Want the old menu back? `LARP_UI = legacy` in `env.ini`.
+
+**Reflections**
+- PS5 Pro preset uses the hidden Ultra+ ray-tracing detail, so people in glass have faces and fingers and cars have shadows under them.
+- Rough surfaces no longer go glossy/chrome with full-grid reflections.
+- Glass and water reflections flicker a lot less (optional line in `env.ini`).
+- `LARP_RT_LOD_RANGE` keeps detailed people and cars in reflections farther out.
+- A specular filter from [Fidelity](https://git.gtahub.st/808squigg/Fidelity) that calms shimmer on small shiny things.
+
+**Sun shadows**
+- With Ray Reconstruction off, ray-traced sun shadows keep a longer history so they don't sparkle.
+
+**From my old fork**
+- Lighting fix for flickering wet sand and similar.
+- Minimap route and zoom fix.
+- DualSense speed limiter on the triggers.
+- Test-spot toolkit: save a spot (position, camera, time, weather) and jump back to it with `tele.cmd`.
+
+**Launcher**
+- Reads `env.ini` next to it for your own switches. Copy `env.example.ini` to get started.
+
+## Building
+
+Needs Rust, the Windows SDK and MSVC build tools. From `source`:
+
+```
+set RUSTFLAGS=-C target-cpu=x86-64-v3
+cargo build --release -p larp
+```
+
+Copy `target\release\larp.exe` into `bin`, add the runtime DLLs from a LarpSandwich release, then start `LarpSandwich.cmd`.
+
+## Heads up
+
+- Reflections of see-through things (decals on glass and so on) still flicker a bit.
+- Your character's body can go missing in glass when the camera is right behind his head.
+- The imgui menu is new. If something in it acts up, switch back with `LARP_UI = legacy`.
+
+Everything below is LarpSandwich's own readme.
+
+---
+
 # LarpSandwich
 
 > **Early Beta:** Only tested on one Windows x64 NVIDIA RTX machine so far. Bug reports and feedback from other hardware setups are very welcome!
