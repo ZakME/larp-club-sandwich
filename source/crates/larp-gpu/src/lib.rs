@@ -157,6 +157,7 @@ mod rt;
 pub use host::{adapter_info, log_native_fence_wait_summary};
 pub mod sampler;
 pub mod shader_cache;
+mod live;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;

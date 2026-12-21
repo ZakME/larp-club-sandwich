@@ -151,6 +151,8 @@ float2 spvUnpackHalf2x16(uint value)
 // pixel's; at the group's decision the visibility is the mean of the four. Those first sites:
 // 0, 3.
 #include "sun_supersample.hlsli"
+// (local) The history cap and the blur divisor without Ray Reconstruction.
+#include "sun_long.hlsli"
 
 // The candidate body of site 0 (console C 0x2804 .. J 0x2a3c): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _164, a1 _1992, a2 _3729, a3 _1990, a4 _3728, a5 _2002, a6 _3730, a7 _64.
@@ -4469,7 +4471,7 @@ void comp_main()
                     uint _16303 = asuint(_16302);
                     float _16312 = asfloat(_15626);
                     precise float _16313 = _16312 + _16312;
-                    precise float _16315 = 1.0f / ((((_16303 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_16303 & 1065353216u) : max(_16302, 1.0f));
+                    precise float _16315 = 1.0f / ((((_16303 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_16303 & 1065353216u) : max(min(_16302, LARP_SUN_BLUR_MOST), 1.0f));
                     precise float _16319 = 0.5f + _16301;
                     uint _16320 = (0.000244140625f <= asfloat(_16295)) ? _16295 : 0u;
                     uint _16323 = ((uint(countbits(_15325.x) != 0u) != 0u) ? ((0u != _1027) || _15530) : _15530) ? asuint(_16313) : _15626;
@@ -10982,7 +10984,7 @@ void comp_main()
                     uint _38761 = asuint(_38760);
                     float _38770 = asfloat(_38090);
                     precise float _38771 = _38770 + _38770;
-                    precise float _38773 = 1.0f / ((((_38761 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_38761 & 1065353216u) : max(_38760, 1.0f));
+                    precise float _38773 = 1.0f / ((((_38761 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_38761 & 1065353216u) : max(min(_38760, LARP_SUN_BLUR_MOST), 1.0f));
                     precise float _38776 = 0.5f + _38759;
                     uint _38777 = (0.000244140625f <= asfloat(_38754)) ? _38754 : 0u;
                     uint _38780 = ((uint(countbits(_37798.x) != 0u) != 0u) ? ((0u != _23647) || _38002) : _38002) ? asuint(_38771) : _38090;

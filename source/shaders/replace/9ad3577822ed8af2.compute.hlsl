@@ -151,6 +151,8 @@ float2 spvUnpackHalf2x16(uint value)
 // pixel's; at the group's decision the visibility is the mean of the four. Those first sites:
 // 0, 3.
 #include "sun_supersample.hlsli"
+// (local) The history cap and the blur divisor without Ray Reconstruction.
+#include "sun_long.hlsli"
 
 // The candidate body of site 0 (console C 0x2764 .. J 0x2964): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _3662, a1 _1913, a2 _3656, a3 _1915, a4 _3657, a5 _164, a6 _1925, a7 _3658, a8 _64.
@@ -4119,7 +4121,7 @@ void comp_main()
                     {
                         _15410 = 0u;
                     }
-                    uint _15412 = (_567 || _15106) ? 1065353216u : 1082130432u;
+                    uint _15412 = (_567 || _15106) ? 1065353216u : LARP_SUN_HISTORY_CAP;
                     uint _16072;
                     uint _16073;
                     uint _16074;
@@ -4434,7 +4436,7 @@ void comp_main()
                     uint _16085 = asuint(_16084);
                     float _16094 = asfloat(_15410);
                     precise float _16095 = _16094 + _16094;
-                    precise float _16097 = 1.0f / ((((_16085 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_16085 & 1065353216u) : max(_16084, 1.0f));
+                    precise float _16097 = 1.0f / ((((_16085 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_16085 & 1065353216u) : max(min(_16084, LARP_SUN_BLUR_MOST), 1.0f));
                     precise float _16101 = 0.5f + _16083;
                     uint _16102 = (0.000244140625f <= asfloat(_16077)) ? _16077 : 0u;
                     uint _16105 = ((uint(countbits(_15110.x) != 0u) != 0u) ? ((0u != _951) || _15321) : _15321) ? asuint(_16095) : _15410;
@@ -8923,7 +8925,7 @@ void comp_main()
                     {
                         _33921 = 0u;
                     }
-                    uint _33923 = (_19122 || _33626) ? 1065353216u : 1082130432u;
+                    uint _33923 = (_19122 || _33626) ? 1065353216u : LARP_SUN_HISTORY_CAP;
                     uint _34579;
                     uint _34580;
                     uint _34581;
@@ -9228,7 +9230,7 @@ void comp_main()
                     uint _34590 = asuint(_34589);
                     float _34599 = asfloat(_33921);
                     precise float _34600 = _34599 + _34599;
-                    precise float _34602 = 1.0f / ((((_34590 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_34590 & 1065353216u) : max(_34589, 1.0f));
+                    precise float _34602 = 1.0f / ((((_34590 | 1065353216u) & 2147483647u) == 0u) ? asfloat(_34590 & 1065353216u) : max(min(_34589, LARP_SUN_BLUR_MOST), 1.0f));
                     precise float _34605 = 0.5f + _34588;
                     uint _34606 = (0.000244140625f <= asfloat(_34583)) ? _34583 : 0u;
                     uint _34609 = ((uint(countbits(_33630.x) != 0u) != 0u) ? ((0u != _19540) || _33832) : _33832) ? asuint(_34600) : _33921;

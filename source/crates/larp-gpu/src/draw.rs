@@ -777,6 +777,8 @@ pub(crate) struct State {
     bind_cache: [BindCache; 2],
 }
 
+// (local) A diagnostics build's state holds more (its counters): the bound is the release build's.
+#[cfg(not(feature = "diagnostics"))]
 const _: () = assert!(std::mem::size_of::<State>() <= 3584);
 
 #[derive(Clone, Copy)]

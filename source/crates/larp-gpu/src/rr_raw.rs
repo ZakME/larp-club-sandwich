@@ -116,7 +116,32 @@ fn value(watching: bool, takes: bool) -> u32 {
 }
 
 fn given(program: usize, watching: bool, takes: bool, per_pixel: bool) -> u32 {
-    if runs_raw(program, per_pixel) { value(watching, takes) } else { 0 }
+    if runs_raw(program, per_pixel) && !kept(program) { value(watching, takes) } else { 0 }
+}
+
+/// (local) `LARP_RR_RAW_KEEP=<hash>,<hash>`: programs of [`PROGRAMS`] that are always given 0, so they
+/// compute what the title has them compute while the others run raw. Unset: the opaque resolve at
+/// GI Ultra and full grid (4031c6c05fa7ec48, `CS_TemporalResolveOpaque_FrameStatistics`), whose raw
+/// rule mixes no earlier frame in where a pixel has a ray of its own. The title gives a rough
+/// surface a ray only some frames (the material mask's dither), and it is the blend over frames
+/// that makes that a faint reflection: without it a rough surface shows single rays at full
+/// strength, white glossy streaks on a wooden door frame and a painted band saw gone chrome at
+/// the test spot spot-7 (2026-12-20). Share of the frame's pixels brighter than 150, full grid
+/// on: 11.1% as shipped, 1.1% with this resolve kept, 1.1% with full grid off; the material mask
+/// kept instead 5.7%, the ray budget 10.4%, the two ray pre-passes 9.9%, the blur 1.7%. Water's
+/// and glass's own resolves stay raw. `none` keeps none (LarpSandwich's and Fidelity's behaviour).
+fn kept(program: usize) -> bool {
+    static KEPT: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        let raw = std::env::var("LARP_RR_RAW_KEEP").unwrap_or_else(|_| "4031c6c05fa7ec48".to_owned());
+        let named: Vec<String> = raw.split(',').map(|h| h.trim().to_ascii_lowercase()).collect();
+        let kept: Vec<bool> = PROGRAMS.iter().map(|p| named.iter().any(|n| n == p)).collect();
+        if kept.iter().any(|&k| k) {
+            let names: Vec<&str> = NAMES.iter().zip(&kept).filter(|(_, k)| **k).map(|(n, _)| *n).collect();
+            tracing::info!("Ray Reconstruction: raw reflections: kept as the title has them (LARP_RR_RAW_KEEP): {names:?}");
+        }
+        kept
+    })[program]
 }
 
 /// Whether a translation reads the word at `dword`: its rules are in it.

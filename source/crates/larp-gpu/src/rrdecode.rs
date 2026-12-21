@@ -500,6 +500,70 @@ float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, float 
     return r;
 }
 
+#ifdef RR_TOKSVIG
+// (local) Fidelity's Toksvig filter of the opaque guides (its rr/convert.hlsl `toksvig_guides`, adapted there
+// from the plane-aware Toksvig filter of larp-huang 0.60.5; GPL-3.0-or-later): where the normals of a glossy
+// surface vary from pixel to pixel (small shiny things, fine bumps), the guide normal goes toward their mean
+// and the guide roughness is broadened by their spread, so Ray Reconstruction does not take each pixel's
+// own sharp highlight for detail: that is the shimmer on dumbbells and hats. Never makes a pixel glossier.
+// The four axial taps, then the four diagonal ones.
+static const int2 TOKSVIG_AROUND[8] = {
+    int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+    int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+};
+
+void toksvig_guides(int2 p, float rz, inout float3 n, inout float roughness)
+{
+    float z = view_distance(rz);
+    float3 ray = ray_at((float2)p + 0.5);
+    float3 centre = z * ray;
+    float tolerance = max(0.025, 0.015 * z);
+    // Accumulate differences from the centre, whose weight is two.
+    float3 delta_n = 0.0;
+    float delta_r = 0.0;
+    float total = 2.0;
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+    {
+        int2 q = p + TOKSVIG_AROUND[i];
+        if (any(q < 0) || q.x >= (int)width || q.y >= (int)height)
+            continue;
+        float depth = rz_of(depth_in[q]);
+        if (!(depth > 0.0) || !(depth <= 1.0))
+            continue;
+        // Compare distance from the surface plane, not Z alone. At grazing
+        // angles adjacent road pixels can be far apart along the view.
+        float3 other = view_distance(depth) * ray_at((float2)q + 0.5);
+        float plane_weight = saturate(1.0 - abs(dot(n, other - centre)) / tolerance);
+        float4 nr = normals_in[q];
+        if (!all(isfinite(nr)) || any(nr < 0.0) || !any(nr))
+            continue;
+        float3 normal = oct24(nr);
+        float other_r = saturate(1.0 - nr.x);
+        float dr = other_r - roughness;
+        float facing = saturate((dot(n, normal) - 0.72) / 0.28);
+        // Reject sharp changes in finish, even when two materials lie flat.
+        float material = saturate((0.25 - abs(dr)) / 0.18);
+        float weight = plane_weight * facing * material * (i < 4u ? 1.0 : 0.70710678);
+        delta_n += weight * (normal - n);
+        delta_r += weight * dr;
+        total += weight;
+    }
+    float3 mean_n = n + delta_n / total;
+    float len = length(mean_n);
+    float3 axis = mean_n / max(len, 1e-4);
+    float variance = saturate((1.0 - len) / max(len, 0.25));
+    float mean_r = roughness + delta_r / total;
+    float broadened = sqrt(saturate(mean_r * mean_r + 0.15 * max(variance - 0.01, 0.0)));
+    float grazing = saturate((0.85 - abs(dot(axis, normalize(ray)))) / 0.55);
+    float amount = RR_TOKSVIG * saturate((0.65 - roughness) / 0.20)
+                 * max(0.96 * grazing, 0.85 * saturate(14.0 * variance));
+    // Never make a rough pixel glossier. Keep an unchanged normal exact.
+    if (amount > 0.0 && any(delta_n != 0.0))
+        n = normalize(lerp(n, axis, amount));
+    roughness = lerp(roughness, max(roughness, broadened), amount);
+}
+#endif
+
 [RootSignature(LARP_RR_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_rr_decode(uint3 id : SV_DispatchThreadID)
@@ -547,6 +611,11 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
         if (clear)
             alb = float3(0.5, 0.5, 0.5);
     }
+#ifdef RR_TOKSVIG
+    // (local) Opaque surfaces only, and only glossy ones (Fidelity's test).
+    [branch] if (has_depth && !layer.on && rough < 0.65)
+        toksvig_guides(int2(id.xy), rz_of(raw_depth), normal, rough);
+#endif
     float3 view_ray = ray_at(float2(id.xy) + 0.5);
     float3 ray = normalize(view_ray);
     float3 specular = environment_brdf(f0, rough * rough, dot(normal, -ray));
@@ -639,7 +708,31 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
 "#;
 
 fn source() -> String {
-    format!("#define LARP_RR_ROOT \"{ROOT}\"\n{SOURCE}")
+    let toksvig = toksvig_strength();
+    let define = if toksvig > 0.0 { format!("#define RR_TOKSVIG {toksvig:.4}\n") } else { String::new() };
+    format!("#define LARP_RR_ROOT \"{ROOT}\"\n{define}{SOURCE}")
+}
+
+/// (local, from Fidelity's `rr/convert.rs`) `LARP_RR_TOKSVIG`: the strength of the Toksvig filter of
+/// the opaque guides (`toksvig_guides` in [`SOURCE`]): unset, `on` or `true` 1, `off` or `false` 0
+/// (the filter is left out of the pass), else a number held to 0..1. One strength a process.
+fn toksvig_strength() -> f32 {
+    static STRENGTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *STRENGTH.get_or_init(|| toksvig_strength_of(&std::env::var("LARP_RR_TOKSVIG").unwrap_or_default()))
+}
+
+fn toksvig_strength_of(value: &str) -> f32 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "on" | "true" => 1.0,
+        "off" | "false" => 0.0,
+        word => match word.parse::<f32>() {
+            Ok(x) if x.is_finite() => x.clamp(0.0, 1.0),
+            _ => {
+                tracing::warn!("RR: invalid LARP_RR_TOKSVIG, using 1.0");
+                1.0
+            }
+        },
+    }
 }
 
 /// The compiled pass.
