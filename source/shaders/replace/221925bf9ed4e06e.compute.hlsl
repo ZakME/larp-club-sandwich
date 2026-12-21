@@ -801,6 +801,7 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
 
 void comp_main()
 {
+    sun_live_word = asuint(_62_m0[0u].z); // (local) sun_leaf_alpha.hlsli
     uint4 _93 = asuint(_62_m0[1u]);
     uint _98 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _103 = (_98 & 4294967264u) + WaveGetLaneIndex();
