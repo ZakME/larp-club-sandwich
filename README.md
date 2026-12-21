@@ -24,8 +24,8 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 
 **Brought over from other forks**
 - Newer fixes from [Larp More Better](https://github.com/larp-more-better/larp-more-better) (up to 0.8.1), [Fidelity](https://git.gtahub.st/808squigg/Fidelity) (up to 1.7.2) and [Vodka](https://github.com/skuza-oss/vodka) (up to 0.9.0-rc.4). [CREDITS.md](CREDITS.md) says who made what.
-- Picture: the HUD smearing with frame generation, Ray Reconstruction dropping out for a frame at a hitch, ripples in headlight shadows, distant windows flickering at night, dark speckles on the road in headlights, the brightness jump when you take out the phone, small things next to you blinking out.
-- The rest: DualSense triggers staying stiff, texture streaming when VRAM is tight, a driver crash on a shader's first use.
+- Picture fixes: the HUD smearing with frame generation, Ray Reconstruction dropping out for a frame at a hitch, ripples in headlight shadows, distant windows flickering at night, dark speckles on the road in headlights, the brightness jump when you take out the phone, small things next to you blinking out.
+- Other fixes: DualSense triggers staying stiff, texture streaming when VRAM is tight, a driver crash on a shader's first use.
 - All on by default. `env.example.ini` has switches to turn off the bigger ones.
 
 **From my old fork**
@@ -133,19 +133,32 @@ These need a diagnostics build: `cargo build --release -p larp --features diagno
 
 ### Scripts in `local-tools`
 
-My own scripts, as I use them. Each says how to call it in its first lines. The `.sh` ones have my folders written into them (`D:\larp-sw` for this build, `D:\larp-mb\test` for the measuring scripts and the results), so change those first. They want Git Bash, and Python 3 with `numpy` and `Pillow`.
+My own scripts, as I use them. Each says how to call it in its first lines. The `.sh` ones other than `spot-boot.sh` have my folders written into them (`D:\larp-sw` for this build, `D:\larp-mb\test` for the measuring scripts and the results), so change those first. They want Git Bash, and Python 3 with `numpy` and `Pillow`.
 
 | Script | What it does |
 |---|---|
 | `sw-boot.ps1` | Starts the game the way the launcher's PLAY does, without the window. `-Preset`, `-Set` and `-Ini` change settings for that start only, `-ToolEnv <file>` adds switches, `-DryRun` only prints what it would start. It uses `tooldata\` (your own copy of `data\`) and not your real saves, unless you pass `-Data user`. |
 | `tele-boot.sh` | Unattended boot straight to a test spot. Waits until the spot is ready and leaves the game running. |
+| `spot-boot.sh` | The same with your own launcher settings instead of a preset, and with the game's own camera. Won't start while a game is open. `EXE=larp-test.exe` boots another build from `bin`. |
 | `spotshots.sh` | One boot, then a screenshot and a flicker map at each spot you name. |
 | `f9run.sh` | One boot to my reflection test spot and three flicker measurements of it. |
 | `keys.ps1` | Brings the game's window to the front and plays key presses, clicks and wheel turns to it, for checking the menus. |
 | `defaults-check.ps1` | Prints what a first start of the launcher would begin with. |
 | `*.env` | Small sets of switches for `-ToolEnv`, one per thing I compared. |
-| `measure\` | `flickmap.py`, `calmflick.py`, `outliers.py`, `grainwatch.py` and `speckle.py` measure flicker and grain on the screen. `skipsheet.py`, `setsheet.py` and `swsheet.py` step through `skip.txt`, `set.txt` or `switch.txt` and make a labelled sheet of the results. `wingrab.py` grabs the game's window even with something on top of it, `shot.ps1` the whole screen. `capdiff.py` and `recdash.py` read a frame capture or a pass record. |
+| `measure\` | `winburst.py` records the game's window, `winstrip.py` lays the frames side by side and `winflick.py` measures their flicker with passing cars left out. `flickmap.py`, `calmflick.py`, `outliers.py`, `grainwatch.py` and `speckle.py` measure flicker and grain on the screen. `skipsheet.py`, `setsheet.py` and `swsheet.py` step through `skip.txt`, `set.txt` or `switch.txt` and make a labelled sheet of the results. `wingrab.py` grabs the game's window even with something on top of it, `shot.ps1` the whole screen. `capdiff.py` and `recdash.py` read a frame capture or a pass record. |
 | `lodres\` | Read-only helpers for looking through the game's executable (how the reflection detail range was found). Needs `capstone`. The executable's path is at the top of `pe.py`, and the scripts name their own folder as `D:\larp-sw\local-tools\lodres`. |
+| `rays\` | `rtlist.py` takes the ray tracing shaders out of the game's shader listing, `firstlane.py` checks them for the mistake that made glass reflections flicker. |
+
+### Chasing a flicker
+
+The short version of how the glass reflection flicker got found. In Git Bash, from this folder:
+
+1. Save a spot where you see it with `tele save <spot>`, so every try looks at the same thing.
+2. Boot to it: `local-tools/spot-boot.sh test <spot>`
+3. Record a box around it for 8 seconds: `py -3 local-tools/measure/winburst.py a.npz 8 0 180 480 560`. The box is left, top, right, bottom in the picture `wingrab.py` takes.
+4. Look at the frames first: `py -3 local-tools/measure/winstrip.py a.npz a.png 100 200 370 330` (a smaller box inside the recording). Single dots are noise. Whole blocks changing at once, about 8x4 pixels before upscaling, mean that pixels which run together on the card share something they shouldn't.
+5. Get a number: `py -3 local-tools/measure/winflick.py a.npz -`. Do the same with another build and compare. The glass at my spot went from 56 pixels in 1000 over 4 levels to 0.
+6. If it's something ray traced, make the shader listing (the first lines of `rays/rtlist.py` say how) and run `py -3 local-tools/rays/firstlane.py <folder>`. `NOT LISTED` is the mistake from the glass. New shaders after a game update need the same check.
 
 Everything below is LarpSandwich's own readme.
 

@@ -1,6 +1,6 @@
-# wingrab.py: grab(box=None) -> PIL image of the game's own window (larp.exe's largest visible top-level window) by
+# wingrab.py: grab(box=None) -> PIL image of the game's own window (the largest visible one of larp.exe or larp-*.exe) by
 # PrintWindow(PW_RENDERFULLCONTENT), so other windows on top of it do not matter. `py -3 -I wingrab.py out.png [x0 y0 x1 y1]`.
-import ctypes, sys, subprocess
+import ctypes, re, sys, subprocess
 from ctypes import wintypes as W
 from PIL import Image
 u=ctypes.windll.user32; g=ctypes.windll.gdi32
@@ -13,8 +13,9 @@ g.GetDIBits.argtypes=[W.HDC,W.HBITMAP,W.UINT,W.UINT,ctypes.c_void_p,ctypes.c_voi
 g.DeleteObject.argtypes=[W.HGDIOBJ]; g.DeleteDC.argtypes=[W.HDC]; u.ReleaseDC.argtypes=[W.HWND,W.HDC]
 _h=None
 def pids():
-    out=subprocess.run(['tasklist','/FI','IMAGENAME eq larp.exe','/FO','CSV','/NH'],capture_output=True,text=True).stdout
-    return {int(l.split(',')[1].strip('"')) for l in out.splitlines() if l.lower().startswith('"larp.exe')}
+    # larp.exe or a test build of it (larp-<name>.exe)
+    out=subprocess.run(['tasklist','/FO','CSV','/NH'],capture_output=True,text=True).stdout
+    return {int(l.split(',')[1].strip('"')) for l in out.splitlines() if re.match(r'"larp(-(?!launcher)[^"]*)?\.exe"',l.lower())}
 def hwnd():
     global _h
     if _h and u.IsWindow(_h): return _h
