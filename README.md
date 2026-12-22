@@ -14,6 +14,8 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 - Style tab: six themes (Vice is the default) plus imgui's own three, and you can change every colour, the rounding, opacity and font. Save keeps it in `imgui_style.ini`.
 - Want the old menu back? `LARP_UI = legacy` in `env.ini`.
 
+![the F10 menu](pictures/f10-menu.jpg)
+
 **Reflections**
 - PS5 Pro preset uses the hidden Ultra+ ray-tracing detail, so people in glass have faces and fingers and cars have shadows under them.
 - Rough surfaces no longer go glossy/chrome with full-grid reflections.
@@ -22,6 +24,20 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 - Leaves in reflections don't flicker between sun and shade anymore.
 - `LARP_RT_LOD_RANGE` keeps detailed people and cars in reflections farther out.
 - A specular filter from [Fidelity](https://git.gtahub.st/808squigg/Fidelity) that calms shimmer on small shiny things.
+
+Here's what some of that looks like. "Before" is the same spot with the same settings, just without the fix.
+
+A mural across the street, reflected in a shop window (it's a gif, watch the little black dashes on the left):
+
+![reflected mural, flickering before and still now](pictures/mural-flicker.gif)
+
+Three shots from a recording without the fix, a split second apart. The blue container goes rusty and straight back:
+
+![a reflected container turning rusty for a moment](pictures/container-flash.jpg)
+
+Bare wood around a door. The white blotches are reflections that shouldn't be there:
+
+![glossy blotches on wood before, plain wood now](pictures/glossy-wood.jpg)
 
 **Sun shadows**
 - With Ray Reconstruction off, ray-traced sun shadows keep a longer history so they don't sparkle.
