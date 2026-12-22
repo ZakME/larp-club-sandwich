@@ -58,6 +58,7 @@ const SOURCES: &[&str] = &[
     "gfx10/mod.rs",
     "gfx10/opcodes.rs",
     "gfx10/sp3.rs",
+    "cell_sun.rs",
     "io.rs",
     "ir.rs",
     "lib.rs",

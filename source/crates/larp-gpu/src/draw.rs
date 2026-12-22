@@ -5509,6 +5509,7 @@ impl State {
                     crate::rr_raw::is_program(&s.shader.hash)
                         || crate::rr_rays::is_program(&s.shader.hash)
                         || crate::probes::is_program(&s.shader.hash)
+                        || crate::cell_sun::is_program(&s.shader.hash)
                         || crate::rr_sun::is_program(&s.shader.hash)
                 }));
         #[cfg(not(feature = "diagnostics"))]
@@ -5897,6 +5898,12 @@ impl State {
                         && let Some(slot) = values.get_mut(dword)
                     {
                         *slot = crate::probes::budget(*slot);
+                    }
+                    // The sun on the irradiance cache's cells: the rays a cell (`crate::cell_sun`).
+                    if crate::cell_sun::is_program(hash)
+                        && let Some(slot) = values.get_mut(crate::cell_sun::DWORD)
+                    {
+                        *slot = crate::cell_sun::rays();
                     }
                     // The sun's shadow programs that trace every pixel read a word of the layer's
                     // and the frame's seed in dwords 0 and 1, which none of them reads otherwise

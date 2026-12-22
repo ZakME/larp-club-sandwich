@@ -141,6 +141,7 @@ pub mod pipeline;
 pub mod progress;
 mod primitive;
 mod probes;
+mod cell_sun;
 pub mod query;
 pub mod queue;
 mod queues;

@@ -16,6 +16,11 @@ plus the four headers they include:
 | `sun_supersample.hlsli` | Sun shadow supersampling above Low: off in LarpSandwich (`LARP_SUN_SS_EXTRA` = 0; Fidelity used 3 extra rays, which left shadows faint and blurred in play) |
 | `trace_shadow_rays.hlsli` | Shared shadow-ray tracing for local lights |
 
+Ours, not Fidelity's: `f607780aa8e502d0` and `5f13c9550dc4ab39` (`CS_IrradianceCache_ShadowTrace`, with and without the
+far structure) and their `cell_sun.hlsli`. 16 sun rays per light grid cell for the game's one, so leaves in reflections
+stop flickering. They store a share of the light, which only programs translated with `larp-shader`'s `cell_sun.rs` read
+right, so don't use these two with an older `larp.exe`.
+
 ## Building
 
 `apps/larp/build.rs` compiles every `<hash>.<stage>.hlsl` here into `target/shader-replace/`
