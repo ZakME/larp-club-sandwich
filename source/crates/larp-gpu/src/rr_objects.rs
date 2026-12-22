@@ -33,7 +33,11 @@
 //!
 //! The words are read where the trace leaves them, as beer reads them: the
 //! guide pass takes the newest of its render frame and the one before, of
-//! the reflections' resolution at its render size, else none (said once).
+//! the reflections' resolution at its render size, and each trace's once: a
+//! frame without a trace of its own has none, for the last one's words name
+//! other objects than its pixels reflect. (Fidelity 1.7.2 asks for the same
+//! render frame instead. Here the title's next frame has mostly begun when
+//! the upscaling is recorded: 22 of 2000 had words of their own number.)
 //! Only while Ray Reconstruction is watched (`crate::dlss::rr_active`).
 //!
 //! Ported from Fidelity's `rr/objects.rs` (Foxhound's RR improvements, from
@@ -73,9 +77,6 @@ const PAIR_BYTES: u64 = 16 + (MOST as u64 + 1) * (96 + 4 + 4 + 4) + HASH_BUCKETS
 pub(crate) const PAIR_WORDS: u32 = (PAIR_BYTES / 4) as u32;
 /// Words noted at most: of this frame and the ones before.
 const NOTES: usize = 4;
-/// Words noted this many render frames before the upscaling's, or more, are
-/// not read.
-const FRESH: u64 = 2;
 const GROUP: u32 = 64;
 const CARD_OBJECTS: &str = "layer: Ray Reconstruction's reflected objects";
 
@@ -385,6 +386,10 @@ fn settled(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Words noted this many render frames before the upscaling's, or more, are
+/// not read.
+const FRESH: u64 = 2;
+
 /// The host addresses of the top levels [`TRACE`] traced last, the newest
 /// first: two, for a title that builds the frames' top levels in turn in
 /// two places (a build comes before the trace of its frame).
@@ -511,14 +516,16 @@ fn pitch(words: u64, render: [u32; 2], shift: u32) -> Option<u32> {
 }
 
 /// The words an upscaling in render frame `frame` of `generation` reads, of
-/// `notes`: of its generation, noted in its frame or the [`FRESH`] - 1 before
-/// (none of a later frame); of these its own frame's, else the newest.
-fn pick(notes: &[Note], frame: u64, generation: u64) -> Option<usize> {
+/// `notes`: the newest of its generation, noted in its frame or the
+/// [`FRESH`] - 1 before (none of a later frame), where no upscaling has read
+/// them (`used`, the last one's).
+fn pick(notes: &[Note], frame: u64, generation: u64, used: u64) -> Option<usize> {
     notes
         .iter()
         .enumerate()
         .filter(|(_, n)| n.generation == generation && n.frame <= frame && frame - n.frame < FRESH)
-        .max_by_key(|(_, n)| (n.frame == frame, n.seq))
+        .max_by_key(|(_, n)| n.seq)
+        .filter(|(_, n)| n.seq > used)
         .map(|(i, _)| i)
 }
 
@@ -599,7 +606,20 @@ fn words(render: [u32; 2], frame: u64, generation: u64) -> Option<((ID3D12Resour
     let shift = reflection_shift();
     let noted = lock(&NOTED);
     let notes: Vec<Note> = noted.iter().map(|n| n.at).collect();
-    let n = &noted[pick(&notes, frame, generation)?];
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let own = pick(&notes, frame, generation, USED.load(Relaxed));
+    // How often an upscaling has a trace of its own, said once: without one the objects are at rest.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static OWN: AtomicU64 = AtomicU64::new(0);
+    if let Some(i) = own {
+        USED.store(notes[i].seq, Relaxed);
+        OWN.fetch_add(1, Relaxed);
+    }
+    if ASKED.fetch_add(1, Relaxed) + 1 == 2000 {
+        let with = OWN.load(Relaxed);
+        tracing::info!(with, "Ray Reconstruction: of 2000 upscalings, those with a reflection trace of their own (said once)");
+    }
+    let n = &noted[own?];
     let Some(pitch) = pitch(n.count, render, shift) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if first(&SAID) {
@@ -638,15 +658,17 @@ mod tests {
     }
 
     #[test]
-    fn an_upscaling_reads_the_words_of_its_frame_else_the_newest_fresh() {
+    fn an_upscaling_reads_the_newest_fresh_words_and_each_once() {
         let notes = [note(1, 9, 1), note(2, 10, 1), note(3, 11, 1)];
-        assert_eq!(pick(&notes, 10, 1), Some(1));
-        // None of its frame: the frame before's; none of a later one.
-        assert_eq!(pick(&notes[..2], 11, 1), Some(1));
-        assert_eq!(pick(&notes[2..], 10, 1), None);
+        assert_eq!(pick(&notes, 10, 1, 0), Some(1));
+        // The title's next frame has begun: the frame before's; none of a later one.
+        assert_eq!(pick(&notes[..2], 11, 1, 1), Some(1));
+        assert_eq!(pick(&notes[2..], 10, 1, 0), None);
+        // No trace since the last upscaling: none, nor an older one's.
+        assert_eq!(pick(&notes[..2], 11, 1, 2), None);
         // Stale, or of another generation: none.
-        assert_eq!(pick(&notes, 13, 1), None);
-        assert_eq!(pick(&notes, 10, 2), None);
+        assert_eq!(pick(&notes, 13, 1, 0), None);
+        assert_eq!(pick(&notes, 10, 2, 0), None);
     }
 
     #[cfg(windows)]
