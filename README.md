@@ -2,6 +2,8 @@
 
 [LarpSandwich](https://git.gtahub.st/MochaMishu/LarpSandwich) with a few more layers on it. Same base, same launcher, plus the stuff from my old fork and a pile of reflection and shadow fixes.
 
+also features an extensive toolkit for LLM-assisted automated testing of graphical issues.
+
 Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No release build yet, you build it yourself.
 
 ## What's different
