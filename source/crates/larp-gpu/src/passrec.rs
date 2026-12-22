@@ -2,8 +2,9 @@
 //! programs (`LARP_RECORD`), everything an execution reads and writes, on
 //! the card: its textures copied before and after it, its tables' constants
 //! as the title had them at the bind and at the submission and as the card
-//! reads them, and where it stands among the run's submissions. The title's
-//! clears are lines among them ([`clear`]).
+//! reads them, its tables' buffers with `LARP_RECORD_BUFFERS_KB`, and where it
+//! stands among the run's submissions. The title's clears are lines among them
+//! ([`clear`]).
 //!
 //! Two ways to keep it:
 //! - The ring: the copies go into one buffer on the card, the records of the
@@ -11,10 +12,10 @@
 //!   until a trigger fires (a flash in the presented picture,
 //!   `LARP_RECORD_FLASH=1`). Then the ring is read back and saved as
 //!   `record-<frame>-<n>/`.
-//! - The toggle (F8): every
-//!   frame's copies go straight into read-back buffers of a pool, and a
-//!   writer thread saves each once the card has run its list, into
-//!   `record-toggle-<first frame>/`.
+//! - The toggle (F8, or `record 1` and `record 0` in the live controls'
+//!   `switch.txt`): every frame's copies go straight into read-back buffers
+//!   of a pool, and a writer thread saves each once the card has run its
+//!   list, into `record-toggle-<first frame>/`.
 //!
 //! A copy goes into a buffer with the texture's placed footprint (the bytes
 //! a texture of the same format holds, row by row), as `PRB1` files hold
@@ -52,8 +53,10 @@ const GIVE_UP: u64 = 120;
 struct Watch {
     /// 8 or 16 lowercase hex digits: the program hash's first digits.
     prefix: String,
-    /// Textures too (no `:c` suffix).
+    /// Textures too (no `:c` or `:b` suffix).
     textures: bool,
+    /// Buffers too (no `:c` suffix), with `LARP_RECORD_BUFFERS_KB` set.
+    buffers: bool,
 }
 
 /// Frames the ring keeps, sized to the flash detector's 4 slots (`SLOTS`): a
@@ -81,6 +84,8 @@ struct Config {
     watch: Vec<Watch>,
     /// Executions of a watched program recorded in full per frame.
     first: u32,
+    /// The most bytes kept of each buffer view (0: buffers are not copied).
+    buffer_most: u64,
     /// Texture copies and constant ranges a frame.
     copies: u32,
     consts: u32,
@@ -112,11 +117,11 @@ fn read_config() -> Option<Config> {
         let (hash, mode) = entry.split_once(':').unwrap_or((entry, ""));
         let hash = hash.trim().trim_start_matches("0x").to_ascii_lowercase();
         let mode = mode.trim();
-        if !matches!(hash.len(), 8 | 16) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(mode, "" | "c") {
-            tracing::warn!("LARP_RECORD: {entry:?} is not 8 or 16 hex digits with an optional :c; left out");
+        if !matches!(hash.len(), 8 | 16) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || !matches!(mode, "" | "b" | "c") {
+            tracing::warn!("LARP_RECORD: {entry:?} is not 8 or 16 hex digits with an optional :b or :c; left out");
             continue;
         }
-        watch.push(Watch { prefix: hash, textures: mode != "c" });
+        watch.push(Watch { prefix: hash, textures: mode.is_empty(), buffers: mode != "c" });
     }
     if watch.is_empty() {
         tracing::warn!("LARP_RECORD: names no program, the pass recorder is off");
@@ -139,6 +144,7 @@ fn read_config() -> Option<Config> {
     let c = Config {
         watch,
         first: var("LARP_RECORD_FIRST", 4u32).max(1),
+        buffer_most: var("LARP_RECORD_BUFFERS_KB", 0u64) << 10,
         copies: var("LARP_RECORD_COPIES", 64u32),
         consts: var("LARP_RECORD_CONSTANTS", 512u32),
         ring: mb("LARP_RECORD_RING_MB", 2048),
@@ -151,7 +157,7 @@ fn read_config() -> Option<Config> {
         session_cap: var("LARP_RECORD_TOGGLE_GB", 40u64).max(1) << 30,
     };
     let watched: Vec<String> =
-        c.watch.iter().map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" })).collect();
+        c.watch.iter().map(|w| format!("{}{}", w.prefix, if w.textures { "" } else if w.buffers { ":b" } else { ":c" })).collect();
     tracing::debug!(
         "pass recorder (LARP_RECORD): watching {}; the first {} executions of each a frame in full; {} frames kept, \
          ring {} MiB, at most {} texture copies and {} constant ranges ({} bytes each) a frame; flash detector {}; \
@@ -191,21 +197,22 @@ pub fn on() -> bool {
 }
 
 /// The watched entry a stage of `p` matches first, and whether any entry it
-/// matches wants textures.
-fn watched(p: &HostPipeline) -> Option<(usize, bool)> {
+/// matches wants textures, and buffers.
+fn watched(p: &HostPipeline) -> Option<(usize, bool, bool)> {
     let c = config()?;
     let mut found = None;
-    let mut textures = false;
+    let (mut textures, mut buffers) = (false, false);
     for s in &p.stages {
         let hash = s.shader.hash.as_bytes();
         for (i, w) in c.watch.iter().enumerate() {
             if hash.len() >= w.prefix.len() && hash[..w.prefix.len()].eq_ignore_ascii_case(w.prefix.as_bytes()) {
                 found.get_or_insert(i);
                 textures |= w.textures;
+                buffers |= w.buffers;
             }
         }
     }
-    found.map(|i| (i, textures))
+    found.map(|i| (i, textures, buffers && c.buffer_most != 0))
 }
 
 // ----------------------------------------------------------------------------
@@ -316,6 +323,8 @@ struct ConstRange {
     bind: Vec<u8>,
     submit: Option<Vec<u8>>,
     card: Result<Dest, &'static str>,
+    /// A buffer view's bytes: the card's only, the title's memory is not read.
+    card_only: bool,
 }
 
 struct Exec {
@@ -577,6 +586,8 @@ pub(crate) struct Token {
     id: u64,
     record_frame: u64,
     outputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)>,
+    /// The buffer views it writes: the place, the title's range.
+    buffers: Vec<(String, crate::shadow::Found, u64, u64)>,
 }
 
 /// The texture a view shows: the title's resource and whether it is
@@ -619,7 +630,7 @@ pub(crate) fn before(
     depth: Option<(usize, bool)>,
 ) -> Option<Token> {
     let c = config()?;
-    let (entry, textures) = watched(p)?;
+    let (entry, textures, buffers) = watched(p)?;
     add(at::WATCHED, 1);
     let record_frame = crate::queue::presented() + 1;
     let full = {
@@ -655,6 +666,7 @@ pub(crate) fn before(
         consts: Vec::new(),
     };
     let mut outputs = Vec::new();
+    let mut written = Vec::new();
     if full {
         add(at::FULL, 1);
         let named = views();
@@ -667,6 +679,20 @@ pub(crate) fn before(
                 seen.push((address, size));
                 let place = format!("{} t{}+{} cbv", n.stage, n.slot, n.entry);
                 constants(list, c, &mut exec, place, address, size, &mut waited);
+            }
+        }
+        if buffers {
+            for n in &named {
+                let uav = matches!(n.view, View::Unordered(..) | View::Placed(true, ..));
+                let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&n.view) else { continue };
+                let place = format!("{} t{}+{} {}", n.stage, n.slot, n.entry, if uav { "uav-buffer" } else { "srv-buffer" });
+                let k = exec.consts.len();
+                if let Some(range) = buffer_copy(list, c, id, record_frame, k, format!("{place} in"), &shadow, address, len, &mut waited) {
+                    exec.consts.push(range);
+                }
+                if uav {
+                    written.push((place, shadow, address, len));
+                }
             }
         }
         if waited {
@@ -716,7 +742,7 @@ pub(crate) fn before(
     exec.pos = execs.len() as u32;
     execs.push(exec);
     drop(pending);
-    Some(Token { list: list_id, id, record_frame, outputs })
+    Some(Token { list: list_id, id, record_frame, outputs, buffers: written })
 }
 
 /// The title's clear of `resource` on `list` (`what`: its value and
@@ -754,6 +780,26 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
 pub(crate) fn after(list: &HostList, token: Option<Token>) {
     let Some(token) = token else { return };
     let Some(c) = config() else { return };
+    if !token.buffers.is_empty() {
+        let from = lock(&PENDING)
+            .as_ref()
+            .and_then(|p| p.get(&token.list))
+            .and_then(|v| v.iter().rev().find(|e| e.id == token.id))
+            .map_or(0, |e| e.consts.len());
+        let mut waited = false;
+        let mut ranges = Vec::new();
+        for (place, shadow, address, len) in &token.buffers {
+            let k = from + ranges.len();
+            ranges.extend(buffer_copy(list, c, token.id, token.record_frame, k, format!("{place} out"), shadow, *address, *len, &mut waited));
+        }
+        if waited {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
+        let mut pending = lock(&PENDING);
+        if let Some(e) = pending.as_mut().and_then(|p| p.get_mut(&token.list)).and_then(|v| v.iter_mut().rev().find(|e| e.id == token.id)) {
+            e.consts.extend(ranges);
+        }
+    }
     if token.outputs.is_empty() {
         return;
     }
@@ -998,17 +1044,61 @@ fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, addres
         Ok(_) => add(at::CARD, 1),
         Err(_) => add(at::CARD_NONE, 1),
     }
-    exec.consts.push(ConstRange { place, address, size: kept, view: size, bind, submit: None, card });
+    exec.consts.push(ConstRange { place, address, size: kept, view: size, bind, submit: None, card, card_only: false });
+}
+
+/// A buffer view's first `buffer_most` bytes as the card has them, copied on
+/// the list behind a wait for everything before it. Kept with execution
+/// `id`'s constants, as its range `k`.
+#[allow(clippy::too_many_arguments)]
+fn buffer_copy(
+    list: &HostList,
+    c: &Config,
+    id: u64,
+    record_frame: u64,
+    k: usize,
+    place: String,
+    shadow: &crate::shadow::Found,
+    address: u64,
+    len: u64,
+    waited: &mut bool,
+) -> Option<ConstRange> {
+    with_alloc(|a| frame_turn(a, record_frame));
+    let kept = len.min(c.buffer_most).min(shadow.left(address));
+    let view = u32::try_from(len).unwrap_or(u32::MAX);
+    let size = u32::try_from(kept).ok().filter(|n| *n != 0)?;
+    let card = shadow.offset_in(address).ok_or("not in the buffer's copy").and_then(|offset| {
+        let (into, at, dest) = with_alloc(|a| alloc(a, kept, record_frame, format!("e{id}-c{k}-card.bin"), None))?;
+        if !*waited {
+            crate::barriers::wait(list, crate::barriers::Wait::Dump);
+            *waited = true;
+        }
+        // SAFETY: an open list; both buffers are live and the ranges inside
+        // them (cut to the copy above; the destination is the copy's own).
+        unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, kept) };
+        Ok(dest)
+    });
+    Some(ConstRange { place, address, size, view, bind: Vec::new(), submit: None, card, card_only: true })
 }
 
 fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32, waited: &mut bool) -> Result<Dest, &'static str> {
     if len == 0 {
         return Err("no bytes");
     }
-    let shadow = crate::heapfeed::holding(address, u64::from(len)).ok_or("not in the fed heap")?;
-    let offset = shadow.offset_in(address).ok_or("not in the fed heap's card buffer")?;
+    // The fed heap's copy, or the copy of the buffer the constants lie in
+    // (ones a pass writes on the card).
+    let fed = crate::heapfeed::holding(address, u64::from(len));
+    let other;
+    let shadow = match &fed {
+        Some(fed) => fed,
+        None => {
+            other = crate::shadow::found(address, u64::from(len)).ok_or("in no copy")?;
+            &*other
+        }
+    };
+    let offset = shadow.offset_in(address).ok_or("not in the copy's card buffer")?;
     if shadow.left(address) < u64::from(len) {
-        return Err("past the fed heap's card buffer");
+        return Err("past the copy's card buffer");
     }
     let tail = format!("e{}-c{k}-card.bin", exec.id);
     let (into, at, dest) = with_alloc(|a| alloc(a, u64::from(len), exec.record_frame, tail, None))?;
@@ -1053,7 +1143,7 @@ pub(crate) fn submitted(list: &HostList) {
         e.submission = ordinal;
         e.in_submission = in_submission;
         e.frame = frame;
-        for k in &mut e.consts {
+        for k in e.consts.iter_mut().filter(|k| !k.card_only) {
             let mut now = vec![0u8; k.size as usize];
             k.submit = crate::host::read_title(k.address as *const u8, &mut now).then_some(now);
         }
@@ -1135,6 +1225,17 @@ pub(crate) fn present_begins() {
 static TOGGLE_ASKED: AtomicBool = AtomicBool::new(false);
 /// Continuous recording is on.
 static TOGGLE: AtomicBool = AtomicBool::new(false);
+/// What `record` in the live controls' `switch.txt` said at the last present.
+static LIVE_SAID: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Whether the `record` line of `switch.txt` asks to start or stop now. Only
+/// a change of the line does: a `record 1` left there would otherwise start
+/// again, at the next frame, what F8 or the size limit stopped, and fill the
+/// disk.
+fn live_asks(last: &mut Option<bool>, says: Option<i64>, on: bool) -> bool {
+    let says = says.map(|n| n != 0);
+    std::mem::replace(last, says) != says && says.is_some_and(|start| start != on)
+}
 
 /// The recorder's key was pressed (`larp_hle`'s input, F8): start or
 /// stop continuous recording.
@@ -1179,9 +1280,11 @@ pub(crate) fn presented(frame: u64) {
             add(at::PENDING_LOST, lost);
         }
     }
-    if TOGGLE_ASKED.swap(false, Relaxed) {
+    // `record 1` / `record 0` in the live controls' `switch.txt` do the same.
+    let live = live_asks(&mut lock(&LIVE_SAID), crate::live::switch("record"), TOGGLE.load(Relaxed));
+    if TOGGLE_ASKED.swap(false, Relaxed) || live {
         if TOGGLE.load(Relaxed) {
-            toggle_off(frame, "F8");
+            toggle_off(frame, if live { "switch.txt" } else { "F8" });
         } else {
             toggle_on(c, frame);
         }
@@ -1587,7 +1690,7 @@ fn index_text(frames: &[Frame], kind: &str, why: &str, valid: Option<&dyn Fn(u64
             config().map_or(String::new(), |c| c
                 .watch
                 .iter()
-                .map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" }))
+                .map(|w| format!("{}{}", w.prefix, if w.textures { "" } else if w.buffers { ":b" } else { ":c" }))
                 .collect::<Vec<_>>()
                 .join(" "))
         );
@@ -2078,4 +2181,24 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_asks;
+
+    /// A `record 1` left in `switch.txt` starts one recording. Once F8 or the
+    /// size limit stops it, it stays stopped until the line changes.
+    #[test]
+    fn a_record_line_left_in_the_file_starts_once() {
+        let mut last = None;
+        assert!(!live_asks(&mut last, None, false));
+        assert!(live_asks(&mut last, Some(1), false), "starts");
+        assert!(!live_asks(&mut last, Some(1), true));
+        assert!(!live_asks(&mut last, Some(1), false), "stopped by the limit, not started again");
+        assert!(!live_asks(&mut last, Some(0), false));
+        assert!(live_asks(&mut last, Some(1), false), "asked anew");
+        assert!(!live_asks(&mut last, None, true), "the line taken out: goes on");
+        assert!(live_asks(&mut last, Some(0), true), "stops");
+    }
 }
