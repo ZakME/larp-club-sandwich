@@ -1,3 +1,5 @@
 @echo off
-rem Starts the LarpSandwich launcher window from its script (no stub exe needed).
-start "" powershell -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File "%~dp0launcher\LarpSandwich-Launcher.ps1"
+rem Starts the launcher, LarpClubSandwich.exe (this file is here for old shortcuts).
+if exist "%~dp0LarpClubSandwich.exe" (start "" "%~dp0LarpClubSandwich.exe" & exit /b)
+echo LarpClubSandwich.exe is not here yet. Run build-stable.ps1, it builds the launcher and the game's program.
+pause

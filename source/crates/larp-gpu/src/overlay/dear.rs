@@ -9,7 +9,6 @@
 //! the present, with the painted panels ([`record`]).
 
 mod render;
-mod style;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -20,6 +19,8 @@ use std::time::Instant;
 use imgui::{Condition, Key, MouseButton, WindowFlags};
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+use larp_look as style;
 
 /// Whether this interface is the one in use: `LARP_UI` unset or `imgui`; `legacy` (or `0`, `off`)
 /// gives the painted menu and panels.
@@ -313,10 +314,7 @@ impl Dear {
             return true;
         }
         let (font, px) = key;
-        let file = style::FONTS[font].2;
-        let bytes = (!file.is_empty())
-            .then(|| std::fs::read(PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts").join(file)).ok())
-            .flatten();
+        let bytes = style::Look::font_file(font);
         let fonts = self.ctx.fonts();
         fonts.clear();
         match &bytes {

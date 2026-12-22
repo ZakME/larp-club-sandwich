@@ -23,6 +23,7 @@ larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-recomp = { path = "crates/larp-recomp" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-look = { path = "crates/larp-look" }
 larp-ui = { path = "crates/larp-ui" }
 larp-ui-d3d12 = { path = "crates/larp-ui-d3d12" }
 larp-ingame-ui = { path = "crates/larp-ingame-ui" }

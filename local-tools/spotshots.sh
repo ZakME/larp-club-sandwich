@@ -1,11 +1,10 @@
 #!/bin/bash
-# spotshots.sh <name> <env file or -> <launcher keys> <spot>...: one boot of the LarpSandwich build (its PS5 Pro
-# preset), then each spot in turn by `goaim` (no camera hold): settle, a screenshot and a flicker map
+# spotshots.sh <name> <env file or -> <settings k=v,k=v> <spot>...: one boot of the build, then
+# each spot in turn by `goaim` (no camera hold): settle, a screenshot and a flicker map
 # (D:\larp-mb\test\results\sw\<name>-<spot>-shot.png / -flick.png). Closes the game. Nothing is deleted.
 name=$1; envf=$2; keys=$3; shift 3; root=/d/larp-sw; out=/d/larp-mb/test/results/sw; mkdir -p $out
-[ "$envf" = "-" ] && envf=""
 first=$1
-LARP_X=1 $root/local-tools/tele-boot.sh "$name" "" "PS5 Pro" "$envf" "$keys" || { echo "boot failed"; exit 1; }
+LARP_X=1 $root/local-tools/tele-boot.sh "$name" "" "$envf" "$keys" || { echo "boot failed"; exit 1; }
 # Not before the play is up: a spot taken while the save is still loading drops the player from the sky.
 t0=$(date +%s); while ! grep -a -q "dbg tele: the play is up" $root/logs/$name.log 2>/dev/null; do [ $(( $(date +%s) - t0 )) -gt 600 ] && { echo "the play never came up"; exit 1; }; sleep 2; done
 sleep 6

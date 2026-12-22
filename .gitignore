@@ -18,8 +18,8 @@ BUILD.txt
 # Rust build outputs & PGO profiles
 source/target/
 source/pgo-data/
-launcher/stub/target/
 LarpSandwich.exe
+LarpClubSandwich.exe
 *.profraw
 *.profdata
 

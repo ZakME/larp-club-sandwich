@@ -480,6 +480,7 @@ dependencies = [
  "larp-core",
  "larp-formats",
  "larp-ingame-ui",
+ "larp-look",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
@@ -522,6 +523,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-launcher"
+version = "0.1.0"
+dependencies = [
+ "imgui",
+ "larp-look",
+ "windows",
+]
+
+[[package]]
 name = "larp-loader"
 version = "0.1.0"
 dependencies = [
@@ -534,6 +544,14 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-look"
+version = "0.1.0"
+dependencies = [
+ "imgui",
+ "tracing",
 ]
 
 [[package]]

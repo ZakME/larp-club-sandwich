@@ -1,6 +1,6 @@
 # larp-club-sandwich
 
-[LarpSandwich](https://git.gtahub.st/MochaMishu/LarpSandwich) with a few more layers on it. Same base, same launcher, plus the stuff from my old fork and a pile of reflection and shadow fixes.
+[LarpSandwich](https://git.gtahub.st/MochaMishu/LarpSandwich) with a few more layers on it. Same base, new launcher and menu, plus the stuff from my old fork and a pile of reflection and shadow fixes.
 
 also features an extensive toolkit for LLM-assisted automated testing of graphical issues.
 
@@ -17,7 +17,7 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 ![the F10 menu](pictures/f10-menu.jpg)
 
 **Reflections**
-- PS5 Pro preset uses the hidden Ultra+ ray-tracing detail, so people in glass have faces and fingers and cars have shadows under them.
+- Uses the hidden Ultra+ ray-tracing detail by default, so people in glass have faces and fingers and cars have shadows under them.
 - Rough surfaces no longer go glossy/chrome with full-grid reflections.
 - Glass reflections don't flicker in blocks anymore, and glass and water stay crisp.
 - Things in reflections don't flash another colour for a frame (containers going rusty) or go dark for a moment every few seconds.
@@ -55,7 +55,15 @@ Bare wood around a door. The white blotches are reflections that shouldn't be th
 - Test-spot toolkit: save a spot (position, camera, time, weather) and jump back to it with `tele.cmd`. More under [Testing tools](#testing-tools).
 
 **Launcher**
-- Reads `env.ini` next to it for your own switches. Copy `env.example.ini` to get started.
+
+![the launcher](pictures/launcher.png)
+
+- New one, `LarpClubSandwich.exe`. Pick a resolution, hit play. That's the whole thing.
+- No presets or pages of settings. The game starts with the settings I play with, turned down a bit if your card isn't RTX or is short on VRAM.
+- Want something different? Change it in F10 while playing and it sticks. The launcher tells you how many you changed and can put them all back.
+- First start keeps your old settings as `settings.before-launcher.ini`.
+- Matches the F10 theme you picked.
+- Still reads `env.ini` next to it for your own switches. Copy `env.example.ini` to get started.
 
 ## Building
 
@@ -63,10 +71,10 @@ Needs Rust, the Windows SDK and MSVC build tools. From `source`:
 
 ```
 set RUSTFLAGS=-C target-cpu=x86-64-v3
-cargo build --release -p larp
+cargo build --release -p larp -p larp-launcher
 ```
 
-Copy `target\release\larp.exe` into `bin`, add the runtime DLLs from a LarpSandwich release, then start `LarpSandwich.cmd`.
+Copy `target\release\larp.exe` into `bin` and `target\release\LarpClubSandwich.exe` next to `bin` (or run `build-stable.ps1`, it does all of that), add the runtime DLLs from a LarpSandwich release, then start `LarpClubSandwich.exe`. It asks for your game folder the first time.
 
 ## Heads up
 
@@ -153,18 +161,17 @@ These need a diagnostics build: `cargo build --release -p larp --features diagno
 
 ### Scripts in `local-tools`
 
-My own scripts, as I use them. Each says how to call it in its first lines. The `.sh` ones other than `spot-boot.sh` have my folders written into them (`D:\larp-sw` for this build, `D:\larp-mb\test` for the measuring scripts and the results), so change those first. They want Git Bash, and Python 3 with `numpy` and `Pillow`.
+My own scripts, as I use them. Each says how to call it in its first lines. The `.sh` ones other than `boot.sh` and `spot-boot.sh` have my folders written into them (`D:\larp-sw` for this build, `D:\larp-mb\test` for the measuring scripts and the results), so change those first. They want Git Bash, and Python 3 with `numpy` and `Pillow`.
 
 | Script | What it does |
 |---|---|
-| `sw-boot.ps1` | Starts the game the way the launcher's PLAY does, without the window. `-Preset`, `-Set` and `-Ini` change settings for that start only, `-ToolEnv <file>` adds switches, `-DryRun` only prints what it would start. It uses `tooldata\` (your own copy of `data\`) and not your real saves, unless you pass `-Data user`. |
+| `boot.sh` | Starts the game the way the launcher does, without the window. You can give it a file with extra switches and settings for that start only (`bvh_quality=high`), `DRY=1` only prints what it would start. It uses `tooldata\` with a copy of your settings and not your real saves, unless you say `DATA=user`. |
 | `tele-boot.sh` | Unattended boot straight to a test spot. Waits until the spot is ready and leaves the game running. |
-| `spot-boot.sh` | The same with your own launcher settings instead of a preset, and with the game's own camera. Won't start while a game is open. `EXE=larp-test.exe` boots another build from `bin`. |
+| `spot-boot.sh` | The same with the game's own camera, so things that build up over frames look like they do in play. Won't start while a game is open. `EXE=larp-test.exe` boots another build from `bin`. |
 | `spotshots.sh` | One boot, then a screenshot and a flicker map at each spot you name. |
 | `f9run.sh` | One boot to my reflection test spot and three flicker measurements of it. |
 | `keys.ps1` | Brings the game's window to the front and plays key presses, clicks and wheel turns to it, for checking the menus. |
-| `defaults-check.ps1` | Prints what a first start of the launcher would begin with. |
-| `*.env` | Small sets of switches for `-ToolEnv`, one per thing I compared. |
+| `*.env` | Small sets of switches to hand to the boot scripts, one per thing I compared. |
 | `measure\` | `winburst.py` records the game's window, `winstrip.py` lays the frames side by side and `winflick.py` measures their flicker with passing cars left out. `winflips.py` finds the rare ones in a long recording: something that changes for a moment and goes back. `flickmap.py`, `calmflick.py`, `outliers.py`, `grainwatch.py` and `speckle.py` measure flicker and grain on the screen. `skipsheet.py`, `setsheet.py` and `swsheet.py` step through `skip.txt`, `set.txt` or `switch.txt` and make a labelled sheet of the results. `wingrab.py` grabs the game's window even with something on top of it, `shot.ps1` the whole screen. `capdiff.py`, `recdash.py` and `recbuf.py` read a frame capture or a pass record. |
 | `lodres\` | Read-only helpers for looking through the game's executable (how the reflection detail range was found). Needs `capstone`. The executable's path is at the top of `pe.py`, and the scripts name their own folder as `D:\larp-sw\local-tools\lodres`. |
 | `rays\` | `rtlist.py` takes the ray tracing shaders out of the game's shader listing, `firstlane.py` checks them for the mistake that made glass reflections flicker. |
@@ -184,7 +191,7 @@ If it only happens now and then, the steps above miss it, because step 5 average
 
 To be sure of a cause, put it behind a switch (`live::switch` in the code) and flip it in `switch.txt` while the game runs. Same boot, same light, a minute each way, two or three rounds.
 
-Everything below is LarpSandwich's own readme.
+Everything below is LarpSandwich's own readme. Its launcher, presets and mods tab aren't in this build anymore (mods still load from the `mods` folders), the rest still counts.
 
 ---
 
@@ -237,7 +244,7 @@ Steps:
 ## Upgrading from an older install or LMB v0.6.x / v0.7.0
 
 - Extract into a fresh folder and copy over your `data\` saves and `game-dir.txt`.
-- First launch compiles shaders into `%LOCALAPPDATA%\larp\cache-v06\` automatically. You can also run **PERFORMANCE → Precompile Shader Cache** in the launcher before playing.
+- First launch compiles shaders into the `cache` folder automatically. If you had the old launcher, the shaders it built are used from where they are.
 - Replacement `.dxil` shaders live in `bin\shader-replace\` (`shader_replace = auto`); all other shaders are translated natively.
 
 ---
@@ -293,7 +300,7 @@ Both custom shaders (`RealCam_Bodycam.fx` and `ViceCityEvolved.fx`) and their pr
 
 1. Download and run the official **ReShade** installer from https://reshade.me, choose **DirectX 12**, and point it at `bin\larp.exe`.
 2. Copy `reshade-presets\Shaders\*.fx` into `bin\reshade-shaders\Shaders\` and copy `RealCam.ini` / `ViceCityEvolved.ini` into `bin\`.
-3. Launch via `LarpSandwich.exe`, press **Home** in-game to open ReShade, and select either **`RealCam.ini`** or **`ViceCityEvolved.ini`**.
+3. Launch via `LarpClubSandwich.exe`, press **Home** in-game to open ReShade, and select either **`RealCam.ini`** or **`ViceCityEvolved.ini`**.
 
 ---
 
@@ -310,7 +317,7 @@ Both custom shaders (`RealCam_Bodycam.fx` and `ViceCityEvolved.fx`) and their pr
 
 ## License and credits
 
-LarpSandwich is licensed under **GPL-3.0-or-later**. Third-party runtime libraries retain their upstream notices (see [`THIRD-PARTY.txt`](source/packaging/frontier-launcher/THIRD-PARTY.txt)). Each binary release is published alongside equivalent access to the complete corresponding source for that build—including engine sources ([`source/`](source/)), shader replacements, and launcher sources ([`launcher/`](launcher/)). See [`LICENSE.txt`](LICENSE.txt) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
+LarpSandwich is licensed under **GPL-3.0-or-later**. Third-party runtime libraries retain their upstream notices (see [`THIRD-PARTY.txt`](source/packaging/frontier-launcher/THIRD-PARTY.txt)). Each binary release is published alongside equivalent access to the complete corresponding source for that build—including engine sources ([`source/`](source/)), shader replacements, and launcher sources ([`source/apps/launcher/`](source/apps/launcher/)). See [`LICENSE.txt`](LICENSE.txt) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **larp-frontier**, by CuddlyBlanket and contributors (`GPL-3.0-or-later`), provides the original Xbox Series (GDK) translation runtime, HLE layer, D3D12 translator, and native shader compiler. [`larp-frontier`](https://git.gtahub.st/cuddlyblanket/larp-frontier).
 - **Larp More Better (LMB `0.7.0-experimental`, commit `e6c0b959`)** provides the direct source base for this build, including native `insertq` SSE2 thunks, background VRAM trimming (`LARP_VRAM_TRIM`), `E_OUTOFMEMORY` emergency reclaim and retry (`LARP_COMMIT_GIVE_BACK`), `ownedslab` / `placedrt` memory sharing, the DLSS reactive/transparency mask combiner, native DLSS 5 Neural Rendering (`LARP_DLSS_NR`), pause-menu settings & exit, achievements, AVX2+FMA convolution DSP, and `shader_tune_table.json`. [`larp-more-better`](https://github.com/larp-more-better/larp-more-better).
@@ -328,4 +335,4 @@ LarpSandwich is licensed under **GPL-3.0-or-later**. Third-party runtime librari
 - **KetcappDev** made the Larp Universal Rain Fix, built in as "Dynamic Weather / Rain Fix".
 - **LarpCity (`larpcity/larp`)** provided the spatial audio fallback to stereo (#3179, #3794) and the volumetric fog table-word fix (#6436).
 
-See [`CREDITS.md`](CREDITS.md) for third-party library notices and step-by-step instructions to build `larp.exe` and `LarpSandwich.exe` from source.
+See [`CREDITS.md`](CREDITS.md) for third-party library notices and step-by-step instructions to build `larp.exe` and `LarpClubSandwich.exe` from source.

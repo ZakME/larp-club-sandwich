@@ -1,0 +1,15 @@
+[package]
+name = "larp-look"
+description = "The look of the Dear ImGui windows (the F10 menu, the launcher) and the file it is kept in."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+imgui = "0.12"
+tracing.workspace = true
+
+[lints]
+workspace = true

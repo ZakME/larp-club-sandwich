@@ -1,5 +1,6 @@
 //! (local) The look of the Dear ImGui interface, the player's to change: every colour, the rounding,
-//! the opacity and the font, kept in a text file beside the settings (`imgui_style.ini`).
+//! the opacity and the font, kept in a text file beside the settings (`imgui_style.ini`). Shared by the
+//! menu in the game (`larp-gpu`'s `overlay::dear`) and the launcher (`apps/launcher`).
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +8,7 @@ use imgui::{StyleColor, Ui};
 
 /// The looks on offer, each a start for the player's own: this interface's six and Dear ImGui's three.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Base {
+pub enum Base {
     Vice,
     Ember,
     Nord,
@@ -189,7 +190,7 @@ impl Base {
 }
 
 /// The fonts offered: Dear ImGui's own bitmap font and a few of Windows'.
-pub(super) const FONTS: [(&str, &str, &str); 6] = [
+pub const FONTS: [(&str, &str, &str); 6] = [
     ("proggy", "ProggyClean", ""),
     ("segoe", "Segoe UI", "segoeui.ttf"),
     ("consolas", "Consolas", "consola.ttf"),
@@ -199,20 +200,20 @@ pub(super) const FONTS: [(&str, &str, &str); 6] = [
 ];
 
 #[derive(Clone, PartialEq, Debug)]
-pub(super) struct Look {
-    pub(super) base: Base,
-    pub(super) colors: Vec<[f32; 4]>,
-    pub(super) alpha: f32,
-    pub(super) window_rounding: f32,
-    pub(super) frame_rounding: f32,
-    pub(super) grab_rounding: f32,
-    pub(super) tab_rounding: f32,
-    pub(super) scrollbar_rounding: f32,
-    pub(super) window_border: bool,
-    pub(super) frame_border: bool,
+pub struct Look {
+    pub base: Base,
+    pub colors: Vec<[f32; 4]>,
+    pub alpha: f32,
+    pub window_rounding: f32,
+    pub frame_rounding: f32,
+    pub grab_rounding: f32,
+    pub tab_rounding: f32,
+    pub scrollbar_rounding: f32,
+    pub window_border: bool,
+    pub frame_border: bool,
     /// An index into [`FONTS`], and the size in pixels at a 1080-line picture (0: by the font).
-    pub(super) font: usize,
-    pub(super) font_px: f32,
+    pub font: usize,
+    pub font_px: f32,
 }
 
 impl Default for Look {
@@ -223,15 +224,27 @@ impl Default for Look {
 }
 
 impl Look {
+    /// The font's file as Windows has it, none for Dear ImGui's own bitmap font (or when it is not there).
+    pub fn font_file(font: usize) -> Option<Vec<u8>> {
+        let file = FONTS.get(font)?.2;
+        if file.is_empty() { None } else { Self::font_named(file) }
+    }
+
+    /// A font file of Windows.
+    pub fn font_named(file: &str) -> Option<Vec<u8>> {
+        let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        std::fs::read(PathBuf::from(windows).join("Fonts").join(file)).ok()
+    }
+
     /// What decides the font atlas: the font and its size in pixels for a picture `height` lines high.
-    pub(super) fn font_key(&self, height: u32) -> (usize, u32) {
+    pub fn font_key(&self, height: u32) -> (usize, u32) {
         let scale = (height as f32 / 1080.0).max(0.5);
         // The bitmap font only at whole multiples of its 13 pixels' share of the picture.
         let px = if self.font == 0 { (self.font_px * scale / 13.0).round().max(1.0) * 13.0 } else { (self.font_px * scale).round().max(8.0) };
         (self.font.min(FONTS.len() - 1), px as u32)
     }
 
-    pub(super) fn apply(&self, style: &mut imgui::Style) {
+    pub fn apply(&self, style: &mut imgui::Style) {
         for (i, c) in self.colors.iter().enumerate().take(style.colors.len()) {
             style.colors[i] = *c;
         }
@@ -390,8 +403,8 @@ fn tint(look: &mut Look, accent: [f32; 3]) {
 }
 
 /// The look with its file and what the editor holds between frames.
-pub(super) struct Kept {
-    pub(super) look: Look,
+pub struct Kept {
+    pub look: Look,
     saved: Look,
     file: Option<PathBuf>,
     filter: String,
@@ -400,7 +413,7 @@ pub(super) struct Kept {
 }
 
 impl Kept {
-    pub(super) fn load(file: Option<&Path>) -> Kept {
+    pub fn load(file: Option<&Path>) -> Kept {
         let look = file.and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(Look::default, |t| Look::parse(&t));
         Kept { saved: look.clone(), look, file: file.map(Path::to_owned), filter: String::new(), accent: [0.26, 0.59, 0.98], note: None }
     }
@@ -425,7 +438,7 @@ impl Kept {
     }
 
     /// The Style tab: Dear ImGui's own style editor cut to what this interface shows, with a file.
-    pub(super) fn editor(&mut self, ui: &Ui) {
+    pub fn editor(&mut self, ui: &Ui) {
         let look = &mut self.look;
         let width = ui.content_region_avail()[0];
         ui.text_disabled("Theme");

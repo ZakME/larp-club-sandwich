@@ -1,13 +1,13 @@
 #!/bin/bash
-# tele-boot.sh <log name> [spot] [preset="PS5 Pro"] [extra env file] [launcher keys k=v,k=v]: unattended boot of the
-# LarpSandwich build in D:\larp-sw straight to a saved test spot (LARP_AUTO_START presses A until the world runs).
+# tele-boot.sh <log name> [spot] [extra env file or -] [settings k=v,k=v]: unattended boot of the build in D:\larp-sw
+# straight to a saved test spot (LARP_AUTO_START presses A until the world runs).
 # Waits for "ready <spot>" in dbg-tele.status. Leaves the game running: taskkill //IM ${EXE:-larp.exe} //F
-name=$1; spot=$2; preset=${3:-PS5 Pro}; extra=$4; keys=$5; root=/d/larp-sw; env=$root/local-tools/run-$name.env
-{ echo "LARP_AUTO_START = 1"; echo "LARP_DBG_TELE = 1"; [ -n "$spot" ] && echo "LARP_DBG_TELE_ON_LOAD = $spot"; [ -n "$extra" ] && cat "$extra"; } > "$env"
+name=$1; spot=$2; extra=${3:--}; keys=$4; root=/d/larp-sw; env=$root/local-tools/run-$name.env
+{ echo "LARP_AUTO_START = 1"; echo "LARP_DBG_TELE = 1"; [ -n "$spot" ] && echo "LARP_DBG_TELE_ON_LOAD = $spot"; [ "$extra" != "-" ] && cat "$extra"; } > "$env"
 : > "$root/dbg-tele.status"; : > "$root/dbg-tele.ctl"
 # An earlier run's log of the same name would answer the waits below at once.
 mkdir -p "$root/logs"; : > "$root/logs/$name.log"
-powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w $root/local-tools/sw-boot.ps1)" -Preset "$preset" -Set "$keys" -Ini "${INI:-}" -LogName "$name" -ToolEnv "$(cygpath -w "$env")" -Exe "${EXE:-larp.exe}" > "$root/local-tools/run-$name.out" 2>&1 < /dev/null &
+bash "$root/local-tools/boot.sh" "$name" "$env" "$keys" > "$root/local-tools/run-$name.out" 2>&1 < /dev/null &
 t0=$(date +%s); log="$root/logs/$name.log"
 while [ $(( $(date +%s) - t0 )) -lt ${WAIT:-1500} ]; do
   if [ -n "$spot" ]; then

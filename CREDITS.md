@@ -60,17 +60,12 @@ See [`LICENSE.txt`](LICENSE.txt) and [`source/packaging/frontier-launcher/THIRD-
 Set-Location .\source
 $env:DXC = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
-cargo build --release -p larp
+cargo build --release -p larp -p larp-launcher
 Copy-Item -Force .\target\release\larp.exe ..\bin\larp.exe
+Copy-Item -Force .\target\release\LarpClubSandwich.exe ..\LarpClubSandwich.exe
 Copy-Item -Force .\packaging\shader_tune_table.json ..\bin\shader_tune_table.json
 ```
 
+`build-stable.ps1` does the same. The launcher's source is in [`source/apps/launcher/`](source/apps/launcher/).
+
 > **Note:** For public GitHub Releases shared across different PCs, compile with `-C target-cpu=x86-64-v3` rather than `-C target-cpu=native` so the binary runs cleanly on both Intel and AMD CPUs.
-
-### Launcher Stub (`LarpSandwich.exe`)
-
-```powershell
-Set-Location .\launcher\stub
-cargo build --release
-Copy-Item -Force .\target\release\LarpSandwich.exe ..\..\LarpSandwich.exe
-```
