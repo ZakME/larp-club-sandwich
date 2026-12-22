@@ -140,6 +140,7 @@ mod outputrate;
 pub mod pipeline;
 pub mod progress;
 mod primitive;
+mod probes;
 pub mod query;
 pub mod queue;
 mod queues;

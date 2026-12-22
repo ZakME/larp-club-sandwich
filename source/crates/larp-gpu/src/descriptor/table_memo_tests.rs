@@ -633,6 +633,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
             half_dwords: vec![],
             slot_bits: vec![],
             every_slot: false,
+            ended_bits: vec![],
             #[cfg(feature = "diagnostics")]
             constant_reads: vec![],
         }],
@@ -1141,6 +1142,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
             half_dwords: vec![],
             slot_bits: vec![],
             every_slot: false,
+            ended_bits: vec![],
             #[cfg(feature = "diagnostics")]
             constant_reads: vec![],
         }],

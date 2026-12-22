@@ -16,6 +16,7 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 - PS5 Pro preset uses the hidden Ultra+ ray-tracing detail, so people in glass have faces and fingers and cars have shadows under them.
 - Rough surfaces no longer go glossy/chrome with full-grid reflections.
 - Glass reflections don't flicker in blocks anymore, and glass and water stay crisp.
+- Things in reflections don't flash another colour for a frame (containers going rusty) or go dark for a moment every few seconds.
 - `LARP_RT_LOD_RANGE` keeps detailed people and cars in reflections farther out.
 - A specular filter from [Fidelity](https://git.gtahub.st/808squigg/Fidelity) that calms shimmer on small shiny things.
 
@@ -66,7 +67,7 @@ Set `LARP_LIVE_DIR = D:/some/folder`. The game then reads a few text files in th
 | `dump` | Make this file (any content) and the game writes `drawn.txt`: every pipeline it ran in the next half second, with its stages, shader hashes and how often. This is where you get a shader's hash from. |
 | `skip.txt` | Shader hashes (16 hex digits each). Any draw or dispatch that uses one is dropped. Empty the file and they are back. |
 | `variant.txt` | The live shader swapper, see below. |
-| `switch.txt` | `name number` lines for test switches in the code. So far: `rr_sun 0` / `rr_sun 1` (the raw sun shadow under Ray Reconstruction) and `sun_dbg <n>` (test bits of the sun shadow alpha test, explained in `source/shaders/replace/sun_leaf_alpha.hlsli`). |
+| `switch.txt` | `name number` lines for test switches in the code. So far: `rr_sun 0` / `rr_sun 1` (the raw sun shadow under Ray Reconstruction), `sun_dbg <n>` (test bits of the sun shadow alpha test, explained in `source/shaders/replace/sun_leaf_alpha.hlsli`), `rt_paint_end 0` (the flashing colours in reflections are back) and `probe_budget <n>` (how many light probes get refreshed a frame, 640 without it, `0` for the game's own 256). |
 | `set.txt` | `key choice` lines with the names from `settings.ini`, like `rt_dynamic_shadows off` or `bvh_quality ultra` (`default` for the game's own). Applied like a pick in F10, for this run only, nothing is saved. Only a change to the file counts, so what is in it at the start is not applied. |
 
 What the game took is written back: `skip.applied`, `variant.applied`, `switch.applied`, and one line per result in `set.log` and `variant.log`.
