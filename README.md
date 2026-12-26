@@ -1,6 +1,6 @@
 # larp-club-sandwich
 
-[LarpSandwich](https://git.gtahub.st/MochaMishu/LarpSandwich) with a few more layers on it. Same base, new launcher and menu, plus the stuff from my old fork and a pile of reflection and shadow fixes.
+[LarpSandwich](https://git.gtahub.st/MochaMishu/LarpSandwich) with a few more layers on it. Same base, new launcher and menu, plus the stuff from my old fork and reflections that go way past what the console version does.
 
 also features an extensive toolkit for LLM-assisted automated testing of graphical issues.
 
@@ -32,7 +32,9 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 - This part is still an alpha. It's close to what you see when you turn around, but not everywhere. See [Heads up](#heads-up).
 - A specular filter from [Fidelity](https://git.gtahub.st/808squigg/Fidelity) that calms shimmer on small shiny things.
 
-Here's what some of that looks like. "Before" is the same spot with the same settings, just without the fix.
+None of the big stuff above is really fixing a mistake. The console has to hold its frame rate, so the game takes shortcuts in reflections: flat cutouts for trees, no grass, hardly any shadows, simpler lighting. You barely notice from the couch and it saves a ton of frames. A good PC card has some room to spare, so this build swaps the shortcuts for the real thing and spends the frames on it.
+
+Same spot, same settings, "before" is with the shortcuts:
 
 Across the street in a glass door. The lawn is real grass now and the mural is sharp (cars and people differ, the game keeps running):
 
@@ -46,11 +48,11 @@ Palms, with shadows on the building behind them:
 
 ![reflected palms, before and now](pictures/palms-in-glass.jpg)
 
-A mural across the street, reflected in a shop window (it's a gif, watch the little black dashes on the left):
+These last ones were actual glitches, and they are gone. A mural across the street, reflected in a shop window (it's a gif, watch the little black dashes on the left):
 
 ![reflected mural, flickering before and still now](pictures/mural-flicker.gif)
 
-Three shots from a recording without the fix, a split second apart. The blue container goes rusty and straight back:
+Three shots from an older build, a split second apart. The blue container goes rusty and straight back:
 
 ![a reflected container turning rusty for a moment](pictures/container-flash.jpg)
 
@@ -83,6 +85,26 @@ Bare wood around a door. The white blotches are reflections that shouldn't be th
 - First start keeps your old settings as `settings.before-launcher.ini`.
 - Matches the F10 theme you picked.
 - Still reads `env.ini` next to it for your own switches. Copy `env.example.ini` to get started.
+
+## Next to LMB 0.9.1
+
+Same spots in [Larp More Better](https://github.com/larp-more-better/larp-more-better) 0.9.1, on its high end PC preset with DLSS at native, same as mine. It runs a lot faster than this build does, that's the trade. Cars and people differ, the game keeps running. I built its runtime from source to get my test spots in, so a release install could look a bit different.
+
+Palms, trees and signals:
+
+![reflected trees and palms, LMB 0.9.1 and this build](pictures/lmb-0.9.1/trees.jpg)
+
+The lawn and the mural in the glass door:
+
+![lawn and mural in a door, LMB 0.9.1 and this build](pictures/lmb-0.9.1/door.jpg)
+
+The building across the street in a shop window:
+
+![building across the street in a window, LMB 0.9.1 and this build](pictures/lmb-0.9.1/window.jpg)
+
+Balconies and palms (a bus drove through mine):
+
+![balconies in a window, LMB 0.9.1 and this build](pictures/lmb-0.9.1/balconies.jpg)
 
 ## Building
 
