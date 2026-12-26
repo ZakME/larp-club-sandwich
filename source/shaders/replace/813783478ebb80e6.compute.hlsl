@@ -214,7 +214,7 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -337,7 +337,7 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -460,7 +460,7 @@ bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -583,7 +583,7 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -706,7 +706,7 @@ bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -829,7 +829,7 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -953,7 +953,7 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b27 = b26 + b21;
         float b28 = asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0));
         uint b29 = asuint(asfloat(cand_instance_id));
-        uint b30 = ((b29 >> 10u) & 8191u) * 68u;
+        uint b30 = ((b29 >> 10u) & 16383u) * 68u;
         uint b31 = b30 + 48u;
         uint b32 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b33 = min(b32, NULL_SLOT);
@@ -1076,7 +1076,7 @@ bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b26 = (b13 * 116u) + 84u;
         uint b27 = b26 + b21;
         uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b29 = ((b28 >> 10u) & 16383u) * 68u;
         uint b30 = b29 + 48u;
         uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b32 = min(b31, NULL_SLOT);
@@ -1201,7 +1201,7 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b28 = asuint(asfloat(cand_instance_id));
         precise float b29 = a5 * cand_t;
         precise float b30 = b29 + asfloat(a6);
-        uint b31 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b31 = ((b28 >> 10u) & 16383u) * 68u;
         uint b32 = b31 + 48u;
         uint b33 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b34 = min(b33, NULL_SLOT);
@@ -1324,7 +1324,7 @@ bool site9_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b28 = asuint(asfloat(cand_instance_id));
         precise float b29 = a5 * cand_t;
         precise float b30 = b29 + asfloat(a6);
-        uint b31 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b31 = ((b28 >> 10u) & 16383u) * 68u;
         uint b32 = b31 + 48u;
         uint b33 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b34 = min(b33, NULL_SLOT);
@@ -1448,7 +1448,7 @@ bool site10_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
         uint b29 = asuint(asfloat(cand_instance_id));
         precise float b30 = a5 * cand_t;
         precise float b31 = b30 + asfloat(a6);
-        uint b32 = ((b29 >> 10u) & 8191u) * 68u;
+        uint b32 = ((b29 >> 10u) & 16383u) * 68u;
         uint b33 = b32 + 48u;
         uint b34 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b35 = min(b34, NULL_SLOT);
@@ -1571,7 +1571,7 @@ bool site11_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
         uint b28 = asuint(asfloat(cand_instance_id));
         precise float b29 = a5 * cand_t;
         precise float b30 = b29 + asfloat(a6);
-        uint b31 = ((b28 >> 10u) & 8191u) * 68u;
+        uint b31 = ((b28 >> 10u) & 16383u) * 68u;
         uint b32 = b31 + 48u;
         uint b33 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b34 = min(b33, NULL_SLOT);

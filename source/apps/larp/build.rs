@@ -86,10 +86,17 @@ fn profile(name: &str) -> Option<&'static str> {
     let (hash, stage) = name.split_once('.')?;
     // `<hash>.<stage>.hdr`: native HDR tone mapping replacement (`larp_gpu::tonemap`).
     // `<hash>.<stage>.rr`: a variant bound only while Ray Reconstruction denoises (`larp_gpu::shader_replace`, `rr`).
+    // `<hash>.<stage>.after`: a program's second half, run right after each of its dispatches (`after`), `.after.after` a third, `.after.after.after` a fourth, one more a fifth.
+    // `<hash>.<stage>.split1` and on: smaller programs in the place of the first and its second half (`split`).
     let stage = stage
         .strip_suffix(".hdr")
         .or_else(|| stage.strip_suffix(".vignette"))
         .or_else(|| stage.strip_suffix(".rr"))
+        .or_else(|| stage.strip_suffix(".after.after.after.after"))
+        .or_else(|| stage.strip_suffix(".after.after.after"))
+        .or_else(|| stage.strip_suffix(".after.after"))
+        .or_else(|| stage.strip_suffix(".after"))
+        .or_else(|| stage.strip_suffix(|c: char| c.is_ascii_digit()).and_then(|stage| stage.strip_suffix(".split")))
         .unwrap_or(stage);
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
@@ -308,7 +315,14 @@ fn replacements() {
         // A source it takes whole (`#include "<16 hex>.<stage>.hlsl"`) makes it out of date too.
         let from = from.max(included_sources(path, &source));
         let extra = replace_build_flags::extra_flags(&source);
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let has_layout = |s: &str| s.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        // (a source that takes another one whole has its layout too)
+        let uses_layout = has_layout(&source)
+            || source
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("#include \"")?.strip_suffix('"'))
+                .filter(|name| name.ends_with(".hlsl"))
+                .any(|name| std::fs::read_to_string(path.with_file_name(name)).is_ok_and(|s| has_layout(&s)));
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let uses_6_10 = source.contains("CommittedTriangleObjectPositions");
         let ieee_strict = !source.contains("min16") && !source.contains("#include \"renodx/");

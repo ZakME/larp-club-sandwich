@@ -854,6 +854,15 @@ pub(crate) fn probe_view_limit() {
 /// have run, or it is reset or released.
 const SINGLES: u32 = 1 << 17;
 
+/// The first of them, never handed out: every translated shader knows them by number
+/// (`larp_shader::emit`): the heap view, the loop report's buffer, the mesh count report's, the
+/// second reflections' answers and what we tell their pass (`crate::mirror`).
+const FIXED: u32 = OWN_SKY + crate::own_sky::SLOTS;
+/// The first of the reflections' own light cache (`crate::own_light`), which no shader knows by number: tables' lists name them.
+pub(crate) const OWN_LIGHT: u32 = 5;
+/// The first of the reflections' own sky (`crate::own_sky`), known the same way.
+pub(crate) const OWN_SKY: u32 = OWN_LIGHT + crate::own_light::SLOTS;
+
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
@@ -1052,7 +1061,7 @@ impl HostHeap {
         });
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = FIXED;
         let fast_pool = (!sampler && dynamic != 0 && v2_fast::enabled()).then(|| {
             let pool = v2_fast::AtomicSlotPool::new(dynamic);
             let fixed = fixed.min(dynamic);
@@ -1098,8 +1107,7 @@ impl HostHeap {
             preserved: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             preserved_nulls: Mutex::new(crate::host::FastMap::default()),
             // (A view heap's first dynamic slot is the heap view's for good:
-            // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
+            // `HostHeap::heap_view`; the others [`FIXED`] lists.)
             next: Mutex::new((0, if fast_pool.is_none() {
                 (0..dynamic).map(|at| at < fixed).collect()
             } else {
@@ -1135,6 +1143,9 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            if dynamic != 0 {
+                crate::mirror::begin(&h);
+            }
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1722,6 +1733,11 @@ impl HostHeap {
     #[inline]
     pub(crate) fn paging_id(&self) -> u64 {
         self.paging_id
+    }
+
+    /// The first of the slots no title view uses (`larp_shader::emit::heap_view_slot`).
+    pub(crate) fn first_single(&self) -> u32 {
+        self.dynamic_base
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -2592,6 +2608,105 @@ impl HostHeap {
         };
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` (a single slot of a list) an unordered access view
+    /// of `texture`, a picture of ours of 32-bit words, which the list holds.
+    pub(crate) fn words_uav_at(&self, index: u32, texture: &ID3D12Resource) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        // SAFETY: a slot of our heap and a live texture of that format.
+        unsafe {
+            host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&desc), self.cpu(index));
+            crate::shows::wrote(self.cpu(index), Some(texture), "as a picture of ours of 32-bit words")
+        };
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+    }
+
+    /// Makes slot `index` (a single slot of a list) a shader resource view of `texture`, a picture of ours of motion
+    /// vectors (RG16F), which the list holds.
+    pub(crate) fn vectors_srv_at(&self, index: u32, texture: &ID3D12Resource) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: a slot of our heap and a live texture of that format.
+        unsafe {
+            host.device.CreateShaderResourceView(texture, Some(&desc), self.cpu(index));
+            crate::shows::wrote(self.cpu(index), Some(texture), "as a picture of ours of motion vectors")
+        };
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+    }
+
+    /// Makes slot `index` a shader resource view of `texture`, a picture of ours with a format of numbers, and the one
+    /// after it an unordered access view.
+    pub(crate) fn own_picture_at(&self, index: u32, texture: &ID3D12Resource) {
+        let Some(host) = host() else { return };
+        // SAFETY: slots of our heap and a live texture, whose own format and only level the views take.
+        unsafe {
+            host.device.CreateShaderResourceView(texture, None, self.cpu(index));
+            host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, None, self.cpu(index + 1));
+        };
+        for index in [index, index + 1] {
+            crate::shows::wrote(self.cpu(index), Some(texture), "as a picture of ours");
+            self.set_shift(index, 0);
+            self.keep_shown(index, texture);
+        }
+    }
+
+    /// Makes slot `index` a shader resource view of the six faces of `texture`, a cube of ours, as an array in `format`.
+    pub(crate) fn own_faces_at(&self, index: u32, texture: &ID3D12Resource, format: DXGI_FORMAT) {
+        self.own_srv_at(index, texture, D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 6, ..Default::default() } },
+        });
+    }
+
+    /// The same of `texture` as a cube, in its own format.
+    pub(crate) fn own_cube_at(&self, index: u32, texture: &ID3D12Resource) {
+        self.own_srv_at(index, texture, D3D12_SHADER_RESOURCE_VIEW_DESC {
+            // SAFETY: a plain query of a live texture.
+            Format: unsafe { texture.GetDesc() }.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() } },
+        });
+    }
+
+    fn own_srv_at(&self, index: u32, texture: &ID3D12Resource, desc: D3D12_SHADER_RESOURCE_VIEW_DESC) {
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap and a live texture that can be viewed so.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a cube of ours");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
+    }
+
+    /// Makes slot `index` an unordered access view of the six faces of `texture`, a cube of ours, in its own format.
+    pub(crate) fn own_faces_uav_at(&self, index: u32, texture: &ID3D12Resource) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            // SAFETY: a plain query of a live texture.
+            Format: unsafe { texture.GetDesc() }.Format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: 6, ..Default::default() } },
+        };
+        // SAFETY: a slot of our heap and a live texture that shaders may write.
+        unsafe { host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a cube of ours");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -5925,7 +6040,7 @@ mod tests {
                     });
                 }
             });
-            let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+            let fixed = FIXED;
             let free = heap.fast_pool.as_ref().map_or_else(
                 || heap.free.load(std::sync::atomic::Ordering::Relaxed),
                 v2_fast::AtomicSlotPool::free,
@@ -6034,7 +6149,7 @@ mod tests {
             }
         }
         assert!(
-            (1..=2).contains(&(heap.dynamic - taken)),
+            heap.dynamic - taken == FIXED,
             "every slot but the fixed ones was handed out: {taken}"
         );
     }

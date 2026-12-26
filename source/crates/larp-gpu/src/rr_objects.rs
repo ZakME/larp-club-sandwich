@@ -31,6 +31,14 @@
 //!   left without a pair is at rest. This upscaling's are then kept for the
 //!   next.
 //!
+//! The title runs the trace once for each kind of surface that is there, the
+//! opaque ones, the glass and the water, each into words of its own (two a
+//! frame at a shop window, seen in the running game 2026-12-23). All of a
+//! frame's are bound ([`TRACES`]), and the guide pass takes for a pixel the
+//! ones whose ray is as long as the pixel's own: which trace is whose is not
+//! said anywhere we read. (Before, the last one recorded was taken for the
+//! opaque ones', and glass and water had none.)
+//!
 //! The words are read where the trace leaves them, as beer reads them: the
 //! guide pass takes the newest of its render frame and the one before, of
 //! the reflections' resolution at its render size, and each trace's once: a
@@ -59,6 +67,10 @@ pub(crate) const TRACE: &str = "6d7fe7745ab9c6d8";
 pub(crate) const VIEW: u32 = 1;
 /// Where [`TRACE`]'s hit words are: (root slot, dwords into its table).
 pub(crate) const WORDS: (usize, u64) = (1, 128);
+/// And its picture of how far what each ray hit moved since the last frame ([`motion_image`]).
+pub(crate) const MOTION: (usize, u64) = (1, 136);
+/// And its picture of the rays' distances, a texel a ray.
+pub(crate) const DISTANCE: (usize, u64) = (1, 144);
 
 /// The instances at most: a hit word names its instance in 15 bits, all set
 /// for none.
@@ -75,8 +87,10 @@ const HASH_BUCKETS: u64 = 65536;
 const PAIR_BYTES: u64 = 16 + (MOST as u64 + 1) * (96 + 4 + 4 + 4) + HASH_BUCKETS * 4;
 /// The pairs' words, as the guide pass views them.
 pub(crate) const PAIR_WORDS: u32 = (PAIR_BYTES / 4) as u32;
+/// The traces of a frame whose words the guide pass reads: opaque, glass, water.
+pub(crate) const TRACES: usize = 3;
 /// Words noted at most: of this frame and the ones before.
-const NOTES: usize = 4;
+const NOTES: usize = 3 * TRACES;
 const GROUP: u32 = 64;
 const CARD_OBJECTS: &str = "layer: Ray Reconstruction's reflected objects";
 
@@ -407,6 +421,8 @@ struct Words {
     first: u64,
     count: u64,
     at: Note,
+    /// The picture of ours the trace wrote the motion of what it hit in ([`motion_image`]), if it was given one.
+    motion: Option<ID3D12Resource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -424,11 +440,130 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Forgets the words noted (a new generation).
 pub(crate) fn forget() {
     lock(&NOTED).clear();
+    lock(&IMAGES).clear();
+}
+
+/// Whether the motion of what sways or walks is given to Ray Reconstruction, from `live/switch.txt`'s `smv_sway`: 0 not, 1 in
+/// glass and water (the default: without it leaves in a pane lag behind the wind), 2 in opaque surfaces' reflections too.
+///
+/// A plant in the wind and a person moving are one ray-tracing instance whose corners move: its transform says nothing of it. The
+/// reflection trace works out how far the very point it hit moved, from the corners' own velocities (or the part's), but for the
+/// opaque surfaces' rays only: for glass and water it is jumped over and its picture is a dummy of one texel. `larp-shader`'s
+/// `by_hash/code.rs` takes the jump out; here the trace is given a picture of ours to write it in ([`motion_image`]), which the
+/// guide pass reads beside the hit words (`rrdecode.rs`'s `traced_motion`).
+///
+/// Not everything has such velocities (seen in the part records): bushes and low plants, far people and the far plants' squares have none,
+/// and stay as at 0. The title's motion blur never gets the trace's word: one vector a pixel, it would smear the room and what
+/// sticks on the pane along with a passing car.
+pub(crate) fn motion_wanted() -> u32 {
+    crate::live::switch("smv_sway").map_or(1, |v| u32::try_from(v).unwrap_or(0).min(2))
+}
+
+/// Whether a trace with `texels` rays whose own picture for the motion is `title` big is given one of ours, at `wanted`
+/// ([`motion_wanted`]): the glass's and the water's (a dummy, or none known), the opaque surfaces' only at 2.
+pub(crate) fn takes_ours(wanted: u32, title: Option<[u32; 2]>, texels: [u32; 2]) -> bool {
+    let whole = title.is_some_and(|t| t[0] >= texels[0] && t[1] >= texels[1]);
+    texels[0] > 1 && texels[1] > 1 && (wanted >= 2 || wanted == 1 && !whole)
+}
+
+/// A picture of ours for the motion of what a trace's rays hit: of the trace that writes its hit words at `first` of `buffer`. It
+/// rests in unordered access and lives as its words do: written by the same dispatches, read by the same guide pass.
+struct Image {
+    buffer: ID3D12Resource,
+    first: u64,
+    size: [u32; 2],
+    image: ID3D12Resource,
+}
+
+/// The one used last at the end, [`TRACES`] at most (a list that uses one holds it).
+static IMAGES: Mutex<Vec<Image>> = Mutex::new(Vec::new());
+
+/// Pictures made in a run at most ([`motion_image`]).
+const MOST_MADE: u64 = 64;
+
+/// Our picture of `size` for the trace whose hit words are the view `words`.
+pub(crate) fn motion_image(words: &crate::descriptor::View, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let (copy, address, _) = crate::descriptor::host::buffer_copy(words)?;
+    let start = copy.offset_in(address).filter(|at| at % 4 == 0)? / 4;
+    let mut images = lock(&IMAGES);
+    if let Some(i) = images.iter().position(|i| i.first == start && i.size == size && i.buffer == copy.buffer) {
+        let found = images.remove(i);
+        let image = found.image.clone();
+        images.push(found);
+        return Some(image);
+    }
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if FAILED.load(Relaxed) {
+        return None;
+    }
+    // (Words that move about would have a picture made every frame: a hitch each. A changed size or a new game makes a few.)
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    if MADE.fetch_add(1, Relaxed) >= MOST_MADE {
+        FAILED.store(true, Relaxed);
+        tracing::warn!("Ray Reconstruction: no motion for what sways in reflections: its hit words keep moving");
+        return None;
+    }
+    let host = crate::host::host()?;
+    let image = picture(&host.device, size)
+        .inspect_err(|why| {
+            FAILED.store(true, Relaxed);
+            tracing::warn!("Ray Reconstruction: no motion for what sways in reflections: {why}");
+        })
+        .ok()?;
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if first(&SEEN) {
+        tracing::info!(
+            width = size[0],
+            height = size[1],
+            "Ray Reconstruction: the reflection trace of glass writes how far what it hit moved (said once)"
+        );
+    }
+    // (Of the words' old size, or used longest ago.)
+    images.retain(|i| i.first != start || i.buffer != copy.buffer);
+    if images.len() >= TRACES {
+        images.remove(0);
+    }
+    images.push(Image { buffer: copy.buffer.clone(), first: start, size, image: image.clone() });
+    Some(image)
+}
+
+fn picture(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, String> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_UINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation into our own out value.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+        .map_err(|e| format!("a picture of {}x{} could not be made ({e})", size[0], size[1]))?;
+    let made = made.ok_or("a picture could not be made")?;
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+    Ok(made)
+}
+
+/// The UAV barriers of `motions`, before the guide pass reads them (their traces have written) and after it (the next ones do).
+pub(crate) fn settle(list: &HostList, motions: &[Option<ID3D12Resource>]) {
+    let barriers: Vec<_> = motions.iter().flatten().map(settled).collect();
+    if !barriers.is_empty() {
+        // SAFETY: an open list, which holds the pictures.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// [`TRACE`] is bound with its structure view [`VIEW`] at the host top level
-/// `top_level`, and `words` the view of its table at [`WORDS`].
-pub(crate) fn traced(top_level: u64, words: &crate::descriptor::View) {
+/// `top_level`, and `words` the view of its table at [`WORDS`]; `motion`:
+/// the picture of ours bound at [`MOTION`], if one is.
+pub(crate) fn traced(top_level: u64, words: &crate::descriptor::View, motion: Option<ID3D12Resource>) {
     if top_level == 0 {
         return;
     }
@@ -453,9 +588,12 @@ pub(crate) fn traced(top_level: u64, words: &crate::descriptor::View) {
     let bytes = len.min(copy.left(address));
     let Some(offset) = copy.offset_in(address).filter(|at| at % 4 == 0 && bytes >= 12) else { return };
     let at = Note { seq: SEQ.fetch_add(1, Relaxed) + 1, frame: crate::frame::current(), generation: crate::rr_core::generation() };
-    let words = Words { buffer: copy.buffer.clone(), first: offset / 4, count: bytes / 4, at };
+    let words = Words { buffer: copy.buffer.clone(), first: offset / 4, count: bytes / 4, at, motion };
     let mut noted = lock(&NOTED);
-    noted.retain(|n| n.at.frame != at.frame || n.at.generation != at.generation);
+    // (The same words again in one frame: the later trace's.)
+    noted.retain(|n| {
+        n.at.frame != at.frame || n.at.generation != at.generation || n.first != words.first || n.buffer != words.buffer
+    });
     if noted.len() >= NOTES {
         noted.remove(0);
     }
@@ -495,8 +633,10 @@ pub(crate) fn built(list: &HostList, top_level: u64, instances: u64, count: u32)
 /// the hit words and the pairs of transforms (`convert.hlsl`'s `hit_words`,
 /// `instance_pairs`).
 pub(crate) struct Bound {
-    /// The host copy of the hit words, their first word and their count.
-    pub(crate) words: (ID3D12Resource, u64, u32),
+    /// The host copies of the hit words, their first word and their count: one for each trace.
+    pub(crate) words: Vec<(ID3D12Resource, u64, u32)>,
+    /// How far what each trace's rays hit moved, where it was given a picture for it: in the words' order.
+    pub(crate) motions: Vec<Option<ID3D12Resource>>,
     pub(crate) pairs: ID3D12Resource,
     /// The words' texels across, and a pixel's texel is `pixel >> shift`.
     pub(crate) pitch: u32,
@@ -516,17 +656,27 @@ fn pitch(words: u64, render: [u32; 2], shift: u32) -> Option<u32> {
 }
 
 /// The words an upscaling in render frame `frame` of `generation` reads, of
-/// `notes`: the newest of its generation, noted in its frame or the
-/// [`FRESH`] - 1 before (none of a later frame), where no upscaling has read
-/// them (`used`, the last one's).
-fn pick(notes: &[Note], frame: u64, generation: u64, used: u64) -> Option<usize> {
-    notes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.generation == generation && n.frame <= frame && frame - n.frame < FRESH)
-        .max_by_key(|(_, n)| n.seq)
-        .filter(|(_, n)| n.seq > used)
-        .map(|(i, _)| i)
+/// `notes`, the newest first: those of its generation, noted in its frame or
+/// the [`FRESH`] - 1 before (none of a later frame), if no upscaling has read
+/// the newest (`used`, the last one's). (`same`: whether two are of the same
+/// words: then the newest only. The title's frames write the same two or three
+/// buffers in turn, so a trace of the frame before stands for the one that is
+/// not recorded yet.)
+fn pick(notes: &[Note], frame: u64, generation: u64, used: u64, same: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut fresh: Vec<usize> = (0..notes.len())
+        .filter(|&i| notes[i].generation == generation && notes[i].frame <= frame && frame - notes[i].frame < FRESH)
+        .collect();
+    fresh.sort_by_key(|&i| std::cmp::Reverse(notes[i].seq));
+    if fresh.first().is_none_or(|&i| notes[i].seq <= used) {
+        return Vec::new();
+    }
+    let mut picked: Vec<usize> = Vec::with_capacity(TRACES);
+    for i in fresh {
+        if picked.len() < TRACES && !picked.iter().any(|&p| same(p, i)) {
+            picked.push(i);
+        }
+    }
+    picked
 }
 
 /// Records, on `list`, the pairs of transforms for the upscaling of `render`
@@ -579,17 +729,23 @@ pub(crate) fn prepare(
         }
         l.ResourceBarrier(&settle);
     }
-    let (words, pitch, shift) = words?;
-    list.keep(&words.0);
+    let (words, motions, pitch, shift) = words?;
+    for (buffer, ..) in &words {
+        list.keep(buffer);
+    }
+    for motion in motions.iter().flatten() {
+        list.keep(motion);
+    }
     static SAID: AtomicBool = AtomicBool::new(false);
     if first(&SAID) {
         tracing::info!(
             pitch,
             shift,
+            traces = words.len(),
             "Ray Reconstruction: the specular motion follows reflected objects off the screen (said once)"
         );
     }
-    Some(Bound { words, pairs: store.pairs.clone(), pitch, shift })
+    Some(Bound { words, motions, pairs: store.pairs.clone(), pitch, shift })
 }
 
 /// The reflections' resolution shift: 0 at GI Ultra (traced at the screen's
@@ -602,16 +758,19 @@ fn reflection_shift() -> u32 {
 /// The words an upscaling of `render` in render frame `frame` of
 /// `generation` reads, if noted, with their pitch and the reflections'
 /// shift.
-fn words(render: [u32; 2], frame: u64, generation: u64) -> Option<((ID3D12Resource, u64, u32), u32, u32)> {
+#[expect(clippy::type_complexity, reason = "one caller takes it apart")]
+fn words(render: [u32; 2], frame: u64, generation: u64) -> Option<(Vec<(ID3D12Resource, u64, u32)>, Vec<Option<ID3D12Resource>>, u32, u32)> {
     let shift = reflection_shift();
     let noted = lock(&NOTED);
     let notes: Vec<Note> = noted.iter().map(|n| n.at).collect();
     static USED: AtomicU64 = AtomicU64::new(0);
-    let own = pick(&notes, frame, generation, USED.load(Relaxed));
+    let own = pick(&notes, frame, generation, USED.load(Relaxed), |a, b| {
+        noted[a].buffer == noted[b].buffer && noted[a].first == noted[b].first
+    });
     // How often an upscaling has a trace of its own, said once: without one the objects are at rest.
     static ASKED: AtomicU64 = AtomicU64::new(0);
     static OWN: AtomicU64 = AtomicU64::new(0);
-    if let Some(i) = own {
+    if let Some(&i) = own.first() {
         USED.store(notes[i].seq, Relaxed);
         OWN.fetch_add(1, Relaxed);
     }
@@ -619,8 +778,8 @@ fn words(render: [u32; 2], frame: u64, generation: u64) -> Option<((ID3D12Resour
         let with = OWN.load(Relaxed);
         tracing::info!(with, "Ray Reconstruction: of 2000 upscalings, those with a reflection trace of their own (said once)");
     }
-    let n = &noted[own?];
-    let Some(pitch) = pitch(n.count, render, shift) else {
+    let n = &noted[*own.first()?];
+    let Some(across) = own.iter().find_map(|&i| pitch(noted[i].count, render, shift)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if first(&SAID) {
             tracing::info!(
@@ -633,7 +792,13 @@ fn words(render: [u32; 2], frame: u64, generation: u64) -> Option<((ID3D12Resour
         }
         return None;
     };
-    Some(((n.buffer.clone(), n.first, u32::try_from(n.count).ok()?), pitch, shift))
+    let read: (Vec<_>, Vec<_>) = own
+        .iter()
+        .map(|&i| &noted[i])
+        .filter(|n| pitch(n.count, render, shift) == Some(across))
+        .filter_map(|n| Some(((n.buffer.clone(), n.first, u32::try_from(n.count).ok()?), n.motion.clone())))
+        .unzip();
+    Some((read.0, read.1, across, shift))
 }
 
 #[cfg(test)]
@@ -653,6 +818,18 @@ mod tests {
         assert_eq!(pitch(0, [0, 0], 0), None);
     }
 
+    #[test]
+    fn glass_and_water_are_given_a_picture_for_the_motion() {
+        let (dummy, whole) = (Some([1, 1]), Some([2560, 1440]));
+        let texels = [2560, 1440];
+        // Off: none. 1: where the title's is a dummy. 2: the opaque surfaces' trace too.
+        assert!(![dummy, whole, None].iter().any(|t| takes_ours(0, *t, texels)));
+        assert_eq!([dummy, whole, None].map(|t| takes_ours(1, t, texels)), [true, false, true]);
+        assert!([dummy, whole, None].iter().all(|t| takes_ours(2, *t, texels)));
+        // No rays to speak of.
+        assert!(!takes_ours(2, dummy, [1, 1]));
+    }
+
     fn note(seq: u64, frame: u64, generation: u64) -> Note {
         Note { seq, frame, generation }
     }
@@ -660,15 +837,28 @@ mod tests {
     #[test]
     fn an_upscaling_reads_the_newest_fresh_words_and_each_once() {
         let notes = [note(1, 9, 1), note(2, 10, 1), note(3, 11, 1)];
-        assert_eq!(pick(&notes, 10, 1, 0), Some(1));
+        let same = |_: usize, _: usize| true;
+        assert_eq!(pick(&notes, 10, 1, 0, same), [1]);
         // The title's next frame has begun: the frame before's; none of a later one.
-        assert_eq!(pick(&notes[..2], 11, 1, 1), Some(1));
-        assert_eq!(pick(&notes[2..], 10, 1, 0), None);
+        assert_eq!(pick(&notes[..2], 11, 1, 1, same), [1]);
+        assert!(pick(&notes[2..], 10, 1, 0, same).is_empty());
         // No trace since the last upscaling: none, nor an older one's.
-        assert_eq!(pick(&notes[..2], 11, 1, 2), None);
+        assert!(pick(&notes[..2], 11, 1, 2, same).is_empty());
         // Stale, or of another generation: none.
-        assert_eq!(pick(&notes, 13, 1, 0), None);
-        assert_eq!(pick(&notes, 10, 2, 0), None);
+        assert!(pick(&notes, 13, 1, 0, same).is_empty());
+        assert!(pick(&notes, 10, 2, 0, same).is_empty());
+    }
+
+    #[test]
+    fn every_trace_of_a_frame_is_read() {
+        // Two traces a frame, each into its own words (even and odd); of the last frame only the first is recorded.
+        let notes = [note(1, 9, 1), note(2, 9, 1), note(3, 10, 1), note(4, 10, 1), note(5, 11, 1)];
+        let same = |a: usize, b: usize| a % 2 == b % 2;
+        assert_eq!(pick(&notes[..4], 10, 1, 2, same), [3, 2]);
+        assert_eq!(pick(&notes, 11, 1, 4, same), [4, 3]);
+        // More words than are bound: the newest.
+        let more: Vec<Note> = (1..=5).map(|seq| note(seq, 10, 1)).collect();
+        assert_eq!(pick(&more, 10, 1, 0, |a, b| a == b), [4, 3, 2]);
     }
 
     #[cfg(windows)]

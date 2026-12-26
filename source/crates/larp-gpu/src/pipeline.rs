@@ -65,6 +65,8 @@ pub(crate) struct Shader {
     pub(crate) cull: bool,
     /// Draws the title's shadows, by its program's name (`crate::cullfirst::shadow_container`).
     pub(crate) shadow: bool,
+    /// Lights what a reflection's ray hit, by its program's name (`crate::own_light::lights_hits`).
+    pub(crate) lights_hits: bool,
     pub(crate) flicker_foliage: bool,
     pub(crate) flicker_transform: bool,
     container: catalog::ContainerBytes,
@@ -138,6 +140,7 @@ fn shader_hashed(
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 shadow: crate::cullfirst::shadow_container(bytes),
+                lights_hits: stage == "compute" && crate::own_light::lights_hits(bytes),
                 flicker_foliage,
                 flicker_transform,
                 container: container(),
@@ -685,6 +688,8 @@ impl Shader {
         let mut t = untranslated(&self.container, &self.hash, self.stage)?;
         let applied = crate::shader_replace::apply_with_meta(&self.hash, self.stage, &mut t.host)?;
         t.dxil.seal_replacement(applied.bytes);
+        let more = crate::shader_replace::more_reads(&self.hash, self.stage, &t.host, &t.used);
+        t.used.extend(more);
         t.replaced = true;
         t.packed_shifts = false;
         Some(t)
@@ -947,6 +952,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: first.cull,
         shadow: first.shadow,
+        lights_hits: first.lights_hits,
         flicker_foliage: false,
         flicker_transform: false,
         container: catalog::ContainerBytes::default(),
@@ -1191,6 +1197,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&p.host)
 }
 
+/// The host pipeline of one of ours that a dispatch can do without: `None` until it is made, and nothing waits for it.
+pub(crate) fn host_pipeline_if_made<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() { None } else { make::if_made(&pipeline(this).host) }
+}
+
 /// (local) The host pipelines made for `variant.txt` (`crate::live`), by title pipeline and the
 /// variant of each of its shaders; `None` for one whose variant did not translate. Kept for the run.
 type LiveAlts = Mutex<Option<HashMap<(usize, Vec<u32>), Option<&'static Arc<make::Pending>>>>>;
@@ -1247,6 +1258,7 @@ fn live_variant_shader(s: &Arc<Shader>, v: u32) -> Option<Arc<Shader>> {
         hash,
         cull: s.cull,
         shadow: s.shadow,
+        lights_hits: s.lights_hits,
         container: catalog::ContainerBytes::Owned(s.container[..].into()),
         translated: OnceLock::from(Some(t)),
         unreplaced: OnceLock::new(),
@@ -1724,6 +1736,7 @@ pub(crate) mod dual;
 pub(crate) mod gfx_canon;
 pub(crate) mod make;
 pub mod precompile;
+pub mod rewrite;
 mod roots;
 pub(crate) mod cs_canon;
 pub(crate) mod samplers;
@@ -1915,6 +1928,7 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         hash: hash.to_owned(),
         cull: false,
         shadow: false,
+        lights_hits: false,
         flicker_foliage: false,
         flicker_transform: false,
         container: catalog::ContainerBytes::default(),

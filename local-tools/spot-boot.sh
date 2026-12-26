@@ -10,8 +10,9 @@ root=$(cd "$(dirname "$0")/.." && pwd); env=$root/local-tools/run-$name.env; log
 [ -f "$root/bin/$exe" ] || { echo "no $exe in bin"; exit 1; }
 since() { echo $(( $(date +%s) - $1 )); }
 tasks() { tasklist //FO CSV //NH | tr -d '\r' | awk -F'","' '{ sub(/^"/, "", $1); print $2, $1 }'; }  # (<id> <name>)
-# (cargo's test programs are larp-<16 digits>.exe)
-open=$(tasks | grep -iE ' larp(-[^ ]*)?\.exe$' | grep -viE ' larp-(launcher|[0-9a-f]{16})\.exe$')
+# (cargo's test programs are larp-<16 digits>.exe, and larp.exe is also a tool that reads shaders)
+reads() { powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=$1').CommandLine" < /dev/null | tr -d '\r' | grep -qE '\.exe"? +(inspect|census|lib-exports|shader-info|translate|sites) '; }
+open=$(tasks | grep -iE ' larp(-[^ ]*)?\.exe$' | grep -viE ' larp-(launcher|[0-9a-f]{16})\.exe$' | while read -r id n; do reads "$id" || echo "$id $n"; done)
 [ -n "$open" ] && { echo "a game is already open: $open"; exit 1; }
 { echo "LARP_AUTO_START = 1"; echo "LARP_DBG_TELE = 1"; [ "$extra" != "-" ] && cat "$extra"; } > "$env"
 mkdir -p "$root/logs"; : > "$st"; : > "$root/dbg-tele.ctl"; : > "$log"

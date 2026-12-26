@@ -771,6 +771,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// The host pipeline of a compute program if it is made; its first use queues it, and nothing waits.
+pub(crate) fn if_made(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if first_ask(p, crate::frame::current()) {
+        super::created::note_dispatched_compute(&p.key);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
+    p.made.get()?.as_ref()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
@@ -4168,6 +4179,7 @@ mod tests {
             hash: name.to_owned(),
             cull: false,
             shadow: false,
+            lights_hits: false,
             flicker_foliage: false,
             flicker_transform: false,
             container: Default::default(),
@@ -4407,6 +4419,7 @@ mod tests {
             hash: "cv".to_owned(),
             cull: true,
             shadow: false,
+            lights_hits: false,
             flicker_foliage: false,
             flicker_transform: false,
             container: Default::default(),
@@ -4455,6 +4468,7 @@ mod tests {
                 shadow,
                 flicker_foliage: false,
                 flicker_transform: false,
+                lights_hits: false,
                 container: Default::default(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
@@ -4502,6 +4516,7 @@ mod tests {
             hash: name.to_owned(),
             cull: false,
             shadow: false,
+            lights_hits: false,
             flicker_foliage: false,
             flicker_transform: false,
             container: Default::default(),

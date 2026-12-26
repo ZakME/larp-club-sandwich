@@ -93,6 +93,7 @@
         "look.section.hdr_advanced": "Advanced HDR (RenoDX)",
         "look.section.lighting": "Lighting and shadows",
         "look.section.raytracing": "Ray tracing",
+        "look.section.reflections": "Detail in reflections",
         "look.section.textures": "Textures",
         "look.section.water": "Water",
         "look.section.effects": "Camera and effects",

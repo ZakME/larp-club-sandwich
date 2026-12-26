@@ -334,7 +334,7 @@ pub fn output_requested(size: Option<(u32, u32)>) {
     }
 }
 
-fn configured_output_size() -> Option<[u32; 2]> {
+pub(crate) fn configured_output_size() -> Option<[u32; 2]> {
     larp_core::NATIVE_OUTPUT.get().map(|&(w, h)| [w, h]).or_else(|| REQUESTED_OUTPUT.get().copied())
 }
 

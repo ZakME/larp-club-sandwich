@@ -1606,6 +1606,7 @@ extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
+    larp_hle::rtultra::pipelines_made();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
 }
@@ -3833,6 +3834,63 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// Asks the title for the fine texture levels of what only the rays see
+/// (`larp_game::hooks` `Hooks::ray_textures`). Without it things behind the
+/// camera keep their coarsest level, one eighth of the size, and that is what
+/// the reflections show. Both places are needed: with the first alone near
+/// things stay coarse, the second alone does nothing.
+///
+/// It fills about half a gigabyte more of the stream pool. When the pool is
+/// full the title takes levels from everything, the street too, so it stays
+/// off where the pool or the card is small (`ray_textures_fit`).
+/// `LARP_RAY_TEXTURES=0` leaves it out, `1` puts it in on any card.
+pub fn ray_textures(blake3_hex: &str, base: usize, stream_mb: Option<u64>, card_mb: Option<u64>) {
+    let asked = std::env::var("LARP_RAY_TEXTURES").ok();
+    let on = match asked.as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        // (a budget not set says nothing about the card; one of 12 GB tells some 12,280 MB)
+        _ => ray_textures_fit(stream_mb, card_mb) && larp_gpu::adapter_info().is_none_or(|(_, bytes)| bytes >> 20 >= 14_000),
+    };
+    if !on {
+        tracing::info!(?stream_mb, ?card_mb, "hook: fine textures for what the rays see: off");
+        return;
+    }
+    let Some(places) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.ray_textures) else {
+        tracing::warn!("hook: none for this build (ray textures): things behind the camera stay coarse in reflections");
+        return;
+    };
+    for l in places {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+        // code runs yet; the bytes are checked before they are changed.
+        match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+            Ok(()) => tracing::info!("hook: fine textures for what the rays see (title+{:#x})", l.rva),
+            Err(e) => tracing::warn!("hook: ray textures at title+{:#x} not patched: {e}", l.rva),
+        }
+    }
+}
+
+/// Whether the budgets asked for (MB, none: the full ones) leave room for
+/// the finer levels of [`ray_textures`].
+fn ray_textures_fit(stream_mb: Option<u64>, card_mb: Option<u64>) -> bool {
+    stream_mb.is_none_or(|mb| mb >= 6144) && card_mb.is_none_or(|mb| mb >= 12_000)
+}
+
+#[cfg(test)]
+mod ray_textures_tests {
+    use super::ray_textures_fit;
+
+    /// The launcher's budgets: 16 GB and up get it, 12 GB and less do not.
+    #[test]
+    fn small_cards_keep_the_titles_levels() {
+        assert!(ray_textures_fit(None, None));
+        assert!(ray_textures_fit(None, Some(12_800)));
+        assert!(!ray_textures_fit(None, Some(9_600)));
+        assert!(!ray_textures_fit(Some(3_584), Some(6_800)));
+        assert!(!ray_textures_fit(Some(5_120), None));
     }
 }
 

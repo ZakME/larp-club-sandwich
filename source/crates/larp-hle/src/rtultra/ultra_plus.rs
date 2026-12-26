@@ -49,7 +49,40 @@ static WORK: Limit = Limit::new(JOBS, PLUS_JOBS);
 static GEOMETRIES: Limit = Limit::new(16 * JOBS, 16 * PLUS_JOBS);
 static TRANSFORM_BYTES: Limit = Limit::new(64 * JOBS, 64 * PLUS_JOBS);
 static TRANSFORM_END: Limit = Limit::new(JOBS - 1, PLUS_JOBS - 1);
-const LIMITS: [&Limit; 4] = [&WORK, &GEOMETRIES, &TRANSFORM_BYTES, &TRANSFORM_END];
+/// (local) [`WORK`] for the plants a fill bends, which can be less for a while ([`limit_bends`]). Behind [`WORK`] in [`LIMITS`].
+static BENDS: Limit = Limit::new(JOBS, PLUS_JOBS);
+const LIMITS: [&Limit; 5] = [&WORK, &GEOMETRIES, &TRANSFORM_BYTES, &TRANSFORM_END, &BENDS];
+
+/// (local) Has the fills from now on bend plants only while less than `to` structures are built, or as the title does.
+pub(super) fn limit_bends(to: Option<u32>) {
+    loop {
+        let work = WORK.current.load(Ordering::SeqCst);
+        BENDS.current.store(to.map_or(work, |to| to.min(work)), Ordering::SeqCst);
+        // ([`setup`] may have come between: never more than there is room for.)
+        if WORK.current.load(Ordering::SeqCst) == work {
+            return;
+        }
+    }
+}
+
+/// (local) Whether [`limit_bends`] does anything: the code is in, and the console is not the one with a lower limit of its own.
+///
+/// # Safety
+/// `base` is the mapped retail image.
+pub(super) unsafe fn bends_limited(base: usize) -> bool {
+    // SAFETY: by contract.
+    IMAGE.load(Ordering::Acquire) == base && unsafe { ((base + 0x0842_07d8) as *const u8).read() } != 0
+}
+
+/// How many structures a fill builds or moves at the level that is on.
+pub(super) fn work_limit() -> u32 {
+    WORK.current.load(Ordering::Relaxed)
+}
+
+/// Whether a fill builds up to [`PLUS_JOBS`] structures at this level.
+pub(super) fn doubled(level: u32) -> bool {
+    level == 4 && IMAGE.load(Ordering::Acquire) != 0
+}
 
 /// Only the high side of the title's high/low selection changes. Many of
 /// these MOV instructions sit between a CMP and its CMOV. Preserve flags,
@@ -108,7 +141,7 @@ const SITES: &[(usize, Op, &Limit)] = &[
     (0x0326_6f2c, Edx, &WORK),
     (0x0326_8ee6, Eax, &WORK),
     (0x0326_96c4, Eax, &WORK),
-    (0x0326_a127, Eax, &WORK),
+    (0x0326_a127, Eax, &BENDS),
     (0x0326_b463, Eax, &WORK),
     (0x0503_b5ef, Eax, &WORK),
     (0x0515_fa73, Ecx, &WORK),
@@ -219,6 +252,7 @@ mod tests {
         for level in [0, 1, 2, 3, 4, 3, 5, 4, 0] {
             let jobs = if level == 4 { 2048 } else { 1024 };
             assert_eq!(WORK.for_level(level), jobs);
+            assert_eq!(BENDS.for_level(level), jobs);
             assert_eq!(GEOMETRIES.for_level(level), 16 * jobs);
             assert_eq!(TRANSFORM_BYTES.for_level(level), 64 * jobs);
             assert_eq!(TRANSFORM_END.for_level(level), jobs - 1);
@@ -229,9 +263,21 @@ mod tests {
     }
 
     #[test]
+    fn plants_bend_up_to_a_limit_of_their_own_and_never_past_the_room() {
+        let now = || BENDS.current.load(Ordering::SeqCst);
+        limit_bends(Some(300));
+        assert_eq!((now(), work_limit()), (300, JOBS));
+        limit_bends(Some(JOBS + 1));
+        assert_eq!(now(), JOBS);
+        limit_bends(Some(0));
+        limit_bends(None);
+        assert_eq!(now(), JOBS);
+    }
+
+    #[test]
     fn sites_are_disjoint_and_cover_both_sides_of_each_resize() {
         let mut ranges = vec![CALL..CALL + 5];
-        let mut counts = [0; 4];
+        let mut counts = [0; LIMITS.len()];
         for &(rva, op, limit) in SITES {
             let index = LIMITS
                 .iter()
@@ -247,7 +293,7 @@ mod tests {
             ranges.push(rva..end);
             assert!(op.stub(&limit.current).len() <= 48);
         }
-        assert_eq!(counts, [21, 4, 2, 1]);
+        assert_eq!(counts, [20, 4, 2, 1, 1]);
         assert_eq!(
             CALL + 5 + u32::from_le_bytes(CALL_BYTES[1..].try_into().unwrap()) as usize,
             SETUP

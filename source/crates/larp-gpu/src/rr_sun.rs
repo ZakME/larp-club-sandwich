@@ -67,7 +67,11 @@
 //! From Fidelity's `rr/sun.rs` (GPL-3.0-or-later). "Watched for" here is
 //! `crate::dlss::rr_active`.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+use crate::descriptor::stage::Hold;
+use crate::mirror::Seen;
 
 /// The programs, sorted: `RTShadowTrace32TemporalHQ` and `RTShadowTrace32HQ`
 /// in their plain, `_Tiled`, `FarOnly` and `_TiledFarOnly` forms, and
@@ -88,6 +92,11 @@ pub(crate) const PROGRAMS: [&str; 10] = [
     "ffd9788ba9fec033",
 ];
 
+/// (local) The reflections' own sun shadow pass (`CS_RaytraceShadows_Mixed`), whose replacement sends
+/// each ray to a point of the sun's disc as the programs above do. Apart from [`PROGRAMS`], which are the
+/// direct view's; dwords 0 to 3 are free in it too (its first is 4).
+pub(crate) const REFLECTED: &str = crate::mirror::PASS;
+
 /// The user-data dword the word is written at. None of the programs reads
 /// dwords 0 to 3 (their first is 4, a view table), so the dword is theirs to
 /// leave and ours to fill; a dword a program does not list is 0.
@@ -102,8 +111,37 @@ pub(crate) const ON: u32 = 0x5252_3173;
 /// dispatches, a new value each frame.
 pub(crate) const SEED_DWORD: usize = 1;
 
+/// (local) [`REFLECTED`] alone: the user-data dword of [`cards`].
+pub(crate) const CARDS_DWORD: usize = 3;
+/// (local) In the first table of each of [`PROGRAMS`]: the list of where a far plant's cards towards the sun lie in
+/// their picture (32 bytes each). The reflections' tables do not have it.
+pub(crate) const CARDS_TABLE: usize = 0;
+pub(crate) const CARDS_LIST: usize = 0x2a0 / 32;
+/// The frame it was told in, its slot of the view heap, and the view there: the reflections' pass is recorded before the sun's
+/// programs, so it reads the slot told in the frame before, and nothing else keeps the view that long.
+static CARDS: Mutex<Option<Told<Hold>>> = Mutex::new(None);
+type Told<H> = (u32, u32, H);
+/// The frames after which it is not taken any more.
+const CARDS_LAST: u32 = 2;
+
 /// (local) The user-data dword of the programs' test word (`sun_live_word` of `sun_leaf_alpha.hlsli`).
 pub(crate) const TEST_DWORD: usize = 2;
+
+/// (local) One of [`PROGRAMS`] is bound with `list` for the list of far plants' cards. One that cannot be held is not told.
+pub(crate) fn set_cards(list: Seen<Hold>) {
+    crate::mirror::note(3, &list);
+    let mut told = CARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = FRAMES.load(Relaxed);
+    *told = match list {
+        Seen::Held(slot, hold) => Some((frame, slot, hold)),
+        _ => None,
+    };
+}
+
+/// The slot out of `told` ([`CARDS`]) at `frame`; 0 with none of late, and the cards then throw no shadow in reflections.
+fn cards<H>(told: &Option<Told<H>>, frame: u32) -> u32 {
+    told.as_ref().filter(|t| frame.wrapping_sub(t.0) <= CARDS_LAST).map_or(0, |t| t.1)
+}
 
 /// The last upscaler dispatch was Ray Reconstruction's.
 static TAKES: AtomicBool = AtomicBool::new(false);
@@ -119,6 +157,11 @@ pub(crate) static DENOISED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn upscaled(by_ray_reconstruction: bool) {
     TAKES.store(by_ray_reconstruction, Relaxed);
     FRAMES.fetch_add(1, Relaxed);
+    // (local) A list no one takes any more is let go.
+    let mut told = CARDS.lock().unwrap_or_else(|e| e.into_inner());
+    if cards(&told, FRAMES.load(Relaxed)) == 0 {
+        *told = None;
+    }
 }
 
 /// Whether the last upscaler dispatch was Ray Reconstruction's (also read
@@ -127,10 +170,10 @@ pub(crate) fn takes() -> bool {
     TAKES.load(Relaxed)
 }
 
-/// Whether `hash` is one of [`PROGRAMS`] (the draw state keeps them off its
+/// Whether `hash` is one of [`PROGRAMS`] or [`REFLECTED`] (the draw state keeps them off its
 /// fast bind, which would leave dwords 0 and 1 as first filled).
 pub(crate) fn is_program(hash: &str) -> bool {
-    PROGRAMS.binary_search(&hash).is_ok()
+    hash == REFLECTED || PROGRAMS.binary_search(&hash).is_ok()
 }
 
 /// The word for a frame: [`ON`] where Ray Reconstruction took the last one.
@@ -142,7 +185,7 @@ fn value(takes: bool) -> u32 {
 /// write and their values, the word and the frame's seed (0 with a word of
 /// 0), if Ray Reconstruction is watched for (`crate::dlss::rr_active`) and
 /// the program is one of
-/// [`PROGRAMS`]. Otherwise nothing is written, and the program finds the
+/// [`PROGRAMS`], or it is [`REFLECTED`], which also takes the list of cards. Otherwise nothing is written, and the program finds the
 /// dwords as it always did, 0.
 /// (local) `LARP_RR_SUN=0`: the programs are always given 0, so with Ray Reconstruction on they keep the
 /// title's averaging and blur (for comparing the raw sun shadow against it).
@@ -151,14 +194,16 @@ fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_RR_SUN").map_or(true, |v| v.trim() != "0"))
 }
 
-pub(crate) fn words(hash: &str) -> Option<[(usize, u32); 3]> {
-    PROGRAMS.binary_search(&hash).ok()?;
-    if !crate::dlss::rr_active() {
+/// (local) `staged`: whether the program is bound with the view heap that has the staged views, which the list of cards is one of.
+pub(crate) fn words(hash: &str, staged: bool) -> Option<[(usize, u32); 4]> {
+    let reflected = hash == REFLECTED;
+    if !is_program(hash) || !reflected && !crate::dlss::rr_active() {
         return None;
     }
     // (local) `rr_sun 0|1` in the live folder's `switch.txt` overrides `LARP_RR_SUN` while the game runs.
     let on = crate::live::switch("rr_sun").map_or_else(wanted, |v| v != 0);
-    let word = value(TAKES.load(Relaxed) && on);
+    // (TAKES stays as it was when another upscaler takes over)
+    let word = value(crate::dlss::rr_active() && TAKES.load(Relaxed) && on);
     let seed = if word == ON { FRAMES.load(Relaxed) } else { 0 };
     if word == ON {
         RAW.fetch_add(1, Relaxed);
@@ -175,7 +220,14 @@ pub(crate) fn words(hash: &str) -> Option<[(usize, u32); 3]> {
     }
     // (local) `sun_dbg <n>` in switch.txt: the programs' test word (sun_leaf_alpha.hlsli, sun_live_word), 0 without.
     let test = crate::live::switch("sun_dbg").map_or(0, |v| v as u32);
-    Some([(DWORD, word), (SEED_DWORD, seed), (TEST_DWORD, test)])
+    let list = if reflected && staged {
+        // (The frame is read with the lock held: who lets the list go comes after this list went live.)
+        let told = CARDS.lock().unwrap_or_else(|e| e.into_inner());
+        cards(&told, FRAMES.load(Relaxed))
+    } else {
+        0
+    };
+    Some([(DWORD, word), (SEED_DWORD, seed), (TEST_DWORD, test), (CARDS_DWORD, list)])
 }
 
 #[cfg(test)]
@@ -188,6 +240,23 @@ mod tests {
         assert!(PROGRAMS.windows(2).all(|w| w[0] < w[1]));
         let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
         assert!(PROGRAMS.iter().all(|p| p.len() == 16 && p.bytes().all(hex)));
+    }
+
+    /// (local) The reflections' pass gets the same dwords, so it must be off the fast bind too, and it is not one
+    /// of the direct view's.
+    #[test]
+    fn the_reflections_pass_takes_the_dwords_too() {
+        assert!(is_program(REFLECTED));
+        assert!(PROGRAMS.binary_search(&REFLECTED).is_err());
+    }
+
+    #[test]
+    fn an_old_list_of_cards_is_not_taken() {
+        let told = Some((1000, 77, ()));
+        assert_eq!([1000, 1002, 1003, 5].map(|frame| cards(&told, frame)), [77, 77, 0, 0]);
+        assert_eq!(cards::<()>(&None, 0), 0);
+        // The count of frames goes round.
+        assert_eq!(cards(&Some((u32::MAX, 77, ())), 1), 77);
     }
 
     #[test]
@@ -225,7 +294,7 @@ mod tests {
         // left as it is.
         assert!(!crate::dlss::rr_active());
         for p in PROGRAMS {
-            assert_eq!(words(p), None, "{p}");
+            assert_eq!(words(p, true), None, "{p}");
         }
     }
 

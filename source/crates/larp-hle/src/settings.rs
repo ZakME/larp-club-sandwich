@@ -864,6 +864,10 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             }
         }
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
+        // One of the row's own choices, by its text.
+        Target::RtSharp(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::RtLod(kind) if kind == larp_game::settings::RtKind::Grass && text.trim().eq_ignore_ascii_case("off") => Some(0.0),
+        Target::RtLod(_) => parse_scale_env(text.trim().trim_end_matches(['x', 'X']), f64::from(crate::rtultra::lod::SCALE_MIN), f64::from(crate::rtultra::lod::SCALE_MAX)),
     }
 }
 
@@ -1033,6 +1037,8 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::RtLod(kind) => crate::rtultra::lod::ask(kind, value.map(|v| v as f32)),
+        Target::RtSharp(what) => crate::rtultra::sharp::ask(what, value),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -1081,6 +1087,8 @@ fn ours_status(target: Target) -> String {
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::RtLod(kind) => crate::rtultra::lod::status(kind),
+        Target::RtSharp(what) => crate::rtultra::sharp::status(what),
         Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -1850,7 +1858,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Fov(_)
             | Target::Language
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::RtLod(_)
+            | Target::RtSharp(_) => None,
         }
     }
 }
@@ -1906,7 +1916,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Fov(_)
             | Target::Language
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::RtLod(_)
+            | Target::RtSharp(_) => {}
         }
     }
 }

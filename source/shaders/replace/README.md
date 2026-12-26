@@ -21,6 +21,21 @@ far structure) and their `cell_sun.hlsli`. 16 sun rays per light grid cell for t
 stop flickering. They store a share of the light, which only programs translated with `larp-shader`'s `cell_sun.rs` read
 right, so don't use these two with an older `larp.exe`.
 
+Also ours: `0873f80dd84a3c5c` (`CS_RaytraceShadows_Mixed`), the sun ray of what reflections show. It looks through the
+world near by (with the fix `sun` in `larp-hle`'s `rtultra/fixes.rs`; the game's own only saw people, vehicles and the far
+city) and tests leaves, fences and nets by their alpha.
+
+It also has `second_ray.hlsli`: what an office window or a car mirrors when it is itself seen in a mirror. On for windows
+and cars; the F10 menu or `mirror 0`, `1` (windows and cars) or `2` (everything smooth) in the live folder's `switch.txt`
+changes it. `crates/larp-gpu/src/mirror.rs` has the rest.
+
+That pass runs as nine small programs (`.compute.split1` to `.split9`) and then its later parts (`.compute.after...`); the
+plain `.compute.hlsl` and `.compute.after.hlsl` are the same work in two big ones. They ship as one set: together, and only with
+the `larp.exe` built from the same source.
+
+One rule for changes here: never pick a descriptor heap slot inside `&&`, `||`, `?:` or an `if` that depends on what a ray hit.
+Use `select()` with real slots. The compiler makes a jump of the others, and the card can hang on it.
+
 ## Building
 
 `apps/larp/build.rs` compiles every `<hash>.<stage>.hlsl` here into `target/shader-replace/`

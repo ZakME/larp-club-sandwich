@@ -174,6 +174,33 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
+        crate::dim::patch(&mut code);
+        crate::hit_sun::patch(&mut code);
+        crate::coat::patch(self.code.len(), &mut code);
+        crate::grass_sun::patch(&mut code, self.code.len());
+        crate::grass_f0::patch(&mut code, self.code.len());
+        crate::grass_normal::patch(&mut code, self.code.len());
+        crate::around::patch(&mut code, self.code.len());
+        crate::look::patch(&mut code, self.code.len());
+        crate::rough::patch(&mut code, self.code.len());
+        crate::detail::patch(&mut code, self.code.len());
+        crate::uber_normal::patch(&mut code, self.code.len());
+        crate::wet_weight::patch(&mut code, self.code.len());
+        crate::lamp_share::patch(&mut code, self.code.len());
+        crate::person::patch(&mut code, self.code.len());
+        crate::seat::patch(&mut code, self.code.len());
+        if crate::haze_path::patch(&mut code, self.code.len()) {
+            crate::air_sky::patch(&mut code, self.code.len());
+        }
+        crate::low_sky::patch(&mut code, self.code.len());
+        crate::even_light::patch(&mut code, self.code.len());
+        crate::cell_lamps::patch(&mut code, self.code.len());
+        crate::own_sun::patch(&mut code);
+        crate::cable_width::patch(&mut code, self.code.len());
+        crate::cable_look::patch(&mut code, self.code.len());
+        crate::paint_layers::patch(&mut code, self.code.len());
+        crate::paint_tint::patch(&mut code, self.code.len());
+        crate::paint_mix::patch(&mut code, self.code.len());
         crate::tile_alloc::patch_on(self.stage, self.wave64, &mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {

@@ -244,6 +244,18 @@ pub fn mesh_report_slot() -> u32 {
     heap_view_slot() + 2
 }
 
+/// The view-heap slot of the second reflections' answers ([`crate::mirror`]), a raw writable
+/// buffer; null while the host has them off.
+pub fn mirror_slot() -> u32 {
+    heap_view_slot() + 3
+}
+
+/// The slot after it: what the host tells the pass that makes the answers
+/// (`shaders/replace/second_ray.hlsli`), a raw buffer in memory the CPU maps.
+pub fn mirror_words_slot() -> u32 {
+    heap_view_slot() + 4
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the

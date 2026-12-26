@@ -206,6 +206,9 @@ struct Heap {
     /// carries the slot is found by while its owner is the record's set.
     /// Null once the slot went back.
     framed: Box<[AtomicPtr<Framed>]>,
+    /// (local) Of each staging slot, the kept view that has it, null with
+    /// none: what [`hold`] finds a slot's view by.
+    kept: Box<[AtomicPtr<Kept>]>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Heap {}
@@ -240,6 +243,7 @@ pub(crate) fn use_region(
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+        kept: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
     });
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
@@ -1072,6 +1076,10 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
+        // (No list that could ask for it is live any more, [`hold`].)
+        if let Some(at) = heap().and_then(|heap| heap.kept.get(self.staged.slot as usize)) {
+            let _ = at.compare_exchange(std::ptr::from_mut(self), std::ptr::null_mut(), AcqRel, Relaxed);
+        }
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
@@ -2212,7 +2220,45 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         target,
         used: AtomicU64::new(0),
     });
+    heap.kept[slot as usize].store(Arc::as_ptr(&kept).cast_mut(), Release);
     Ok((kept, mip_stamp))
+}
+
+/// (local) A kept view held for lists recorded after the one that found it:
+/// its slot stays its own and its host resource stays, whatever the title
+/// releases and however long no list names it. Let go it ends as every kept
+/// view does ([`retire`]), so a list that read the slot's number while it was
+/// held, and was live then, has its view until it has run. For slots a
+/// program is told by number (`crate::mirror`, `crate::rr_sun`).
+pub(crate) struct Hold(Option<Arc<Kept>>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(kept) = self.0.take() {
+            retire(Ended::Kept(kept));
+        }
+    }
+}
+
+/// (local) Holds the view in slot `index` of the view heap, which a table's
+/// list of the live list `live` names. None for a slot that no kept view
+/// has: a view of per-frame memory, whose set ends with its thread's frame,
+/// or a single slot of the list's own.
+pub(crate) fn hold(index: u32, live: &Live) -> Option<Hold> {
+    if live.serial() == 0 {
+        return None;
+    }
+    let kept = heap()?.kept.get(numbered(index)?)?.load(Acquire).cast_const();
+    if kept.is_null() {
+        return None;
+    }
+    // SAFETY: made by an `Arc` ([`make_kept`]) and not dropped yet: `live`
+    // found the view, so it is let go only after `live` ends (the module
+    // notes, "The order of lists").
+    Some(Hold(Some(unsafe {
+        Arc::increment_strong_count(kept);
+        Arc::from_raw(kept)
+    })))
 }
 
 /// (`LARP_VIEW_SHAPES`, `super::setnames`) Whether `view`, a placed buffer
@@ -2930,6 +2976,32 @@ mod released_retire_tests {
         assert!(weak.upgrade().is_some(), "a live list may still name it");
         list.end();
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_held_view_outlives_its_entry_and_then_waits_for_live_lists() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_held_view_outlives_its_entry_and_then_waits_for_live_lists"),
+            None,
+            check_held_view,
+        );
+    }
+
+    fn check_held_view() {
+        let (i, generation) = (3 * PAGE as u32 + 8, 7);
+        let weak = hold(i, generation);
+        let held = Hold(Some(weak.upgrade().unwrap()));
+        forgot(i, generation);
+        retire_released(&[(i, generation)]);
+        assert!(weak.upgrade().is_some(), "its entry let it go, with no list live, and the hold keeps it");
+        let mut reader = Live::default();
+        reader.begin();
+        drop(held);
+        assert!(weak.upgrade().is_some(), "a list live before the hold ended may read it");
+        reader.end();
+        assert!(weak.upgrade().is_none());
+        // Nothing is held for a list that is not live.
+        assert!(super::hold(0, &Live::default()).is_none());
     }
 
     #[test]

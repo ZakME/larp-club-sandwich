@@ -43,7 +43,53 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
-&[
+// An instance's record (what the shaders read of a thing: 68 bytes of transform, tint and so on) is a number in its
+// ID. It was 13 bits, 10 to 22, so 8,191 things in all; `larp-hle`'s `rtultra/records.rs`
+// makes it 14 and moves the flag that was bit 23 to bit 23 of the instance's other 24 bits,
+// its contribution, which the title leaves 0. Here is every instruction that takes one of
+// them apart: the record's `v_bfe_u32` (two are `s_bfe_u32`) with 14 for 13, and where a
+// contribution went on with all its 24 bits (`v_and_b32 .., 0xffffff`), its own 14. The
+// programs that test the flag read the contribution for the ID there (`sites/table`, "the
+// flag"). Found in all 26,503 programs of the title: no other takes 13 bits from 10 up.
+const RECORD_BITS: &[(usize, u64, &[(usize, u32)])] = include!("record_bits.rs");
+const ROWS: &[Code] = &[
+    // CS_RayMiss (06bb6e728c7c99bf and the small b7953a05b189dfc1), the sky where a reflection meets nothing, multiplies the camera's
+    // sky by the constants' +0x71c: 1 by day, 4.8 at 22:30. The street's sky has no such factor. Glass takes 1 (0x684: only where the
+    // rays are the reflections', s6 = 1; the light probes keep the title's number). What the sky lacked besides is the city's own
+    // light in the air, which the reflections' sun ray pass adds (`shaders/replace/air_city.hlsli`).
+    Code {
+        len: 23104,
+        fnv: 0x4567_2417_1404_4eb8,
+        from: 0x684,
+        to: 0x6b8,
+        every_host: true,
+        words: &[
+            0xBF07_8206, // s_cmp_lg_u32 s6, 2
+            0xBF85_0005, // s_cbranch_scc1 +0x6a0
+            0xF408_0302, 0xFA00_1020, // s_load_dwordx4 s[12:15], s[4:5], 0x1020
+            0xF420_0086, 0xFA00_030C, // s_buffer_load_dword s2, s[12:15], 0x30c (the s_waitcnt ahead of it is gone: nothing here waits)
+            0xBF82_0006, // s_branch +0x6b8
+            0xF408_0302, 0xFA00_0320, // s_load_dwordx4 s[12:15], s[4:5], 0x320
+            0xF420_0086, 0xFA00_071C, // s_buffer_load_dword s2, s[12:15], 0x71c
+            0xBF06_8106, // s_cmp_eq_u32 s6, 1
+            0x8502_02F2, // s_cselect_b32 s2, 1.0, s2
+        ],
+    },
+    // CS_DeferredFallbacksAlpha_SkyProbe (b7953a05b189dfc1): the same number for glass whose pixel got no ray.
+    Code { len: 16064, fnv: 0x1ab7_edd3_93fe_aa76, from: 0xf38, to: 0xf40, words: &[0xBEDC_03F2, 0xBF80_0000], every_host: true }, // s_mov_b32 s92, 1.0 (was s_buffer_load_dword s92, +0x71c)
+    // CSComputeCrossCardTree (ced45910ad577dcb) makes the two crossed squares that stand in for one kind of plant in the
+    // ray-tracing structures, 12 by 12 tiles each. It drew every triangle together towards one corner, by how solid the
+    // plant's picture is at its three corners: right for rays that take what they hit as solid, but for those that look at the picture
+    // it left holes and bent the rest (palms torn along straight lines). Now a tile is whole or, where the picture's
+    // level 4 has nothing near it, not there.
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x3c4, to: 0x3c8, words: &[0x7E2E_02F6], every_host: true }, // v_mov_b32 v23, 4.0
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x3d0, to: 0x3d4, words: &[0xF090_0208], every_host: true }, // image_sample_l in place of _lz: level 4, about a tile
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x434, to: 0x438, words: &[0x7E26_02F6], every_host: true }, // v_mov_b32 v19, 4.0
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x440, to: 0x444, words: &[0xF090_0208], every_host: true }, // the same
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x4ac, to: 0x4b0, words: &[0x7E20_02F6], every_host: true }, // v_mov_b32 v16, 4.0
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x4b8, to: 0x4bc, words: &[0xF090_0208], every_host: true }, // the same
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x4d0, to: 0x4d4, words: &[0x2018_1913], every_host: true }, // v_max_f32 v12, v19, v12 (was: which corner)
+    Code { len: 1600, fnv: 0x0ae1_5cdb_2c49_596f, from: 0x4dc, to: 0x4e0, words: &[0x7E18_450C], every_host: true }, // v_ceil_f32 v12, v12
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
     // (#533). Full resolution dispatches four groups per tile. Half resolution
     // still doubles coordinates.
@@ -2624,5 +2670,866 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xFA00_0040, 0xBE8D_0380,
         ],
     },
-]
+    // Grass in reflections (`larp-hle`'s `rtultra/grass.rs`): its instances have a mask bit of their own, 0x02, that no other
+    // thing has and no ray that takes what it hits as solid asks for. Here the masks of the rays of the six CS_RaytraceVBuffer
+    // programs with it: 0xc7 for 0xc5 (water; the literal of a v_mov_b32) and 0xd7 for 0xd5 (the literal of a v_cndmask_b32).
+    // RayBinning_Mixed_WithFar (6d7fe7745ab9c6d8)
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x394, to: 0x398, words: &[0x000000C7] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x438, to: 0x43c, words: &[0x000000D7] },
+    // RayBinning_Mixed (41d9434155880e8a)
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x394, to: 0x398, words: &[0x000000C7] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x438, to: 0x43c, words: &[0x000000D7] },
+    // RayBinning_Shared (08e50a381bf0a55d)
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x394, to: 0x398, words: &[0x000000C7] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x438, to: 0x43c, words: &[0x000000D7] },
+    // RayBinning_Shared_WithFar (8e5d070d8d4793ea)
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x394, to: 0x398, words: &[0x000000C7] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x438, to: 0x43c, words: &[0x000000D7] },
+    // ShaderBinning_WithFar (381ef16494cc782d)
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x470, to: 0x474, words: &[0x000000C7] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x510, to: 0x514, words: &[0x000000D7] },
+    // ShaderBinning (0fa0a1fcb90a8d21)
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x470, to: 0x474, words: &[0x000000C7] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x510, to: 0x514, words: &[0x000000D7] },
+    // The leaves of trees in the water's reflections (the water's copy of the leaf test in the six
+    // CS_RaytraceVBuffer programs; the glass's and the opaque one has neither). It read their
+    // holes from level 3 of the texture whatever the distance, and one texel without a leaf took
+    // all of a ray's tests, so the second card of a crown was solid: a tree in the water was a
+    // few big blobs. Now the level is the one the lines above work out for everything else, and a
+    // texel costs one test. The two rows of each copy, as in the first:
+    // v_mov_b32 v63, v67 (v_cndmask_b32 v63, v67, 3.0, vcc: vcc is "a tree") and
+    // v_mov_b32 v63, 1 (v_cndmask_b32 v63, 1, v19, vcc: v19 is how many a ray may).
+    // CS_RaytraceVBuffer_RayBinning_Mixed_WithFar (6d7fe7745ab9c6d8)
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1a00, to: 0x1a0c, words: &[0x7E7E_0343] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1a4c, to: 0x1a50, words: &[0x7E7E_0281] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x34d4, to: 0x34e0, words: &[0x7E88_0348] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x351c, to: 0x3520, words: &[0x7E88_0281] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7124, to: 0x7130, words: &[0x7E84_0346] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x716c, to: 0x7170, words: &[0x7E84_0281] },
+    // RayBinning_Mixed (41d9434155880e8a)
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1b14, to: 0x1b20, words: &[0x7E86_0347] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1b5c, to: 0x1b60, words: &[0x7E86_0281] },
+    // RayBinning_Shared (08e50a381bf0a55d)
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1c88, to: 0x1c94, words: &[0x7E80_0344] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1cd4, to: 0x1cd8, words: &[0x7E80_0281] },
+    // RayBinning_Shared_WithFar (8e5d070d8d4793ea)
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1b50, to: 0x1b5c, words: &[0x7E78_0340] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1b9c, to: 0x1ba0, words: &[0x7E78_0281] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5150, to: 0x515c, words: &[0x7E7E_0343] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x519c, to: 0x51a0, words: &[0x7E7E_0281] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x67a8, to: 0x67b4, words: &[0x7E7E_0343] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x67f4, to: 0x67f8, words: &[0x7E7E_0281] },
+    // ShaderBinning_WithFar (381ef16494cc782d)
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1c38, to: 0x1c44, words: &[0x7E78_0340] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1c84, to: 0x1c88, words: &[0x7E78_0281] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5248, to: 0x5254, words: &[0x7E7E_0343] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5294, to: 0x5298, words: &[0x7E7E_0281] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x68a0, to: 0x68ac, words: &[0x7E7E_0343] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x68ec, to: 0x68f0, words: &[0x7E7E_0281] },
+    // ShaderBinning (0fa0a1fcb90a8d21)
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1d60, to: 0x1d6c, words: &[0x7E80_0344] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1dac, to: 0x1db0, words: &[0x7E80_0281] },
+    // How far what a reflection ray hit moved since the last frame (its triangle's corners' own velocities, or its part's) is worked
+    // out for the opaque surfaces' rays only: glass and water jump over it. Without the jump every kind has it, for Ray Reconstruction
+    // (`larp-gpu`'s `rr_objects`, which gives the glass's and the water's trace a picture to put it in: theirs is one texel big, and
+    // takes no harm). Nothing read behind it is written in it (looked at along every path from 0xb37c).
+    // CS_RaytraceVBuffer_RayBinning_Mixed_WithFar (6d7fe7745ab9c6d8): s_nop 0 (s_cbranch_vccnz 0xb37c)
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0xab60, to: 0xab64, words: &[0xBF80_0000] },
+    // A picture with holes (a lattice, a fence, a vent): on the street a pixel is there when its alpha is over a number that is another
+    // one for every pixel and frame, so a hole of alpha 0.5 is half see-through; here every alpha over 0.1 was solid, and a shutter's
+    // lattice a flat plate. A part with a limit just under 0.1 (0x3DCC_4120: `larp-hle`'s `rtultra/cutouts.rs`) gets such a number,
+    // out of the place on the triangle, which is another one every frame as the picture is shifted. Paint, whose limit the walk has
+    // divided by the corners' alpha, gets the number over that alpha: so it is met as often as its alpha says. (The factors:
+    // with bigger ones a float has so few steps left that one ray in sixty gets a 0, and hits what is not there. In the walks for water
+    // the limit is 0.1 for all, so there these words do nothing yet.)
+    // The random number is taken by the lower half of the part's own limit, which is the upper half of the float 10 / opacity
+    // (`larp-hle`'s `rtultra/opacity.rs`); limits without a chance have 0 or less there. All other rays only compare with it: 0.1.
+    // (The branch to it is the word after `v_cmp_ne_u32 vcc_lo, 0, v95` in the rows above, 0x7D8A_BE80.)
+    // 6d7fe7745ab9c6d8
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1b00, to: 0x1b34, words: &[0x02C4_C55E, 0x58C0_7B3C, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_FC66] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x35d0, to: 0x3604, words: &[0x02C4_C55E, 0x58C0_8541, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_FC1E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4684, to: 0x4688, words: &[0xBF82_003E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4688, to: 0x46bc, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_FCA7] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6044, to: 0x6048, words: &[0xBF82_003E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6048, to: 0x607c, words: &[0x02C4_C544, 0x58C0_8340, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_8890, 0x10C0_C163, 0x7D12_8880, 0xBF80_0000, 0x0288_C162, 0xBF82_FC65] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7220, to: 0x7254, words: &[0x02C4_C55E, 0x58C0_813F, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_FC68] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8854, to: 0x8858, words: &[0xBF82_003E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8858, to: 0x888c, words: &[0x02C4_C541, 0x58C0_7F3E, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_8290, 0x10C0_C163, 0x7D12_8280, 0xBF80_0000, 0x0282_C162, 0xBF82_FCA5] },
+    // 41d9434155880e8a
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1c14, to: 0x1c48, words: &[0x02C4_C55E, 0x58C0_8340, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_FC0B] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x32ac, to: 0x32b0, words: &[0xBF82_003E] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x32b0, to: 0x32e4, words: &[0x02C4_C541, 0x58C0_7F3E, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_8290, 0x10C0_C163, 0x7D12_8280, 0xBF80_0000, 0x0282_C162, 0xBF82_FC53] },
+    // 08e50a381bf0a55d
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x10c8, to: 0x10fc, words: &[0x02C4_C55E, 0x58C0_7D3D, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_0347] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2938, to: 0x296c, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_0302] },
+    // 8e5d070d8d4793ea
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x10e0, to: 0x1114, words: &[0x02C4_C55E, 0x58C0_7539, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_02F3] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x282c, to: 0x2860, words: &[0x02C4_C53C, 0x58C0_7539, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7890, 0x10C0_C163, 0x7D12_7880, 0xBF80_0000, 0x0278_C162, 0xBF82_02B9] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x45b8, to: 0x45ec, words: &[0x02C4_C55E, 0x58C0_7B3C, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_033D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5d48, to: 0x5d74, words: &[0x02BC_C55E, 0x10C0_78FF, 0x42C3_75C3, 0x06C0_7B60, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C15E, 0xBF82_02F1] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7b70, to: 0x7ba4, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_02FC] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x91dc, to: 0x9210, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_02B9] },
+    // 381ef16494cc782d
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x11c8, to: 0x11fc, words: &[0x02C4_C55E, 0x58C0_7539, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_02F3] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2924, to: 0x2958, words: &[0x02C4_C53C, 0x58C0_7539, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7890, 0x10C0_C163, 0x7D12_7880, 0xBF80_0000, 0x0278_C162, 0xBF82_02B9] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x46b0, to: 0x46e4, words: &[0x02C4_C55E, 0x58C0_7B3C, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_033D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5e40, to: 0x5e6c, words: &[0x02BC_C55E, 0x10C0_78FF, 0x42C3_75C3, 0x06C0_7B60, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C15E, 0xBF82_02F1] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7c68, to: 0x7c9c, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_02FC] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x92d4, to: 0x9308, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_02B9] },
+    // 0fa0a1fcb90a8d21
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x11a0, to: 0x11d4, words: &[0x02C4_C55E, 0x58C0_7D3D, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x10C0_C0FF, 0x4120_0000, 0x7C04_BCFF, 0x3DCC_CCCE, 0x02BC_C162, 0xBF82_0347] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2a10, to: 0x2a44, words: &[0x02C4_C53E, 0x58C0_793B, 0x42C3_75C3, 0x10C0_C0FF, 0x4419_4666, 0x7EC0_4160, 0x10C0_C560, 0x34C6_7C90, 0x10C0_C163, 0x7D12_7C80, 0xBF80_0000, 0x027C_C162, 0xBF82_0302] },
+    // Far plants' stand-ins, soft edges. The street draws them with a pattern against their alpha (`PS_Octa`), so a texel half covered
+    // is half see-through; here every alpha over 0.4 was solid, and a palm's leaves thick, with a wavy outline. So the limit is
+    // 0.16 to 0.96, another number for every ray, made as the holes' above. (The traces in packets have no words left for it.)
+    // 6d7fe7745ab9c6d8
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1b34, to: 0x1b60, words: &[0x10C6_78FF, 0x42C3_75C3, 0x06C6_7B63, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FC2A] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3604, to: 0x3630, words: &[0x10C6_82FF, 0x42C3_75C3, 0x06C6_8563, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FBE2] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x46bc, to: 0x46e8, words: &[0x10C6_76FF, 0x42C3_75C3, 0x06C6_7963, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FC6B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x607c, to: 0x60a8, words: &[0x10C6_80FF, 0x42C3_75C3, 0x06C6_8363, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FC29] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7254, to: 0x7280, words: &[0x10C6_7EFF, 0x42C3_75C3, 0x06C6_8163, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FC2C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x888c, to: 0x88b8, words: &[0x10C6_7CFF, 0x42C3_75C3, 0x06C6_7F63, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FC69] },
+    // 41d9434155880e8a
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1c48, to: 0x1c74, words: &[0x10C6_80FF, 0x42C3_75C3, 0x06C6_8363, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FBCF] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x32e4, to: 0x3310, words: &[0x10C6_7CFF, 0x42C3_75C3, 0x06C6_7F63, 0x10C6_C6FF, 0x4419_4666, 0x7EC6_4163, 0xD54B_0063, 0x03E1_FF63, 0x3F4C_CCCD, 0x7C0C_C76B, 0xBF82_FC17] },
+    // Pictures and paint in the reflection traces. Far plants are squares with a picture (part dword1 bit 0x10), put in as
+    // solid by the title; `larp-hle`'s `rtultra/plants.rs` (`SQUARES`) lets them be asked, and here the picture says where
+    // the plant is, at its finest level. And paint on the road (part dword0 bit 0x400, `rtultra/paint.rs`) is there where its
+    // texture's alpha times its corners' is over the limit, not the texture's alone. Every walk of the six programs but the
+    // last, which is not for reflections. In dead code where the console's walk was.
+    // A stencil decal is drawn by its other texture's red (`standard_tnt`'s copy, `paint.rs`), so its alpha and red are asked together:
+    // a part of program 0xD9 takes its second UV set and weighs alpha + red, one of any other program its alpha as before.
+    // 6d7fe7745ab9c6d8, sites 0, 1, 2, 3, 4, 5
+    // water: decals without the test flag are tested too by the rows at 0x13cc, 0x2e8c, 0x6adc; leave those out and they stay solid there
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0xb98, to: 0xb9c, words: &[0xBF82_0069] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0xb9c, to: 0xd40, words: &[0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB054_01B6, 0xBED5_03FF, 0x00C0_0000, 0xBED6_03FF, 0x1450_0000, 0xBED7_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E98_0564, 0xD4D2_007E, 0x0202_C84C, 0xF40C_1305, 0x9800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02B3_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_03CB, 0xD501_0040, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0311, 0x7D84_38C1, 0xD4C2_0003, 0x0002_80C1, 0x8703_036A, 0x8A03_6703, 0xBF82_01D5, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34D, 0xD543_0063, 0x0582_C349, 0xD543_0064, 0x0582_C34A, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C545, 0x56C4_C73C, 0x56C4_C93D, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_038D, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_02B8, 0x7EBE_0340, 0x7EC0_0341, 0x7EC2_0345, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034B, 0x7ECA_034C, 0x7ECC_034D, 0xBEE9_036A, 0x3880_8AB0, 0x7E82_0349, 0xBF82_017A, 0xBF8C_3F70, 0xBF82_01DA, 0xBF8C_3F70, 0x7EB6_034C, 0x7E80_035F, 0x7E82_0360, 0x7E8A_0361, 0x7E90_0362, 0x7E92_0363, 0x7E96_0364, 0x7E98_0365, 0x7E9A_0366, 0xBF82_036A] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0xf58, to: 0xf5c, words: &[0xBF82_0061] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0xf5c, to: 0x10e0, words: &[0xBEFE_0311, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0x7D84_80C1, 0x876A_676A, 0x877E_6A7E, 0xBF88_FF1A, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8015_645F, 0xE030_2038, 0x8015_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0565, 0xD4D2_007E, 0x0202_CA54, 0xF408_1505, 0xA800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8015_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33C, 0x06D0_7B68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_78F2, 0x08D4_7B6A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7967, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0xBF82_FEAF] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x11ec, to: 0x11f0, words: &[0xBF82_FEBB] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1264, to: 0x1268, words: &[0xBF82_0223] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x12e8, to: 0x12f0, words: &[0x7E84_0334, 0xBF82_0004] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x12f4, to: 0x1300, words: &[0xDC30_8000, 0x5A7D_0040, 0xBF82_FE83] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1300, to: 0x1308, words: &[0x3682_B4FF, 0x0000_03FF] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1370, to: 0x1374, words: &[0xBF82_FEFA] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x13cc, to: 0x13d0, words: &[0x7DAA_835C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1448, to: 0x144c, words: &[0x7E98_035B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1474, to: 0x1478, words: &[0xBF82_001B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x14e0, to: 0x14e4, words: &[0xBF82_FE0C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1794, to: 0x179c, words: &[0xE030_100C, 0x8004_476C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x17b8, to: 0x17bc, words: &[0xBF82_FD1D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1a30, to: 0x1a3c, words: &[0xF090_090A, 0x02C4_6E40, 0x0000_3F41] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1a44, to: 0x1a48, words: &[0xBF8C_3F70] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1a50, to: 0x1a54, words: &[0x56DE_DD6D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1a54, to: 0x1a5c, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1ae4, to: 0x1ae8, words: &[0xBF82_003E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x1ae8, to: 0x1b00, words: &[0xBEEA_0369, 0x3890_8AB4, 0xBF82_FDBF, 0x4A80_8141, 0x7EBA_0340, 0xBF82_FDDA] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2548, to: 0x254c, words: &[0xBF82_0069] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x254c, to: 0x26f0, words: &[0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB054_01B6, 0xBED5_03FF, 0x00C0_0000, 0xBED6_03FF, 0x1450_0000, 0xBED7_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E98_0564, 0xD4D2_007E, 0x0202_C84C, 0xF40C_1305, 0x9800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02B3_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_0413, 0xD501_0046, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0311, 0x7D84_8CC1, 0x8903_C16A, 0x8803_0337, 0x8903_C103, 0x8A03_6703, 0xBF82_0219, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C351, 0xD543_0063, 0x0582_C34C, 0xD543_0064, 0x0582_C34F, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C54A, 0x56C4_C741, 0x56C4_C942, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_03D5, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_A482, 0xBF82_02FC, 0x7EBE_0345, 0x7EC0_0346, 0x7EC2_034A, 0x7EC4_034B, 0x7EC6_034C, 0x7EC8_0350, 0x7ECA_0351, 0x7ECC_0352, 0xBEE9_036A, 0x388A_94B0, 0x7E8C_034C, 0xBF82_0172, 0xBF8C_3F70, 0xBF82_021E, 0xBF8C_3F70, 0x7EB6_0351, 0x7E8A_035F, 0x7E8C_0360, 0x7E94_0361, 0x7E96_0362, 0x7E98_0363, 0x7EA0_0364, 0x7EA2_0365, 0x7EA4_0366, 0xBF82_03B2] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x28f0, to: 0x28f4, words: &[0xBF82_0061] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x28f4, to: 0x2a78, words: &[0xBEFE_0311, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0x7D84_8CC1, 0x876A_676A, 0x877E_6A7E, 0xBF88_FF20, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8015_645F, 0xE030_2038, 0x8015_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0565, 0xD4D2_007E, 0x0202_CA54, 0xF408_1505, 0xA800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8015_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D341, 0x06D0_8568, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_82F2, 0x08D4_856A, 0xD54B_0067, 0x059E_D36A, 0x06CE_8367, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0xBF82_FEB5] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2b84, to: 0x2b88, words: &[0xBF82_FEC1] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2bfc, to: 0x2c00, words: &[0xBF82_0271] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2c78, to: 0x2c80, words: &[0x7E92_0339, 0xBF82_0004] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2c84, to: 0x2c90, words: &[0xDC30_8000, 0x5A7D_0045, 0xBF82_FE8B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2c90, to: 0x2c98, words: &[0x3690_B4FF, 0x0000_03FF] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2e30, to: 0x2e34, words: &[0xBF82_FEB0] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2e8c, to: 0x2e90, words: &[0x7DAA_8F5C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2f08, to: 0x2f0c, words: &[0x7EA2_035B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2f34, to: 0x2f38, words: &[0xBF82_001B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x2fa0, to: 0x2fa4, words: &[0xBF82_FDC8] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3254, to: 0x325c, words: &[0xE030_100C, 0x8004_4B6C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3278, to: 0x327c, words: &[0xBF82_FCD9] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3500, to: 0x350c, words: &[0xF090_090A, 0x00E4_6E45, 0x0000_4446] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3514, to: 0x3518, words: &[0xBF8C_3F70] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3520, to: 0x3524, words: &[0x56DE_DD6D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3524, to: 0x352c, words: &[0x7C06_DF5E, 0x7E90_036F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x35b4, to: 0x35b8, words: &[0xBF82_003E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x35b8, to: 0x35d0, words: &[0xBEEA_0369, 0x3896_94B4, 0xBF82_FD71, 0x4A8C_8B46, 0x7EBA_0346, 0xBF82_FD8C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3828, to: 0x382c, words: &[0xBF82_0069] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x382c, to: 0x39bc, words: &[0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB054_01B6, 0xBED5_03FF, 0x00C0_0000, 0xBED6_03FF, 0x1450_0000, 0xBED7_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E98_0564, 0xD4D2_007E, 0x0202_C84C, 0xF40C_1305, 0x9800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02B3_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_038A, 0xD501_0040, 0x01A9_8280, 0x7E7C_0322, 0xBF82_0000, 0x8A7E_6747, 0x7D8C_2722, 0x7E80_02C1, 0x7E7C_0322, 0x8811_0F6A, 0x8911_C111, 0x877E_117E, 0xBF88_032B, 0xBF82_01A7, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34C, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C349, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_034C, 0x067C_DB3E, 0x7D84_8C82, 0xBF82_025E, 0x7EBE_0344, 0x7EC0_0347, 0x7EC2_0348, 0x7EC4_034A, 0x7EC6_034B, 0x7EC8_034C, 0xBEE9_036A, 0x388E_88B0, 0xBF82_0321, 0xBF8C_3F70, 0xBF82_0183, 0xBF8C_3F70, 0x7EB6_034B, 0x7E88_035F, 0x7E8E_0360, 0x7E90_0361, 0x7E94_0362, 0x7E96_0363, 0x7E98_0364, 0xBEEA_0369, 0x388E_88B4, 0xBF82_0131] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3be8, to: 0x3bec, words: &[0xBF82_0061] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3bec, to: 0x3d6c, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0xBEC7_037E, 0x877E_6A7E, 0xBF88_FF1C, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1502, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8015_645F, 0xE030_2038, 0x8015_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0565, 0xD4D2_007E, 0x0202_CA54, 0xF408_1505, 0xA800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8015_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7767, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0xBF82_FEB0] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3e7c, to: 0x3e80, words: &[0xBF82_FEB9] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3f44, to: 0x3f48, words: &[0xBF82_FF29] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3f90, to: 0x3f94, words: &[0x7E96_035B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x3f94, to: 0x3f98, words: &[0xBF82_001B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4000, to: 0x4004, words: &[0xBF82_FE63] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x42b4, to: 0x42bc, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x42d8, to: 0x42dc, words: &[0xBF82_FD7B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4538, to: 0x4544, words: &[0xF090_090A, 0x02C4_6E3F, 0x0000_4240] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x454c, to: 0x4550, words: &[0xBF8C_3F70] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4554, to: 0x4558, words: &[0x56DE_DD6D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4558, to: 0x455c, words: &[0x7C0C_7D6F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x4564, to: 0x4568, words: &[0x7C12_7D6F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x45fc, to: 0x460c, words: &[0x7E36_0333, 0x364C_B4FF, 0x0000_03FF, 0xBF82_0005] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x460c, to: 0x4618, words: &[0xDC30_8000, 0x5A7D_0047, 0xBF82_FCDC] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x50e0, to: 0x50e4, words: &[0xBF82_0069] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x50e4, to: 0x527c, words: &[0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB054_01B6, 0xBED5_03FF, 0x00C0_0000, 0xBED6_03FF, 0x1450_0000, 0xBED7_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E98_0564, 0xD4D2_007E, 0x0202_C84C, 0xF40C_1305, 0x9800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02B3_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_03CC, 0xD501_0047, 0x01A9_8280, 0x7E92_0322, 0xBF82_0000, 0x8A7E_6746, 0x7D8C_2722, 0x7E8E_02C1, 0x7E92_0322, 0x8810_376A, 0x8910_C110, 0x877E_107E, 0xBF88_032D, 0xBF82_01A1, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C352, 0xD543_0063, 0x0582_C34F, 0xD543_0064, 0x0582_C34E, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C54B, 0x56C4_C740, 0x56C4_C941, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C544, 0x7D8A_BE80, 0xBF82_038E, 0x0688_DB44, 0x7D84_9A82, 0xBF82_025A, 0x7EBE_0344, 0x7EC0_034E, 0x7EC2_034F, 0x7EC4_0350, 0x7EC6_0351, 0x7EC8_0352, 0x7ECA_0353, 0xBEE9_036A, 0x3888_86B0, 0xBF82_0362, 0xBF8C_3F70, 0xBF82_017C, 0xBF8C_3F70, 0x7EB6_0351, 0x7E88_035F, 0x7E9C_0360, 0x7E9E_0361, 0x7EA0_0362, 0x7EA2_0363, 0x7EA4_0364, 0x7EA6_0365, 0xBEEA_0369, 0x3888_86B4, 0xBF82_0129] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5488, to: 0x548c, words: &[0xBF82_0061] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x548c, to: 0x560c, words: &[0xE034_2000, 0x800A_5F46, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0xBEC6_037E, 0x877E_6A7E, 0xBF88_FF22, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1502, 0xFA00_0020, 0xE030_200C, 0x800A_6246, 0xE030_2054, 0x800A_6346, 0xBF8C_C07F, 0xE030_2030, 0x8015_645F, 0xE030_2038, 0x8015_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0565, 0xD4D2_007E, 0x0202_CA54, 0xF408_1505, 0xA800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8015_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D340, 0x06D0_8368, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_80F2, 0x08D4_836A, 0xD54B_0067, 0x059E_D36A, 0x06CE_8167, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0xBF82_FEB6] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x571c, to: 0x5720, words: &[0xBF82_FEBF] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x57e4, to: 0x57e8, words: &[0xBF82_FF29] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5830, to: 0x5834, words: &[0x7EA2_035B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5834, to: 0x5838, words: &[0xBF82_001D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x58a4, to: 0x58a8, words: &[0xBF82_FE69] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5b5c, to: 0x5b64, words: &[0xE030_100C, 0x8004_4D6C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5b80, to: 0x5b84, words: &[0xBF82_FD7F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5df8, to: 0x5e04, words: &[0xF090_090A, 0x00E4_6E46, 0x0000_4947] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5e0c, to: 0x5e10, words: &[0xBF8C_3F70] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5e14, to: 0x5e18, words: &[0x56DE_DD6D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5e18, to: 0x5e1c, words: &[0x7C0C_896F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5e24, to: 0x5e28, words: &[0x7C12_896F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5fbc, to: 0x5fcc, words: &[0x7E4E_0338, 0x3656_B4FF, 0x0000_03FF, 0xBF82_0005] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x5fcc, to: 0x5fd8, words: &[0xDC30_8000, 0x5A7D_0044, 0xBF82_FC9B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x62c0, to: 0x62c4, words: &[0xBF82_0069] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x62c4, to: 0x6468, words: &[0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB054_01B6, 0xBED5_03FF, 0x00C0_0000, 0xBED6_03FF, 0x1450_0000, 0xBED7_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E98_0564, 0xD4D2_007E, 0x0202_C84C, 0xF40C_1305, 0x9800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02B3_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_03C9, 0xD501_0043, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0303, 0x7D84_86C1, 0x8903_C16A, 0x8803_0337, 0x8903_C103, 0x8A03_6703, 0xBF82_01CF, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C350, 0xD543_0063, 0x0582_C34C, 0xD543_0064, 0x0582_C34D, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C548, 0x56C4_C73F, 0x56C4_C940, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_038B, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_9482, 0xBF82_02B2, 0x7EBE_031E, 0x7EC0_031F, 0x7EC2_0348, 0x7EC4_034B, 0x7EC6_034C, 0x7EC8_034E, 0x7ECA_034F, 0x7ECC_0350, 0xBEE9_036A, 0x383C_90B0, 0x7E3E_034C, 0xBF82_0182, 0xBF8C_3F70, 0xBF82_01D4, 0xBF8C_3F70, 0x7EB6_034F, 0x7E3C_035F, 0x7E3E_0360, 0x7E90_0361, 0x7E96_0362, 0x7E98_0363, 0x7E9C_0364, 0x7E9E_0365, 0x7EA0_0366, 0xBF82_0368] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6668, to: 0x666c, words: &[0xBF82_0061] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x666c, to: 0x67f0, words: &[0xBEFE_0303, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0x7D84_86C1, 0x876A_676A, 0x877E_6A7E, 0xBF88_FF20, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8015_645F, 0xE030_2038, 0x8015_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0565, 0xD4D2_007E, 0x0202_CA54, 0xF408_1505, 0xA800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8015_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33F, 0x06D0_8168, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_7EF2, 0x08D4_816A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7F67, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0xBF82_FEB5] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x68fc, to: 0x6900, words: &[0xBF82_FEC1] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6974, to: 0x6978, words: &[0xBF82_0227] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6a2c, to: 0x6a3c, words: &[0x363C_B4FF, 0x0000_03FF, 0x4A3E_3C81, 0xBF82_0003] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6a3c, to: 0x6a48, words: &[0xDC30_8000, 0x5A7D_001E, 0xBF82_FE7B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6a48, to: 0x6a50, words: &[0x7E3C_0337, 0xBF82_0002] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6a80, to: 0x6a84, words: &[0xBF82_FEFA] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6adc, to: 0x6ae0, words: &[0x7DAA_895C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6b58, to: 0x6b5c, words: &[0x7E9E_035B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6b84, to: 0x6b88, words: &[0xBF82_001B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6bf0, to: 0x6bf4, words: &[0xBF82_FE12] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6ea4, to: 0x6eac, words: &[0xE030_100C, 0x8004_4A6C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x6ec8, to: 0x6ecc, words: &[0xBF82_FD23] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7150, to: 0x715c, words: &[0xF090_090A, 0x00C4_6E43, 0x0000_4244] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7164, to: 0x7168, words: &[0xBF8C_3F70] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7170, to: 0x7174, words: &[0x56DE_DD6D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7174, to: 0x717c, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7204, to: 0x7208, words: &[0xBF82_003E] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7208, to: 0x7220, words: &[0xBEEA_0369, 0x3896_90B4, 0xBF82_FDBB, 0x4A86_8744, 0x7EBA_0343, 0xBF82_FDD6] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x79f0, to: 0x79f4, words: &[0xBF82_0069] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x79f4, to: 0x7b84, words: &[0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB054_01B6, 0xBED5_03FF, 0x00C0_0000, 0xBED6_03FF, 0x1450_0000, 0xBED7_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E98_0564, 0xD4D2_007E, 0x0202_C84C, 0xF40C_1305, 0x9800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02B3_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_038C, 0xD501_0043, 0x01A9_8280, 0x7E82_0322, 0xBF82_0000, 0x8A7E_6744, 0x7D8C_2722, 0x7E86_02C1, 0x7E82_0322, 0x8811_376A, 0x8911_C111, 0x877E_117E, 0xBF88_032B, 0xBF82_01A1, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34F, 0xD543_0063, 0x0582_C34B, 0xD543_0064, 0x0582_C34C, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C547, 0x56C4_C73E, 0x56C4_C93F, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C541, 0x7D8A_BE80, 0xBF82_034E, 0x0682_DB41, 0x7D84_9282, 0xBF82_0258, 0x7EBE_0347, 0x7EC0_034A, 0x7EC2_034B, 0x7EC4_034D, 0x7EC6_034E, 0x7EC8_034F, 0xBEE9_036A, 0x3894_8EB0, 0xBF82_0317, 0xBF8C_3F70, 0xBF82_017D, 0xBF8C_3F70, 0x7EB6_034E, 0x7E8E_035F, 0x7E94_0360, 0x7E96_0361, 0x7E9A_0362, 0x7E9C_0363, 0x7E9E_0364, 0xBEEA_0369, 0x3894_8EB4, 0xBF82_012B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7d98, to: 0x7d9c, words: &[0xBF82_0061] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x7d9c, to: 0x7f1c, words: &[0xE034_2000, 0x800A_5F42, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0xBEC4_037E, 0x877E_6A7E, 0xBF88_FF22, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1502, 0xFA00_0020, 0xE030_200C, 0x800A_6242, 0xE030_2054, 0x800A_6342, 0xBF8C_C07F, 0xE030_2030, 0x8015_645F, 0xE030_2038, 0x8015_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0565, 0xD4D2_007E, 0x0202_CA54, 0xF408_1505, 0xA800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8015_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33E, 0x06D0_7F68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_7CF2, 0x08D4_7F6A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7D67, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0xBF82_FEB6] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x802c, to: 0x8030, words: &[0xBF82_FEBF] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x80f4, to: 0x80f8, words: &[0xBF82_FF29] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8140, to: 0x8144, words: &[0x7E9C_035B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8144, to: 0x8148, words: &[0xBF82_001B] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x81b0, to: 0x81b4, words: &[0xBF82_FE69] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8464, to: 0x846c, words: &[0xE030_100C, 0x8004_496C] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8488, to: 0x848c, words: &[0xBF82_FD81] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8700, to: 0x870c, words: &[0xF090_090A, 0x00C4_6E42, 0x0000_4543] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8714, to: 0x8718, words: &[0xBF8C_3F70] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x871c, to: 0x8720, words: &[0x56DE_DD6D] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x8720, to: 0x8724, words: &[0x7C0C_836F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x872c, to: 0x8730, words: &[0x7C12_836F] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x879c, to: 0x87ac, words: &[0x7E3E_0336, 0x363C_B4FF, 0x0000_03FF, 0xBF82_0003] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x87ac, to: 0x87b8, words: &[0xDC30_8000, 0x5A7D_004A, 0xBF82_FCE6] },
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0x87b8, to: 0x87c0, words: &[0x4A3C_3C81, 0xBF82_0002] },
+    // 41d9434155880e8a, sites 0, 1
+    // water: decals without the test flag are tested too by the rows at 0x149c; leave those out and they stay solid there
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0xb40, to: 0xb44, words: &[0xBF82_0069] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0xb44, to: 0xce8, words: &[0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB050_01B6, 0xBED1_03FF, 0x00C0_0000, 0xBED2_03FF, 0x1450_0000, 0xBED3_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E88_0564, 0xD4D2_007E, 0x0202_C844, 0xF40C_1105, 0x8800_0000, 0xBF8C_C07F, 0xF090_0208, 0x0291_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_0426, 0xD501_0045, 0x01A9_8280, 0xBF82_0000, 0xBEFE_030D, 0x7D84_52C1, 0xD4C2_0003, 0x0002_8AC1, 0x8703_036A, 0x8A03_6703, 0xBF82_021F, 0xE030_0004, 0x8003_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C301, 0xD543_0063, 0x0582_C34B, 0xD543_0064, 0x0582_C34A, 0xE030_1000, 0x8003_6262, 0xE030_1000, 0x8003_6363, 0xE030_1000, 0x8003_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C549, 0x56C4_C740, 0x56C4_C941, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_03E8, 0x58BC_BD6D, 0x3FB3_3333, 0xD4C2_006A, 0x0001_0410, 0xBF82_030D, 0x7EBE_0301, 0x7EC0_0344, 0x7EC2_0345, 0x7EC4_0349, 0x7EC6_034A, 0x7EC8_034B, 0x7ECA_034F, 0x7ECC_0350, 0xBEE9_036A, 0x3888_92B0, 0x7E8A_034B, 0xBF82_0177, 0xBF8C_3F70, 0xBF82_0223, 0xBF8C_3F70, 0x7EB6_0350, 0x7E02_035F, 0x7E88_0360, 0x7E8A_0361, 0x7E92_0362, 0x7E94_0363, 0x7E96_0364, 0x7E9E_0365, 0xBF82_03C4] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0xf00, to: 0xf04, words: &[0xBF82_0061] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0xf04, to: 0x1088, words: &[0xBEFE_030D, 0xE034_2000, 0x8009_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0x7D84_8AC1, 0x876A_676A, 0x877E_6A7E, 0xBF88_FF1A, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1402, 0xFA00_0020, 0xE030_200C, 0x8009_625D, 0xE030_2054, 0x8009_635D, 0xBF8C_C07F, 0xE030_2030, 0x8014_645F, 0xE030_2038, 0x8014_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA0_0565, 0xD4D2_007E, 0x0202_CA50, 0xF408_1405, 0xA000_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8014_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D340, 0x06D0_8368, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_80F2, 0x08D4_836A, 0xD54B_0067, 0x059E_D36A, 0x06CE_8167, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0xBF82_FEAF] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1194, to: 0x1198, words: &[0xBF82_FEBC] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x120c, to: 0x1210, words: &[0xBF82_027E] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1288, to: 0x1290, words: &[0x7E90_0338, 0xBF82_0004] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1294, to: 0x12a0, words: &[0xDC30_8000, 0x5A7D_0044, 0xBF82_FE86] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x12a0, to: 0x12a8, words: &[0x368E_B4FF, 0x0000_03FF] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1440, to: 0x1444, words: &[0xBF82_FEB0] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x149c, to: 0x14a0, words: &[0x7DAA_8D5C] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1518, to: 0x151c, words: &[0x7EA0_035B] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1544, to: 0x1548, words: &[0xBF82_001B] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x15b0, to: 0x15b4, words: &[0xBF82_FDC3] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1854, to: 0x185c, words: &[0xE030_100C, 0x8003_4A6C] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x18b4, to: 0x18bc, words: &[0xBF82_FCC8, 0xBF80_0000] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1b40, to: 0x1b4c, words: &[0xF090_090A, 0x00A3_6E44, 0x0000_4345] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1b54, to: 0x1b58, words: &[0xBF8C_3F70] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1b60, to: 0x1b64, words: &[0x56DE_DD6D] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1b64, to: 0x1b6c, words: &[0x7C06_DF5E, 0x7E8E_036F] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1bf4, to: 0x1bf8, words: &[0xBF82_003E] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x1bf8, to: 0x1c14, words: &[0x7EA0_0366, 0xBEEA_0369, 0x3894_92B4, 0xBF82_FD64, 0x4A8A_8945, 0x7EBA_0345, 0xBF82_FD7F] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2300, to: 0x2304, words: &[0xBF82_0069] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2304, to: 0x249c, words: &[0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB050_01B6, 0xBED1_03FF, 0x00C0_0000, 0xBED2_03FF, 0x1450_0000, 0xBED3_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7E88_0564, 0xD4D2_007E, 0x0202_C844, 0xF40C_1105, 0x8800_0000, 0xBF8C_C07F, 0xF090_0208, 0x0291_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0xBF82_03DE, 0xD501_0045, 0x01A9_8280, 0x7E8E_031E, 0xBF82_0000, 0x8A7E_6735, 0x7D8C_2D1E, 0x7E8A_02C1, 0x7E8E_031E, 0x880C_4E6A, 0x890C_C10C, 0x877E_0C7E, 0xBF88_033F, 0xBF82_01A7, 0xE030_0004, 0x8003_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C301, 0xD543_0063, 0x0582_C34D, 0xD543_0064, 0x0582_C34C, 0xE030_1000, 0x8003_6262, 0xE030_1000, 0x8003_6363, 0xE030_1000, 0x8003_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C549, 0x56C4_C73E, 0x56C4_C93F, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C541, 0x7D8A_BE80, 0xBF82_03A0, 0x0682_DB41, 0x7D84_9482, 0xBF82_026C, 0x7EBE_0301, 0x7EC0_0302, 0x7EC2_0341, 0x7EC4_034C, 0x7EC6_034D, 0x7EC8_034E, 0x7ECA_034F, 0xBEE9_036A, 0x3882_86B0, 0xBF82_0374, 0xBF8C_3F70, 0xBF82_0182, 0xBF8C_3F70, 0x7EB6_034F, 0x7E02_035F, 0x7E04_0360, 0x7E82_0361, 0x7E98_0362, 0x7E9A_0363, 0x7E9C_0364, 0x7E9E_0365, 0xBEEA_0369, 0x3882_86B4, 0xBF82_012F] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x26c0, to: 0x26c4, words: &[0xBF82_0061] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x26c4, to: 0x2844, words: &[0xE034_2000, 0x8009_5F44, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0xBEB5_037E, 0x877E_6A7E, 0xBF88_FF1C, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1402, 0xFA00_0020, 0xE030_200C, 0x8009_6244, 0xE030_2054, 0x8009_6344, 0xBF8C_C07F, 0xE030_2030, 0x8014_645F, 0xE030_2038, 0x8014_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EA0_0565, 0xD4D2_007E, 0x0202_CA50, 0xF408_1405, 0xA000_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8014_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33E, 0x06D0_7F68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_7CF2, 0x08D4_7F6A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7D67, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0xBF82_FEB0] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2954, to: 0x2958, words: &[0xBF82_FEB9] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2a1c, to: 0x2a20, words: &[0xBF82_FF29] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2a68, to: 0x2a6c, words: &[0x7E9E_035B] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2a6c, to: 0x2a70, words: &[0xBF82_001D] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2adc, to: 0x2ae0, words: &[0xBF82_FE63] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2d8c, to: 0x2d94, words: &[0xE030_100C, 0x8003_4B6C] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x2de8, to: 0x2dec, words: &[0xBF82_FD6D] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x3060, to: 0x306c, words: &[0xF090_090A, 0x00A3_6E44, 0x0000_4745] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x3074, to: 0x3078, words: &[0xBF8C_3F70] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x307c, to: 0x3080, words: &[0x56DE_DD6D] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x3080, to: 0x3084, words: &[0x7C0C_836F] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x308c, to: 0x3090, words: &[0x7C12_836F] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x3224, to: 0x3234, words: &[0x7E38_0336, 0x3648_B4FF, 0x0000_03FF, 0xBF82_0005] },
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x3234, to: 0x3240, words: &[0xDC30_8000, 0x5A7D_0041, 0xBF82_FC89] },
+    // 08e50a381bf0a55d, sites 0, 1
+    // water: decals without the test flag are tested too by the rows at 0x161c, 0x1cf4; leave those out and they stay solid there
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x9c0, to: 0x9c4, words: &[0xBF82_004F] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x9c4, to: 0xafc, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0x7D84_84C1, 0x876A_676A, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1702, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8017_645F, 0xE030_2038, 0x8017_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EB8_0565, 0xD4D2_007E, 0x0202_CA5C, 0xF408_1705, 0xB800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8017_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33D, 0x06D0_7D68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_7AF2, 0x08D4_7D6A, 0xBF82_0184] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1064, to: 0x1068, words: &[0xBF82_0026] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1068, to: 0x10c8, words: &[0x7ECC_034E, 0xBEE9_0310, 0x8816_B010, 0x7E84_0211, 0x7E82_0216, 0xBF82_00E4, 0xBF8C_3F70, 0xBF82_0193, 0xBF8C_3F70, 0x7EB6_034C, 0x7E82_035F, 0x7E84_0360, 0x7E92_0361, 0x7E94_0362, 0x7E96_0363, 0x7E98_0364, 0x7E9A_0365, 0x7E9C_0366, 0xBE90_0369, 0x7E82_0211, 0xBF82_008E, 0x4A84_8342, 0x7EBA_0342, 0xBF82_00B0] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1108, to: 0x110c, words: &[0xBF82_003F] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x110c, to: 0x1204, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7B67, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB05C_01B6, 0xBEDD_03FF, 0x00C0_0000, 0xBEDE_03FF, 0x1450_0000, 0xBEDF_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0564, 0xD4D2_007E, 0x0202_C854, 0xF40C_1505, 0xA800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02F5_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0042, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_52C1, 0xD4C2_0003, 0x0002_84C1, 0x8703_036A, 0x8A03_6703, 0xBF82_00FA, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_02E3] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x12f0, to: 0x12f4, words: &[0xBF82_02CD] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1384, to: 0x1388, words: &[0xBF82_FF4D] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1400, to: 0x1410, words: &[0x7E8A_033C, 0x3688_B4FF, 0x0000_03FF, 0xBF82_0006] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1410, to: 0x141c, words: &[0xDC30_8000, 0x5A7D_0041, 0xBF82_FF19] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x15c0, to: 0x15c4, words: &[0xBF82_FD00] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x161c, to: 0x1628, words: &[0xBEE9_037E, 0x7DAA_855C, 0xBF88_01B3] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x16a0, to: 0x16a4, words: &[0x7E98_035B] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x16cc, to: 0x16d0, words: &[0xBF82_001D] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1740, to: 0x1744, words: &[0xBF82_FE51] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x19dc, to: 0x19e4, words: &[0xE030_100C, 0x8004_486C] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1a28, to: 0x1a2c, words: &[0xBF82_FDF0] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1cb8, to: 0x1cc4, words: &[0xF090_090A, 0x0164_6E41, 0x0000_4042] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1ccc, to: 0x1cd0, words: &[0xBF8C_3F70] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1cd8, to: 0x1cdc, words: &[0x56DE_DD6D] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1cdc, to: 0x1ce4, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1cf4, to: 0x1cf8, words: &[0xBEFE_0369] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1d8c, to: 0x1d90, words: &[0xBF82_002E] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x1d90, to: 0x1e48, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34D, 0xD543_0063, 0x0582_C34A, 0xD543_0064, 0x0582_C349, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C546, 0x56C4_C73D, 0x56C4_C93E, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FCAC, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_FF01, 0x7EBE_0341, 0x7EC0_0342, 0x7EC2_0349, 0x7EC4_034A, 0x7EC6_034B, 0x7EC8_034C, 0x7ECA_034D, 0xBF82_FC88] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2258, to: 0x225c, words: &[0xBF82_004F] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x225c, to: 0x2398, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0xBEC9_037E, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1702, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8017_645F, 0xE030_2038, 0x8017_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EB8_0565, 0xD4D2_007E, 0x0202_CA5C, 0xF408_1705, 0xB800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8017_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7767, 0xBF82_0183] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x28fc, to: 0x2900, words: &[0xBF82_0026] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2900, to: 0x2938, words: &[0xBF8C_3F70, 0xBF82_00EF, 0xBF8C_3F70, 0x7EB6_034A, 0x7E7C_035F, 0x7E7E_0360, 0x7E8E_0361, 0x7E90_0362, 0x7E92_0363, 0x7E94_0364, 0x7E96_0365, 0x7E98_0366, 0x7E82_023B, 0xBF82_0095] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x29a0, to: 0x29a4, words: &[0xBF82_003F] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x29a4, to: 0x2a9c, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB05C_01B6, 0xBEDD_03FF, 0x00C0_0000, 0xBEDE_03FF, 0x1450_0000, 0xBEDF_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EA8_0564, 0xD4D2_007E, 0x0202_C854, 0xF40C_1505, 0xA800_0000, 0xBF8C_C07F, 0xF090_0208, 0x02F5_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0x7E84_032C, 0xBF82_0000, 0x8A7E_6749, 0x7D8C_2D2C, 0x7E80_02C1, 0x7E84_032C, 0x8810_0F6A, 0x8910_C110, 0x877E_107E, 0xBF88_020E, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0297] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2b88, to: 0x2b8c, words: &[0xBF82_027D] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2c6c, to: 0x2c70, words: &[0xBF82_FD7B] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2cb8, to: 0x2cbc, words: &[0x7E94_035B] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2cbc, to: 0x2cc0, words: &[0xBF82_001D] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2d30, to: 0x2d34, words: &[0xBF82_FEF5] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2fe4, to: 0x2fec, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x2ffc, to: 0x3000, words: &[0xBF82_FEA1] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x3280, to: 0x328c, words: &[0xF090_090A, 0x0164_6E3F, 0x0000_4240] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x3294, to: 0x3298, words: &[0xBF8C_3F70] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x329c, to: 0x32a0, words: &[0x56DE_DD6D] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x32a0, to: 0x32a4, words: &[0x7C0C_7D6F] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x32ac, to: 0x32b0, words: &[0x7C12_7D6F] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x3444, to: 0x3454, words: &[0x7E48_033A, 0x363C_B4FF, 0x0000_03FF, 0xBF82_0007] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x3458, to: 0x3464, words: &[0xDC30_8000, 0x5A7D_003E, 0xBF82_FD27] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x34f4, to: 0x34f8, words: &[0xBF82_002E] },
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x34f8, to: 0x35b0, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34B, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_FCF1, 0x067C_DB3E, 0x7D84_8A82, 0xBF82_FEA0, 0x7EBE_033E, 0x7EC0_033F, 0x7EC2_0347, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034A, 0x7ECA_034B, 0x7ECC_034C, 0x8811_B044, 0x7E7E_023B, 0x7E7C_0211, 0xBF82_FFAA] },
+    // 8e5d070d8d4793ea, sites 0, 1, 2, 3, 4, 5
+    // water: decals without the test flag are tested too by the rows at 0x150c, 0x1bbc, 0x4b0c, 0x51bc, 0x6164, 0x6814; leave those out and they stay solid there
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9e8, to: 0x9ec, words: &[0xBF82_004F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9ec, to: 0xb24, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0x7D84_7AC1, 0x876A_5B6A, 0x877E_6A7E, 0xBF88_01EB, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D339, 0x06D0_7568, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_72F2, 0x08D4_756A, 0xBF82_0180] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x107c, to: 0x1080, words: &[0xBF82_0026] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1080, to: 0x10e0, words: &[0x7ECC_034A, 0xBEE9_0310, 0x8816_B010, 0x7E7C_0211, 0x7E7A_0216, 0xBF82_00E5, 0xBF8C_3F70, 0xBF82_0149, 0xBF8C_3F70, 0x7EB6_0348, 0x7E7A_035F, 0x7E7C_0360, 0x7E8A_0361, 0x7E8C_0362, 0x7E8E_0363, 0x7E90_0364, 0x7E92_0365, 0x7E94_0366, 0xBE90_0369, 0x7E7A_0211, 0xBF82_008E, 0x4A7A_7B3E, 0x7EBA_033D, 0xBF82_00B0] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1120, to: 0x1124, words: &[0xBF82_003F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1124, to: 0x121c, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7367, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_003D, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_34C1, 0xD4C2_0003, 0x0002_7AC1, 0x8703_036A, 0x8A03_5B03, 0xBF82_00B0, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_028F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1308, to: 0x130c, words: &[0xBF82_0279] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x139c, to: 0x13a0, words: &[0xBF82_FF4D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1420, to: 0x1428, words: &[0x7E7C_0338, 0xBF82_0004] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x142c, to: 0x1438, words: &[0xDC30_8000, 0x5A7D_003D, 0xBF82_FF18] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1438, to: 0x1444, words: &[0x367E_B4FF, 0x0000_03FF, 0xBF82_0001] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x14b0, to: 0x14b4, words: &[0xBF82_FD4E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x150c, to: 0x1518, words: &[0xBEE9_037E, 0x7DAA_7D5C, 0xBF88_01A9] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1590, to: 0x1594, words: &[0x7E90_035B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x15bc, to: 0x15c0, words: &[0xBF82_001D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1630, to: 0x1634, words: &[0xBF82_FE9B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x18e4, to: 0x18ec, words: &[0xE030_100C, 0x8004_446C] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1908, to: 0x190c, words: &[0xBF82_FE3E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1b80, to: 0x1b8c, words: &[0xF090_090A, 0x02E4_6E3D, 0x0000_3C3E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1b94, to: 0x1b98, words: &[0xBF8C_3F70] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1ba0, to: 0x1ba4, words: &[0x56DE_DD6D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1ba4, to: 0x1bac, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1bbc, to: 0x1bc0, words: &[0xBEFE_0369] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1c54, to: 0x1c58, words: &[0xBF82_002E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x1c58, to: 0x1d10, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C349, 0xD543_0063, 0x0582_C346, 0xD543_0064, 0x0582_C345, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C542, 0x56C4_C739, 0x56C4_C93A, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FD00, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8882, 0xBF82_FF07, 0x7EBE_033D, 0x7EC0_033E, 0x7EC2_0345, 0x7EC4_0346, 0x7EC6_0347, 0x7EC8_0348, 0x7ECA_0349, 0xBF82_FCDC] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2158, to: 0x215c, words: &[0xBF82_004F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x215c, to: 0x2298, words: &[0xE034_2000, 0x800A_5F3D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0xBED3_037E, 0x877E_6A7E, 0xBF88_01E9, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_623D, 0xE030_2054, 0x800A_633D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D339, 0x06D0_7568, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_72F2, 0x08D4_756A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7367, 0xBF82_017D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x27e4, to: 0x27e8, words: &[0xBF82_0026] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x27e8, to: 0x282c, words: &[0x7E78_0211, 0xBF82_028E, 0xBF8C_3F70, 0xBF82_00ED, 0xBF8C_3F70, 0x7EB6_0349, 0x7E78_035F, 0x7E7A_0360, 0x7E8A_0361, 0x7E8C_0362, 0x7E8E_0363, 0x7E90_0364, 0x7E92_0365, 0x7E94_0366, 0xBE91_0369, 0x7E7E_024E, 0xBF82_0092] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2888, to: 0x288c, words: &[0xBF82_003F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x288c, to: 0x2984, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_003E, 0x01A9_8280, 0x7E78_0328, 0xBF82_0000, 0x8A7E_5B53, 0x7D8C_2728, 0x7E7C_02C1, 0x7E78_0328, 0x8811_0C6A, 0x8911_C111, 0x877E_117E, 0xBF88_0208, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0251] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2a70, to: 0x2a74, words: &[0xBF82_0237] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2b54, to: 0x2b58, words: &[0xBF82_FD81] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2ba0, to: 0x2ba4, words: &[0x7E92_035B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2ba4, to: 0x2ba8, words: &[0xBF82_001D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2c18, to: 0x2c1c, words: &[0xBF82_FEF7] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2ecc, to: 0x2ed4, words: &[0xE030_100C, 0x8004_446C] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x2ef0, to: 0x2ef4, words: &[0xBF82_FE9E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3150, to: 0x315c, words: &[0xF090_090A, 0x02E4_6E3D, 0x0000_403E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3164, to: 0x3168, words: &[0xBF8C_3F70] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x316c, to: 0x3170, words: &[0x56DE_DD6D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3170, to: 0x3174, words: &[0x7C0C_796F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x317c, to: 0x3180, words: &[0x7C12_796F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3214, to: 0x3224, words: &[0x7E4E_0338, 0x3648_B4FF, 0x0000_03FF, 0xBF82_0007] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3228, to: 0x3234, words: &[0xDC30_8000, 0x5A7D_003C, 0xBF82_FD6F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x32c4, to: 0x32c8, words: &[0xBF82_002E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x32c8, to: 0x3380, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34A, 0xD543_0063, 0x0582_C346, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C542, 0x56C4_C739, 0x56C4_C93A, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53C, 0x7D8A_BE80, 0xBF82_FD3A, 0x0678_DB3C, 0x7D84_8882, 0xBF82_FEE9, 0x7EBE_033C, 0x7EC0_033D, 0x7EC2_0345, 0x7EC4_0346, 0x7EC6_0347, 0x7EC8_0348, 0x7ECA_0349, 0x7ECC_034A, 0xBEE9_0311, 0x8811_B04F, 0x7E7A_024E, 0xBF82_FD1A] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3eb0, to: 0x3eb4, words: &[0xBF82_004F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x3eb4, to: 0x3fec, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0x7D84_82C1, 0x876A_5B6A, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33C, 0x06D0_7B68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_78F2, 0x08D4_7B6A, 0xBF82_0184] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4554, to: 0x4558, words: &[0xBF82_0026] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4558, to: 0x45b8, words: &[0x7ECC_034D, 0xBEE9_0310, 0x8816_B010, 0x7E82_0211, 0x7E80_0216, 0xBF82_00E4, 0xBF8C_3F70, 0xBF82_0193, 0xBF8C_3F70, 0x7EB6_034B, 0x7E80_035F, 0x7E82_0360, 0x7E90_0361, 0x7E92_0362, 0x7E94_0363, 0x7E96_0364, 0x7E98_0365, 0x7E9A_0366, 0xBE90_0369, 0x7E80_0211, 0xBF82_008E, 0x4A82_8141, 0x7EBA_0341, 0xBF82_00B0] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x45f8, to: 0x45fc, words: &[0xBF82_003F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x45fc, to: 0x46f4, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7967, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0041, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_82C1, 0x8903_C16A, 0x8803_034A, 0x8903_C103, 0x8A03_5B03, 0xBF82_00FA, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_02D9] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x47e0, to: 0x47e4, words: &[0xBF82_02C3] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4874, to: 0x4878, words: &[0xBF82_FF4D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x48f0, to: 0x4900, words: &[0x7E88_033B, 0x3686_B4FF, 0x0000_03FF, 0xBF82_0006] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4900, to: 0x490c, words: &[0xDC30_8000, 0x5A7D_0040, 0xBF82_FF19] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4ab0, to: 0x4ab4, words: &[0xBF82_FD00] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4b0c, to: 0x4b18, words: &[0xBEE9_037E, 0x7DAA_835C, 0xBF88_01A9] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4b90, to: 0x4b94, words: &[0x7E96_035B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4bbc, to: 0x4bc0, words: &[0xBF82_001D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4c30, to: 0x4c34, words: &[0xBF82_FE51] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4edc, to: 0x4ee4, words: &[0xE030_100C, 0x8004_476C] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x4f08, to: 0x4f0c, words: &[0xBF82_FDF4] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5180, to: 0x518c, words: &[0xF090_090A, 0x02E4_6E40, 0x0000_3F41] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5194, to: 0x5198, words: &[0xBF8C_3F70] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x51a0, to: 0x51a4, words: &[0x56DE_DD6D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x51a4, to: 0x51ac, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x51bc, to: 0x51c0, words: &[0xBEFE_0369] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5254, to: 0x5258, words: &[0xBF82_002E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5258, to: 0x5310, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34C, 0xD543_0063, 0x0582_C349, 0xD543_0064, 0x0582_C348, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C545, 0x56C4_C73C, 0x56C4_C93D, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FCB6, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_FF07, 0x7EBE_0340, 0x7EC0_0341, 0x7EC2_0348, 0x7EC4_0349, 0x7EC6_034A, 0x7EC8_034B, 0x7ECA_034C, 0xBF82_FC92] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5648, to: 0x564c, words: &[0xBF82_004F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x564c, to: 0x5784, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDF_036A, 0x7D84_80C1, 0x876A_5F6A, 0x877E_6A7E, 0xBF88_01EB, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33C, 0x06D0_7B68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_78F2, 0x08D4_7B6A, 0xBF82_0180] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5cdc, to: 0x5ce0, words: &[0xBF82_0026] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5ce0, to: 0x5d48, words: &[0x7ECC_034D, 0xBEE9_0310, 0xBEE7_036A, 0x8816_B010, 0x7E82_0211, 0x7E80_0216, 0xBF82_00F2, 0xBF8C_3F70, 0xBF82_0146, 0xBF8C_3F70, 0x7EB6_034B, 0x7E80_035F, 0x7E82_0360, 0x7E90_0361, 0x7E92_0362, 0x7E94_0363, 0x7E96_0364, 0x7E98_0365, 0x7E9A_0366, 0xBE90_0369, 0xBEEA_0367, 0x7E80_0211, 0xBF82_008D, 0x4A80_8141, 0x7EBA_0340, 0xBF82_00AE] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5d80, to: 0x5d84, words: &[0xBF82_003F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5d84, to: 0x5e7c, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7967, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_80C1, 0x8913_C16A, 0x8813_134A, 0x8913_C113, 0x8A13_5F13, 0xBF82_00AE, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_028D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5f6c, to: 0x5f70, words: &[0xBF82_0276] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x5ffc, to: 0x6000, words: &[0xBF82_FF4F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x60b4, to: 0x60c4, words: &[0x3636_B4FF, 0x0000_03FF, 0x4A3A_3681, 0xBF82_0003] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x60c4, to: 0x60d0, words: &[0xDC30_8000, 0x5A7D_0040, 0xBF82_FF0B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x60d0, to: 0x60d8, words: &[0x7E36_033B, 0xBF82_0002] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6108, to: 0x610c, words: &[0xBF82_FD50] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6164, to: 0x6170, words: &[0xBEE9_037E, 0x7DAA_835C, 0xBF88_01A9] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x61e8, to: 0x61ec, words: &[0x7E96_035B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6214, to: 0x6218, words: &[0xBF82_001D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6288, to: 0x628c, words: &[0xBF82_FE9E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6534, to: 0x653c, words: &[0xE030_100C, 0x8004_476C] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6560, to: 0x6564, words: &[0xBF82_FE40] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x67d8, to: 0x67e4, words: &[0xF090_090A, 0x02C4_6E40, 0x0000_3F41] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x67ec, to: 0x67f0, words: &[0xBF8C_3F70] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x67f8, to: 0x67fc, words: &[0x56DE_DD6D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x67fc, to: 0x6804, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x6814, to: 0x6818, words: &[0xBEFE_0369] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x68ac, to: 0x68b0, words: &[0xBF82_002E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x68b0, to: 0x6968, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34C, 0xD543_0063, 0x0582_C349, 0xD543_0064, 0x0582_C348, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C545, 0x56C4_C73C, 0x56C4_C93D, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FD04, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_FF07, 0x7EBE_0340, 0x7EC0_0341, 0x7EC2_0348, 0x7EC4_0349, 0x7EC6_034A, 0x7EC8_034B, 0x7ECA_034C, 0xBF82_FCDE] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7490, to: 0x7494, words: &[0xBF82_004F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7494, to: 0x75d0, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDA_036A, 0xBED2_037E, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0402, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8004_645F, 0xE030_2038, 0x8004_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEDB_037E, 0x7E20_0565, 0xD4D2_007E, 0x0202_CA10, 0xF408_0405, 0x2000_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8004_6660, 0xBEDB_475B, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7767, 0xBF82_0183] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7b34, to: 0x7b38, words: &[0xBF82_0026] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7b38, to: 0x7b70, words: &[0xBF8C_3F70, 0xBF82_00EF, 0xBF8C_3F70, 0x7EB6_034A, 0x7E7C_035F, 0x7E7E_0360, 0x7E8E_0361, 0x7E90_0362, 0x7E92_0363, 0x7E94_0364, 0x7E96_0365, 0x7E98_0366, 0x7E82_024C, 0xBF82_0095] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7bd8, to: 0x7bdc, words: &[0xBF82_003F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7bdc, to: 0x7cd4, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_005B, 0x0202_C480, 0x896A_5B6A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB010_01B6, 0xBE91_03FF, 0x00C0_0000, 0xBE92_03FF, 0x1450_0000, 0xBE93_0380, 0xBEE9_037E, 0xBEDB_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x0098_6B68, 0xBEDB_475B, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0x7E84_0323, 0xBF82_0000, 0x8A7E_5A52, 0x7D8C_2723, 0x7E80_02C1, 0x7E84_0323, 0x8810_686A, 0x8910_C110, 0x877E_107E, 0xBF88_0208, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0291] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7dc0, to: 0x7dc4, words: &[0xBF82_0277] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7ea4, to: 0x7ea8, words: &[0xBF82_FD7B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7ef0, to: 0x7ef4, words: &[0x7E94_035B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7ef4, to: 0x7ef8, words: &[0xBF82_001D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x7f68, to: 0x7f6c, words: &[0xBF82_FEF5] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x821c, to: 0x8224, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8234, to: 0x8238, words: &[0xBF82_FEA1] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x84a0, to: 0x84ac, words: &[0xF090_090A, 0x02E4_6E3F, 0x0000_4240] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x84b4, to: 0x84b8, words: &[0xBF8C_3F70] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x84bc, to: 0x84c0, words: &[0x56DE_DD6D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x84c0, to: 0x84c4, words: &[0x7C0C_7D6F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x84cc, to: 0x84d0, words: &[0x7C12_7D6F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8664, to: 0x8674, words: &[0x7E56_033A, 0x362A_B4FF, 0x0000_03FF, 0xBF82_0007] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8678, to: 0x8684, words: &[0xDC30_8000, 0x5A7D_003E, 0xBF82_FD2D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8714, to: 0x8718, words: &[0xBF82_002E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8718, to: 0x87d0, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34B, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_FCF7, 0x067C_DB3E, 0x7D84_8A82, 0xBF82_FEA6, 0x7EBE_033E, 0x7EC0_033F, 0x7EC2_0347, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034A, 0x7ECA_034B, 0x7ECC_034C, 0x8811_B04D, 0x7E7E_024C, 0x7E7C_0211, 0xBF82_FFAA] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8b00, to: 0x8b04, words: &[0xBF82_004F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x8b04, to: 0x8c40, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDE_036A, 0xBED0_037E, 0x877E_6A7E, 0xBF88_01EB, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEDF_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEDF_475F, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD00, 0x56CC_CF07, 0x56CC_D109, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7767, 0xBF82_017F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9194, to: 0x9198, words: &[0xBF82_0026] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9198, to: 0x91dc, words: &[0x7E7C_0211, 0xBF82_0284, 0xBF8C_3F70, 0xBF82_00ED, 0xBF8C_3F70, 0x7EB6_034A, 0x7E7C_035F, 0x7E7E_0360, 0x7E8E_0361, 0x7E90_0362, 0x7E92_0363, 0x7E94_0364, 0x7E96_0365, 0x7E98_0366, 0xBE91_0369, 0x7E82_024D, 0xBF82_0092] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9238, to: 0x923c, words: &[0xBF82_003F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x923c, to: 0x9334, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_005F, 0x0202_C480, 0x896A_5F6A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEDF_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEDF_475F, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0x7E7C_0323, 0xBF82_0000, 0x8A7E_5E50, 0x7D8C_2723, 0x7E80_02C1, 0x7E7C_0323, 0x8811_686A, 0x8911_C111, 0x877E_117E, 0xBF88_0208, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0251] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9420, to: 0x9424, words: &[0xBF82_0237] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9504, to: 0x9508, words: &[0xBF82_FD7F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9550, to: 0x9554, words: &[0x7E94_035B] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9554, to: 0x9558, words: &[0xBF82_001D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x95c8, to: 0x95cc, words: &[0xBF82_FEF7] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x987c, to: 0x9884, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9894, to: 0x9898, words: &[0xBF82_FEA1] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9b00, to: 0x9b0c, words: &[0xF090_090A, 0x02C4_6E3F, 0x0000_4240] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9b14, to: 0x9b18, words: &[0xBF8C_3F70] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9b1c, to: 0x9b20, words: &[0x56DE_DD6D] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9b20, to: 0x9b24, words: &[0x7C0C_7D6F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9b2c, to: 0x9b30, words: &[0x7C12_7D6F] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9b9c, to: 0x9bb0, words: &[0x7E38_033A, 0x3634_B4FF, 0x0000_03FF, 0x4A34_3481, 0xBF82_0006] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9bb0, to: 0x9bbc, words: &[0xDC30_8000, 0x5A7D_003E, 0xBF82_FD79] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9c74, to: 0x9c78, words: &[0xBF82_002E] },
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0x9c78, to: 0x9d30, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34B, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_FD3A, 0x067C_DB3E, 0x7D84_8A82, 0xBF82_FEE6, 0x7EBE_033E, 0x7EC0_033F, 0x7EC2_0347, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034A, 0x7ECA_034B, 0x7ECC_034C, 0xBEE9_0311, 0x8811_B04C, 0x7E7E_024D, 0xBF82_FD1A] },
+    // 381ef16494cc782d, sites 0, 1, 2, 3, 4, 5
+    // water: decals without the test flag are tested too by the rows at 0x15f4, 0x1ca4, 0x4c04, 0x52b4, 0x625c, 0x690c; leave those out and they stay solid there
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0xac0, to: 0xac4, words: &[0xBF82_004F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0xac4, to: 0xbfc, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0x7D84_7AC1, 0x876A_5B6A, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD08, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D339, 0x06D0_7568, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_72F2, 0x08D4_756A, 0xBF82_0184] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1164, to: 0x1168, words: &[0xBF82_0026] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1168, to: 0x11c8, words: &[0x7ECC_034A, 0xBEE9_0310, 0x8816_B010, 0x7E7C_0211, 0x7E7A_0216, 0xBF82_00E5, 0xBF8C_3F70, 0xBF82_0149, 0xBF8C_3F70, 0x7EB6_0348, 0x7E7A_035F, 0x7E7C_0360, 0x7E8A_0361, 0x7E8C_0362, 0x7E8E_0363, 0x7E90_0364, 0x7E92_0365, 0x7E94_0366, 0xBE90_0369, 0x7E7A_0211, 0xBF82_008E, 0x4A7A_7B3E, 0x7EBA_033D, 0xBF82_00B0] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1208, to: 0x120c, words: &[0xBF82_003F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x120c, to: 0x1304, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7367, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_003D, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_34C1, 0xD4C2_0003, 0x0002_7AC1, 0x8703_036A, 0x8A03_5B03, 0xBF82_00B0, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_028F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x13f0, to: 0x13f4, words: &[0xBF82_0279] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1484, to: 0x1488, words: &[0xBF82_FF4D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1508, to: 0x1510, words: &[0x7E7C_0338, 0xBF82_0004] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1514, to: 0x1520, words: &[0xDC30_8000, 0x5A7D_003D, 0xBF82_FF18] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1520, to: 0x152c, words: &[0x367E_B4FF, 0x0000_03FF, 0xBF82_0001] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1598, to: 0x159c, words: &[0xBF82_FD4A] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x15f4, to: 0x1600, words: &[0xBEE9_037E, 0x7DAA_7D5C, 0xBF88_01A9] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1678, to: 0x167c, words: &[0x7E90_035B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x16a4, to: 0x16a8, words: &[0xBF82_001D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1718, to: 0x171c, words: &[0xBF82_FE9B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x19cc, to: 0x19d4, words: &[0xE030_100C, 0x8004_446C] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x19f0, to: 0x19f4, words: &[0xBF82_FE3E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1c68, to: 0x1c74, words: &[0xF090_090A, 0x02E4_6E3D, 0x0000_3C3E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1c7c, to: 0x1c80, words: &[0xBF8C_3F70] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1c88, to: 0x1c8c, words: &[0x56DE_DD6D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1c8c, to: 0x1c94, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1ca4, to: 0x1ca8, words: &[0xBEFE_0369] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1d3c, to: 0x1d40, words: &[0xBF82_002E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x1d40, to: 0x1df8, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C349, 0xD543_0063, 0x0582_C346, 0xD543_0064, 0x0582_C345, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C542, 0x56C4_C739, 0x56C4_C93A, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FD00, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8882, 0xBF82_FF07, 0x7EBE_033D, 0x7EC0_033E, 0x7EC2_0345, 0x7EC4_0346, 0x7EC6_0347, 0x7EC8_0348, 0x7ECA_0349, 0xBF82_FCDC] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2240, to: 0x2244, words: &[0xBF82_004F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2244, to: 0x2380, words: &[0xE034_2000, 0x800A_5F3D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0xBED2_037E, 0x877E_6A7E, 0xBF88_01ED, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_623D, 0xE030_2054, 0x800A_633D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD08, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D339, 0x06D0_7568, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_72F2, 0x08D4_756A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7367, 0xBF82_0181] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x28dc, to: 0x28e0, words: &[0xBF82_0026] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x28e0, to: 0x2924, words: &[0x7E78_0211, 0xBF82_028E, 0xBF8C_3F70, 0xBF82_00ED, 0xBF8C_3F70, 0x7EB6_0349, 0x7E78_035F, 0x7E7A_0360, 0x7E8A_0361, 0x7E8C_0362, 0x7E8E_0363, 0x7E90_0364, 0x7E92_0365, 0x7E94_0366, 0xBE91_0369, 0x7E7E_024D, 0xBF82_0092] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2980, to: 0x2984, words: &[0xBF82_003F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2984, to: 0x2a7c, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_003E, 0x01A9_8280, 0x7E78_0328, 0xBF82_0000, 0x8A7E_5B52, 0x7D8C_2728, 0x7E7C_02C1, 0x7E78_0328, 0x8811_0C6A, 0x8911_C111, 0x877E_117E, 0xBF88_0208, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0251] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2b68, to: 0x2b6c, words: &[0xBF82_0237] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2c4c, to: 0x2c50, words: &[0xBF82_FD7D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2c98, to: 0x2c9c, words: &[0x7E92_035B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2c9c, to: 0x2ca0, words: &[0xBF82_001D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2d10, to: 0x2d14, words: &[0xBF82_FEF7] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2fc4, to: 0x2fcc, words: &[0xE030_100C, 0x8004_446C] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x2fe8, to: 0x2fec, words: &[0xBF82_FE9E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3248, to: 0x3254, words: &[0xF090_090A, 0x02E4_6E3D, 0x0000_403E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x325c, to: 0x3260, words: &[0xBF8C_3F70] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3264, to: 0x3268, words: &[0x56DE_DD6D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3268, to: 0x326c, words: &[0x7C0C_796F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3274, to: 0x3278, words: &[0x7C12_796F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x330c, to: 0x331c, words: &[0x7E4E_0338, 0x3648_B4FF, 0x0000_03FF, 0xBF82_0007] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3320, to: 0x332c, words: &[0xDC30_8000, 0x5A7D_003C, 0xBF82_FD6F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x33bc, to: 0x33c0, words: &[0xBF82_002E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x33c0, to: 0x3478, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34A, 0xD543_0063, 0x0582_C346, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C542, 0x56C4_C739, 0x56C4_C93A, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53C, 0x7D8A_BE80, 0xBF82_FD3A, 0x0678_DB3C, 0x7D84_8882, 0xBF82_FEE9, 0x7EBE_033C, 0x7EC0_033D, 0x7EC2_0345, 0x7EC4_0346, 0x7EC6_0347, 0x7EC8_0348, 0x7ECA_0349, 0x7ECC_034A, 0xBEE9_0311, 0x8811_B04E, 0x7E7A_024D, 0xBF82_FD1A] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3fa8, to: 0x3fac, words: &[0xBF82_004F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x3fac, to: 0x40e4, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0x7D84_82C1, 0x876A_5B6A, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD08, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33C, 0x06D0_7B68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_78F2, 0x08D4_7B6A, 0xBF82_0184] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x464c, to: 0x4650, words: &[0xBF82_0026] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4650, to: 0x46b0, words: &[0x7ECC_034D, 0xBEE9_0310, 0x8816_B010, 0x7E82_0211, 0x7E80_0216, 0xBF82_00E4, 0xBF8C_3F70, 0xBF82_0193, 0xBF8C_3F70, 0x7EB6_034B, 0x7E80_035F, 0x7E82_0360, 0x7E90_0361, 0x7E92_0362, 0x7E94_0363, 0x7E96_0364, 0x7E98_0365, 0x7E9A_0366, 0xBE90_0369, 0x7E80_0211, 0xBF82_008E, 0x4A82_8141, 0x7EBA_0341, 0xBF82_00B0] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x46f0, to: 0x46f4, words: &[0xBF82_003F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x46f4, to: 0x47ec, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7967, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0041, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_82C1, 0x8903_C16A, 0x8803_0349, 0x8903_C103, 0x8A03_5B03, 0xBF82_00FA, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_02D9] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x48d8, to: 0x48dc, words: &[0xBF82_02C3] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x496c, to: 0x4970, words: &[0xBF82_FF4D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x49e8, to: 0x49f8, words: &[0x7E88_033B, 0x3686_B4FF, 0x0000_03FF, 0xBF82_0006] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x49f8, to: 0x4a04, words: &[0xDC30_8000, 0x5A7D_0040, 0xBF82_FF19] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4ba8, to: 0x4bac, words: &[0xBF82_FD00] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4c04, to: 0x4c10, words: &[0xBEE9_037E, 0x7DAA_835C, 0xBF88_01A9] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4c88, to: 0x4c8c, words: &[0x7E96_035B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4cb4, to: 0x4cb8, words: &[0xBF82_001D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4d28, to: 0x4d2c, words: &[0xBF82_FE51] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x4fd4, to: 0x4fdc, words: &[0xE030_100C, 0x8004_476C] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5000, to: 0x5004, words: &[0xBF82_FDF4] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5278, to: 0x5284, words: &[0xF090_090A, 0x02E4_6E40, 0x0000_3F41] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x528c, to: 0x5290, words: &[0xBF8C_3F70] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5298, to: 0x529c, words: &[0x56DE_DD6D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x529c, to: 0x52a4, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x52b4, to: 0x52b8, words: &[0xBEFE_0369] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x534c, to: 0x5350, words: &[0xBF82_002E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5350, to: 0x5408, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34C, 0xD543_0063, 0x0582_C349, 0xD543_0064, 0x0582_C348, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C545, 0x56C4_C73C, 0x56C4_C93D, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FCB6, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_FF07, 0x7EBE_0340, 0x7EC0_0341, 0x7EC2_0348, 0x7EC4_0349, 0x7EC6_034A, 0x7EC8_034B, 0x7ECA_034C, 0xBF82_FC92] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5740, to: 0x5744, words: &[0xBF82_004F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5744, to: 0x587c, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDF_036A, 0x7D84_80C1, 0x876A_5F6A, 0x877E_6A7E, 0xBF88_01EB, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD08, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33C, 0x06D0_7B68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_78F2, 0x08D4_7B6A, 0xBF82_0180] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5dd4, to: 0x5dd8, words: &[0xBF82_0026] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5dd8, to: 0x5e40, words: &[0x7ECC_034D, 0xBEE9_0310, 0xBEE8_036A, 0x8816_B010, 0x7E82_0211, 0x7E80_0216, 0xBF82_00F3, 0xBF8C_3F70, 0xBF82_0146, 0xBF8C_3F70, 0x7EB6_034B, 0x7E80_035F, 0x7E82_0360, 0x7E90_0361, 0x7E92_0362, 0x7E94_0363, 0x7E96_0364, 0x7E98_0365, 0x7E9A_0366, 0xBE90_0369, 0xBEEA_0368, 0x7E80_0211, 0xBF82_008D, 0x4A80_8141, 0x7EBA_0340, 0xBF82_00AE] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5e78, to: 0x5e7c, words: &[0xBF82_003F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x5e7c, to: 0x5f74, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7967, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_80C1, 0x8913_C16A, 0x8813_1349, 0x8913_C113, 0x8A13_5F13, 0xBF82_00AE, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_028D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x6064, to: 0x6068, words: &[0xBF82_0276] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x60f4, to: 0x60f8, words: &[0xBF82_FF4F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x61ac, to: 0x61c0, words: &[0x7E38_033B, 0x3634_B4FF, 0x0000_03FF, 0x4A34_3481, 0xBF82_0006] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x61c0, to: 0x61cc, words: &[0xDC30_8000, 0x5A7D_0040, 0xBF82_FF0A] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x6200, to: 0x6204, words: &[0xBF82_FD50] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x625c, to: 0x6268, words: &[0xBEE9_037E, 0x7DAA_835C, 0xBF88_01A9] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x62e0, to: 0x62e4, words: &[0x7E96_035B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x630c, to: 0x6310, words: &[0xBF82_001D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x6380, to: 0x6384, words: &[0xBF82_FE9E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x662c, to: 0x6634, words: &[0xE030_100C, 0x8004_476C] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x6658, to: 0x665c, words: &[0xBF82_FE40] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x68d0, to: 0x68dc, words: &[0xF090_090A, 0x02C4_6E40, 0x0000_3F41] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x68e4, to: 0x68e8, words: &[0xBF8C_3F70] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x68f0, to: 0x68f4, words: &[0x56DE_DD6D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x68f4, to: 0x68fc, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x690c, to: 0x6910, words: &[0xBEFE_0369] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x69a4, to: 0x69a8, words: &[0xBF82_002E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x69a8, to: 0x6a60, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34C, 0xD543_0063, 0x0582_C349, 0xD543_0064, 0x0582_C348, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C545, 0x56C4_C73C, 0x56C4_C93D, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FD04, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_FF07, 0x7EBE_0340, 0x7EC0_0341, 0x7EC2_0348, 0x7EC4_0349, 0x7EC6_034A, 0x7EC8_034B, 0x7ECA_034C, 0xBF82_FCDE] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7584, to: 0x7588, words: &[0xBF82_004E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7588, to: 0x76c0, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDB_036A, 0xBED1_037E, 0x877E_6A7E, 0xBF88_01F1, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0402, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8004_645F, 0xE030_2038, 0x8004_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E20_0565, 0xD4D2_007E, 0x0202_CA10, 0xF408_0405, 0x2000_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8004_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD08, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0xBF82_0185] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7c2c, to: 0x7c30, words: &[0xBF82_0026] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7c30, to: 0x7c68, words: &[0xBF8C_3F70, 0xBF82_00EF, 0xBF8C_3F70, 0x7EB6_034A, 0x7E7C_035F, 0x7E7E_0360, 0x7E8E_0361, 0x7E90_0362, 0x7E92_0363, 0x7E94_0364, 0x7E96_0365, 0x7E98_0366, 0x7E82_024B, 0xBF82_0095] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7cd0, to: 0x7cd4, words: &[0xBF82_003F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7cd4, to: 0x7dd0, words: &[0x06CE_7767, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB010_01B6, 0xBE91_03FF, 0x00C0_0000, 0xBE92_03FF, 0x1450_0000, 0xBE93_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x0098_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0x7E84_0322, 0xBF82_0000, 0x8A7E_5B51, 0x7D8C_2722, 0x7E80_02C1, 0x7E84_0322, 0x8810_496A, 0x8910_C110, 0x877E_107E, 0xBF88_0207, 0xBF82_0081, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0290] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7eb8, to: 0x7ebc, words: &[0xBF82_0277] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7f9c, to: 0x7fa0, words: &[0xBF82_FD7A] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7fe8, to: 0x7fec, words: &[0x7E94_035B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x7fec, to: 0x7ff0, words: &[0xBF82_001D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8060, to: 0x8064, words: &[0xBF82_FEF5] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8314, to: 0x831c, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x832c, to: 0x8330, words: &[0xBF82_FEA2] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8598, to: 0x85a4, words: &[0xF090_090A, 0x02E4_6E3F, 0x0000_4240] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x85ac, to: 0x85b0, words: &[0xBF8C_3F70] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x85b4, to: 0x85b8, words: &[0x56DE_DD6D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x85b8, to: 0x85bc, words: &[0x7C0C_7D6F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x85c4, to: 0x85c8, words: &[0x7C12_7D6F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x875c, to: 0x876c, words: &[0x7E56_033A, 0x364E_B4FF, 0x0000_03FF, 0xBF82_0007] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8770, to: 0x877c, words: &[0xDC30_8000, 0x5A7D_003E, 0xBF82_FD2D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x880c, to: 0x8810, words: &[0xBF82_002E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8810, to: 0x88c8, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34B, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_FCF7, 0x067C_DB3E, 0x7D84_8A82, 0xBF82_FEA6, 0x7EBE_033E, 0x7EC0_033F, 0x7EC2_0347, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034A, 0x7ECA_034B, 0x7ECC_034C, 0x8811_B04C, 0x7E7E_024B, 0x7E7C_0211, 0xBF82_FFAA] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8bf8, to: 0x8bfc, words: &[0xBF82_004F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x8bfc, to: 0x8d38, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEDF_036A, 0xBECF_037E, 0x877E_6A7E, 0xBF88_01EB, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_0502, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8005_645F, 0xE030_2038, 0x8005_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7E28_0565, 0xD4D2_007E, 0x0202_CA14, 0xF408_0505, 0x2800_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8005_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD08, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7767, 0xBF82_017F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x928c, to: 0x9290, words: &[0xBF82_0026] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9290, to: 0x92d4, words: &[0x7E34_0211, 0xBF82_0283, 0xBF8C_3F70, 0xBF82_00ED, 0xBF8C_3F70, 0x7EB6_034A, 0x7E34_035F, 0x7E36_0360, 0x7E8E_0361, 0x7E90_0362, 0x7E92_0363, 0x7E94_0364, 0x7E96_0365, 0x7E98_0366, 0xBE91_0369, 0x7E82_024C, 0xBF82_0092] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9330, to: 0x9334, words: &[0xBF82_003F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9334, to: 0x942c, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB014_01B6, 0xBE95_03FF, 0x00C0_0000, 0xBE96_03FF, 0x1450_0000, 0xBE97_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EC0_0564, 0xD4D2_007E, 0x0202_C860, 0xF40C_1805, 0xC000_0000, 0xBF8C_C07F, 0xF090_0208, 0x00B8_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0x7E7C_0322, 0xBF82_0000, 0x8A7E_5F4F, 0x7D8C_2722, 0x7E80_02C1, 0x7E7C_0322, 0x8811_496A, 0x8911_C111, 0x877E_117E, 0xBF88_0208, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0251] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9518, to: 0x951c, words: &[0xBF82_0237] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x95fc, to: 0x9600, words: &[0xBF82_FD7F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9648, to: 0x964c, words: &[0x7E94_035B] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x964c, to: 0x9650, words: &[0xBF82_001D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x96c0, to: 0x96c4, words: &[0xBF82_FEF7] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9974, to: 0x997c, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x998c, to: 0x9990, words: &[0xBF82_FEA1] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9bf8, to: 0x9c04, words: &[0xF090_090A, 0x02C4_6E3F, 0x0000_4240] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9c0c, to: 0x9c10, words: &[0xBF8C_3F70] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9c14, to: 0x9c18, words: &[0x56DE_DD6D] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9c18, to: 0x9c1c, words: &[0x7C0C_7D6F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9c24, to: 0x9c28, words: &[0x7C12_7D6F] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9c94, to: 0x9ca4, words: &[0x3634_B4FF, 0x0000_03FF, 0x4A36_3481, 0xBF82_0003] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9ca4, to: 0x9cb0, words: &[0xDC30_8000, 0x5A7D_001A, 0xBF82_FD7A] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9cb0, to: 0x9cb8, words: &[0x7E34_033A, 0xBF82_0002] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9d6c, to: 0x9d70, words: &[0xBF82_002E] },
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0x9d70, to: 0x9e28, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34B, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_FD3A, 0x067C_DB3E, 0x7D84_8A82, 0xBF82_FEE6, 0x7EBE_031A, 0x7EC0_031B, 0x7EC2_0347, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034A, 0x7ECA_034B, 0x7ECC_034C, 0xBEE9_0311, 0x8811_B04B, 0x7E36_024C, 0xBF82_FD1A] },
+    // 0fa0a1fcb90a8d21, sites 0, 1
+    // water: decals without the test flag are tested too by the rows at 0x16f4, 0x1dcc; leave those out and they stay solid there
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0xa98, to: 0xa9c, words: &[0xBF82_004F] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0xa9c, to: 0xbd4, words: &[0xBEFE_0313, 0xE034_2000, 0x800A_5F5D, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0x7D84_84C1, 0x876A_676A, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1602, 0xFA00_0020, 0xE030_200C, 0x800A_625D, 0xE030_2054, 0x800A_635D, 0xBF8C_C07F, 0xE030_2030, 0x8016_645F, 0xE030_2038, 0x8016_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EB0_0565, 0xD4D2_007E, 0x0202_CA58, 0xF408_1605, 0xB000_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8016_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD09, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33D, 0x06D0_7D68, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_7AF2, 0x08D4_7D6A, 0xBF82_0184] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x113c, to: 0x1140, words: &[0xBF82_0026] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1140, to: 0x11a0, words: &[0x7ECC_034E, 0xBEE9_0310, 0x8816_B010, 0x7E84_0211, 0x7E82_0216, 0xBF82_00E4, 0xBF8C_3F70, 0xBF82_0193, 0xBF8C_3F70, 0x7EB6_034C, 0x7E82_035F, 0x7E84_0360, 0x7E92_0361, 0x7E94_0362, 0x7E96_0363, 0x7E98_0364, 0x7E9A_0365, 0x7E9C_0366, 0xBE90_0369, 0x7E82_0211, 0xBF82_008E, 0x4A84_8342, 0x7EBA_0342, 0xBF82_00B0] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x11e0, to: 0x11e4, words: &[0xBF82_003F] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x11e4, to: 0x12dc, words: &[0xD54B_0067, 0x059E_D36A, 0x06CE_7B67, 0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB058_01B6, 0xBED9_03FF, 0x00C0_0000, 0xBEDA_03FF, 0x1450_0000, 0xBEDB_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EA0_0564, 0xD4D2_007E, 0x0202_C850, 0xF40C_1405, 0xA000_0000, 0xBF8C_C07F, 0xF090_0208, 0x02D4_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0042, 0x01A9_8280, 0xBF82_0000, 0xBEFE_0313, 0x7D84_52C1, 0xD4C2_0003, 0x0002_84C1, 0x8703_036A, 0x8A03_6703, 0xBF82_00FA, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_02E3] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x13c8, to: 0x13cc, words: &[0xBF82_02CD] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x145c, to: 0x1460, words: &[0xBF82_FF4D] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x14d8, to: 0x14e8, words: &[0x7E8A_033C, 0x3688_B4FF, 0x0000_03FF, 0xBF82_0006] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x14e8, to: 0x14f4, words: &[0xDC30_8000, 0x5A7D_0041, 0xBF82_FF19] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1698, to: 0x169c, words: &[0xBF82_FD00] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x16f4, to: 0x1700, words: &[0xBEE9_037E, 0x7DAA_855C, 0xBF88_01B3] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1778, to: 0x177c, words: &[0x7E98_035B] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x17a4, to: 0x17a8, words: &[0xBF82_001D] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1818, to: 0x181c, words: &[0xBF82_FE51] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1ab4, to: 0x1abc, words: &[0xE030_100C, 0x8004_486C] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1b00, to: 0x1b04, words: &[0xBF82_FDF0] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1d90, to: 0x1d9c, words: &[0xF090_090A, 0x0164_6E41, 0x0000_4042] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1da4, to: 0x1da8, words: &[0xBF8C_3F70] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1db0, to: 0x1db4, words: &[0x56DE_DD6D] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1db4, to: 0x1dbc, words: &[0x7C06_DF5E, 0xBF80_0000] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1dcc, to: 0x1dd0, words: &[0xBEFE_0369] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1e64, to: 0x1e68, words: &[0xBF82_002E] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x1e68, to: 0x1f20, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34D, 0xD543_0063, 0x0582_C34A, 0xD543_0064, 0x0582_C349, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C546, 0x56C4_C73D, 0x56C4_C93E, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C4FF, 0x3DCC_CCCD, 0x7EBC_02FF, 0x3DCC_CCCD, 0x7D8A_BE80, 0xBF82_FCAC, 0x58BC_BD6D, 0x3FB3_3333, 0x7D84_8E82, 0xBF82_FF01, 0x7EBE_0341, 0x7EC0_0342, 0x7EC2_0349, 0x7EC4_034A, 0x7EC6_034B, 0x7EC8_034C, 0x7ECA_034D, 0xBF82_FC88] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2330, to: 0x2334, words: &[0xBF82_004F] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2334, to: 0x2470, words: &[0xE034_2000, 0x800A_5F3F, 0xBF8C_3F70, 0xD549_005C, 0x0205_155F, 0x2CD8_BE96, 0x7D84_D8FF, 0x0000_00D9, 0xD501_006C, 0x01A9_8280, 0x36DA_D8F2, 0x36D8_D8AC, 0x36C0_C090, 0x7D8A_C080, 0xBEE7_036A, 0xBEC8_037E, 0x877E_6A7E, 0xBF88_01EF, 0xD548_005F, 0x0239_155A, 0x36C0_B4FF, 0x0000_03FF, 0xF408_1602, 0xFA00_0020, 0xE030_200C, 0x800A_623F, 0xE030_2054, 0x800A_633F, 0xBF8C_C07F, 0xE030_2030, 0x8016_645F, 0xE030_2038, 0x8016_655F, 0xBF8C_3F70, 0x34C8_C885, 0x34CA_CA85, 0x7D84_C480, 0xD501_0061, 0x01A9_2080, 0xBEE9_037E, 0xBEE8_037E, 0x7EB0_0565, 0xD4D2_007E, 0x0202_CA58, 0xF408_1605, 0xB000_0000, 0xBF8C_C07F, 0xE03C_3000, 0x8016_6660, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x10CC_CD09, 0x56CC_CF06, 0x56CC_D107, 0x2CCE_B681, 0xD56A_0068, 0x0202_CEFF, 0xAAAA_AAAB, 0x2CD0_D083, 0x16D2_D08C, 0x4CCE_D367, 0x36D2_B681, 0x7ECE_0D67, 0x7ED0_0D68, 0x7ED2_0D69, 0xD54B_0068, 0x05A2_D33B, 0x06D0_7968, 0xD508_8068, 0x0202_D0FF, 0x3DAA_AAAB, 0x08D4_76F2, 0x08D4_796A, 0xD54B_0067, 0x059E_D36A, 0x06CE_7767, 0xBF82_0183] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x29d4, to: 0x29d8, words: &[0xBF82_0026] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x29d8, to: 0x2a10, words: &[0xBF8C_3F70, 0xBF82_00EF, 0xBF8C_3F70, 0x7EB6_034A, 0x7E7C_035F, 0x7E7E_0360, 0x7E8E_0361, 0x7E90_0362, 0x7E92_0363, 0x7E94_0364, 0x7E96_0365, 0x7E98_0366, 0x7E82_023B, 0xBF82_0095] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2a78, to: 0x2a7c, words: &[0xBF82_003F] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2a7c, to: 0x2b74, words: &[0xD54B_8067, 0x23C9_FF67, 0x3DAA_AAAB, 0x08D2_D0F2, 0x7C08_CC80, 0xD501_006A, 0x01A9_FE80, 0x40E0_0000, 0xD4C5_0068, 0x0202_C480, 0x896A_686A, 0xD501_006B, 0x01A9_FE80, 0x40E0_0000, 0x02D0_D368, 0x06D0_D568, 0x06D2_D767, 0x10D0_D0FF, 0x3E00_0000, 0x10D2_D2FF, 0x3E00_0000, 0x7ED4_0280, 0xB058_01B6, 0xBED9_03FF, 0x00C0_0000, 0xBEDA_03FF, 0x1450_0000, 0xBEDB_0380, 0xBEE9_037E, 0xBEE8_037E, 0x7EA0_0564, 0xD4D2_007E, 0x0202_C850, 0xF40C_1405, 0xA000_0000, 0xBF8C_C07F, 0xF090_0208, 0x02D4_6B68, 0xBEE8_4768, 0xBF89_FFF6, 0xBEFE_0369, 0xBF8C_3F70, 0x7C0C_C76B, 0xD501_0040, 0x01A9_8280, 0x7E84_032A, 0xBF82_0000, 0x8A7E_6748, 0x7D8C_2D2A, 0x7E80_02C1, 0x7E84_032A, 0x8810_0F6A, 0x8910_C110, 0x877E_107E, 0xBF88_020E, 0xBF82_0082, 0xE030_0004, 0x8004_5F00, 0xBF8C_3F70, 0x36BE_BF5C, 0x2CC0_BE87, 0xBF82_0297] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2c60, to: 0x2c64, words: &[0xBF82_027D] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2d44, to: 0x2d48, words: &[0xBF82_FD7B] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2d90, to: 0x2d94, words: &[0x7E94_035B] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2d94, to: 0x2d98, words: &[0xBF82_001D] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x2e08, to: 0x2e0c, words: &[0xBF82_FEF5] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x30bc, to: 0x30c4, words: &[0xE030_100C, 0x8004_466C] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x30d4, to: 0x30d8, words: &[0xBF82_FEA1] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x3358, to: 0x3364, words: &[0xF090_090A, 0x0164_6E3F, 0x0000_4240] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x336c, to: 0x3370, words: &[0xBF8C_3F70] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x3374, to: 0x3378, words: &[0x56DE_DD6D] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x3378, to: 0x337c, words: &[0x7C0C_7D6F] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x3384, to: 0x3388, words: &[0x7C12_7D6F] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x351c, to: 0x352c, words: &[0x7E48_033A, 0x3634_B4FF, 0x0000_03FF, 0xBF82_0007] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x3530, to: 0x353c, words: &[0xDC30_8000, 0x5A7D_003E, 0xBF82_FD27] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x35cc, to: 0x35d0, words: &[0xBF82_002E] },
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x35d0, to: 0x3688, words: &[0x36C0_C0FF, 0x01FF_FFFC, 0x2CC2_BE83, 0x36C2_C2BC, 0xD543_0062, 0x0582_C34B, 0xD543_0063, 0x0582_C348, 0xD543_0064, 0x0582_C347, 0xE030_1000, 0x8004_6262, 0xE030_1000, 0x8004_6363, 0xE030_1000, 0x8004_6464, 0xBF8C_3F70, 0x7EC4_2962, 0x7EC6_2963, 0x7EC8_2964, 0x10C4_C544, 0x56C4_C73B, 0x56C4_C93C, 0x10C4_C4FF, 0x3B80_8081, 0x20C4_C4FF, 0x3A83_126F, 0x7EC4_5562, 0x10C4_C53E, 0x7D8A_BE80, 0xBF82_FCF1, 0x067C_DB3E, 0x7D84_8A82, 0xBF82_FEA0, 0x7EBE_033E, 0x7EC0_033F, 0x7EC2_0347, 0x7EC4_0348, 0x7EC6_0349, 0x7EC8_034A, 0x7ECA_034B, 0x7ECC_034C, 0x8811_B043, 0x7E7E_023B, 0x7E7C_0211, 0xBF82_FFAA] },
+    // The programs that shade a hit on such a square: its picture at the finest level too (v_mov_b32 .., 1.0 as it was).
+    // 46539424133f9b74
+    // 7f05ddab771799a9
+    Code { len: 85504, fnv: 0xf45c_13ba_780b_8d00, every_host: true, from: 0xe08, to: 0xe0c, words: &[0x7E2A_0280] },
+    // Grass in reflections, shaded by standard_albedo: that has one roughness for all it shades, and blades mirrored the sky.
+    // What has grass's mask (0x02) takes its roughness from its second texture, and the ground's colour as
+    // `grass_batch`'s pixel shader does; the colour is in the lowest bytes of its matrix (`rtultra/grass.rs`).
+    // standard_albedo, what the camera sees well (f429d6151c64ce9e)
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xa68, to: 0xb04, words: &[0xBF82_FFD2, 0x0E40_3920, 0x7EEA_0280, 0x2CE8_1E98, 0xBE88_037E, 0x7DA4_E882, 0xBF88_005A, 0xBF8C_C07F, 0xF420_0086, 0xFA00_0030, 0x7EEA_02F2, 0xBF8C_C07F, 0xBF07_8002, 0xBF84_003E, 0x9003_8302, 0x8703_BC03, 0x9006_8702, 0x8706_FF06, 0x01FF_FFFC, 0xD543_0075, 0x001A_3603, 0xD543_0076, 0x001A_3403, 0xD543_0071, 0x001A_3203, 0xE030_1000, 0x8003_7575, 0xE030_1000, 0x8003_7676, 0xE030_1000, 0x8003_7171, 0xBF8C_3F70, 0x7EEA_2375, 0x7EEC_2376, 0x7EE2_2371, 0x0EEA_3975, 0x56EA_1D76, 0x56EA_1B71, 0xBF82_0023], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xb88, to: 0xc0c, words: &[0xBE83_037E, 0xBF82_FF8D, 0x10EA_EAFF, 0x3B80_8081, 0x7EE2_2316, 0x10E2_E2FF, 0x3B80_8081, 0xD54B_0071, 0x03CE_E371, 0xD54B_0071, 0x03CA_E375, 0x7EE4_2313, 0x10E4_E4FF, 0x3B80_8081, 0xD54B_0072, 0x03CE_E572, 0xD54B_0072, 0x03CA_E575, 0x7EE6_2310, 0x10E6_E6FF, 0x3B80_8081, 0xD54B_0073, 0x03CE_E773, 0xD54B_0073, 0x03CA_E775, 0xBEFE_0308, 0xBF82_019A, 0x7E1A_5D0D, 0xBEAE_037E, 0x7DA4_E882, 0xBF88_0175, 0x7E04_0517, 0xBF82_0124], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1098, to: 0x1138, words: &[0xBF82_FFD2, 0x8103_FF2C, 0x0000_0060, 0xF408_0302, 0xFA00_0A20, 0xF420_00D0, 0x0600_0000, 0xBF8C_C07F, 0x8102_8402, 0x8103_FF03, 0x0000_00BC, 0xF420_0086, 0x0400_0000, 0xF420_00C6, 0x0600_0000, 0xBF8C_C07F, 0x8F02_8502, 0xF40C_0305, 0x0400_0000, 0xBF8C_C07F, 0xF090_0708, 0x0143_7413, 0xBF8C_3F70, 0x5EEA_E975, 0xBF07_8003, 0xBF84_0036, 0x10E8_68FF, 0x3E59_B3D0, 0x56E8_6AFF, 0x3F37_1759, 0x56E8_6CFF, 0x3D93_DD98, 0x0EE8_E803, 0xD507_8074, 0x0002_E8FF, 0x4180_0000, 0xD54B_0071, 0x84D2_E374, 0x5668_E376, 0xBF82_0022], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x11b8, to: 0x11f8, words: &[0xBE82_037E, 0xBF82_FF8D, 0xD54B_0072, 0x84D6_E574, 0x566A_E576, 0xD54B_0073, 0x84DA_E774, 0x566C_E776, 0xBEFE_032E, 0xBF82_00DD, 0x5648_4A0E, 0x7EE8_16F9, 0x0004_0675, 0x7D8A_EA80, 0x0248_E924, 0xBF82_0190], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1258, to: 0x125c, words: &[0xBF82_FE04], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1550, to: 0x1554, words: &[0xBF82_FDA8], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1834, to: 0x1838, words: &[0xBF82_FE6A], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1858, to: 0x185c, words: &[0x7EE2_0325], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1860, to: 0x1864, words: &[0x0002_E371], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1868, to: 0x1874, words: &[0x23CA_E371, 0x7EE4_0325, 0x7EE6_032A], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x1888, to: 0x188c, words: &[0x05CA_E731], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x86a0, to: 0x86a4, words: &[0x0001_E571], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x9814, to: 0x9818, words: &[0x0E72_8371], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x9824, to: 0x9828, words: &[0x05CA_E73A], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x984c, to: 0x9850, words: &[0x0E74_7771], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0x98dc, to: 0x98e0, words: &[0x0002_E2FF], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xb084, to: 0xb088, words: &[0x0486_E551], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xb08c, to: 0xb090, words: &[0x048A_E552], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xb094, to: 0xb098, words: &[0x0482_E549], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xc32c, to: 0xc330, words: &[0x0E92_B571], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xc34c, to: 0xc350, words: &[0x05CA_E74A], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xc35c, to: 0xc360, words: &[0x0E98_9972], every_host: true },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, from: 0xc388, to: 0xc38c, words: &[0x0E94_9771], every_host: true },
+    // standard_albedo, the rest (79547b8d831bbcb0)
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, every_host: true, from: 0x12f0, to: 0x12f4, words: &[0xBF82_44B9] },
+    Code { len: 75392, fnv: 0x25b7_35ff_0198_41ea, every_host: true, from: 0x125d8, to: 0x12664, words: &[0x812E_FF2C, 0x0000_0060, 0xF408_0402, 0xFA00_0A20, 0xF420_0B90, 0x5C00_0000, 0xBF8C_C07F, 0x812E_FF2E, 0x0000_00B0, 0xF420_0688, 0x5C00_0000, 0x1028_270B, 0x5628_2D0A, 0x5628_3F33, 0x7C02_2880, 0xD501_0014, 0x01A9_E6F2, 0x2C22_1E98, 0x7D84_2282, 0xBF8C_C07F, 0x7E46_021A, 0x0246_4680, 0xD501_0014, 0x01AA_28F2, 0x0822_46F2, 0x1022_2911, 0x1026_2313, 0x102C_2316, 0x103E_231F, 0x5626_4715, 0x562C_4718, 0x563E_4712, 0x0E28_2713, 0xBF07_8208, 0xBF82_BB24] },
+    Code { len: 85504, fnv: 0xf45c_13ba_780b_8d00, every_host: true, from: 0xb150, to: 0xb154, words: &[0xBF82_270B] },
+    Code { len: 85504, fnv: 0xf45c_13ba_780b_8d00, every_host: true, from: 0x14d80, to: 0x14e00, words: &[0x7C0C_AE80, 0x08B0_A8F2, 0x08B2_48F2, 0x10B4_B158, 0x108C_B359, 0x10B4_B55A, 0x108C_8D46, 0x10B4_B15A, 0x108C_B346, 0xD54B_0047, 0x03CD_E12B, 0x028E_8EF1, 0xD54B_0058, 0x03CA_B547, 0xD54B_0059, 0x03CA_8D47, 0x10B0_B358, 0x10AE_B157, 0x10B2_AB55, 0x06B2_B359, 0x10B2_5759, 0x068E_B2F3, 0x108A_8D5A, 0x06B4_8D5A, 0x56B4_8F45, 0x56B0_B559, 0x10AC_B156, 0x10B2_5756, 0x58AC_AD59, 0xBEAC_ED5A, 0x7E8A_0280, 0xBF82_D8D5] },
+    // Glass: the rays of a pane are "near mirror" rays (class 3, bits 30 and 31 of the ray's word) as those of a smooth opaque surface.
+    // The title gives all glass class 2, for which a hit gets no highlight of the sun or a lamp: what is metal (the Tidemark's
+    // shutters) has no other direct light and was dark. `v_mov_b32 v12, 3`, and the count of rays `v_cmpx_eq_u32 3, v12`.
+    // CS_RayPrePass_Alpha (d2b169b82f67ec5b), CS_RayPrePass_Alpha_SSR (edb8e66237fc38e6)
+    Code { len: 4608, fnv: 0x9c6d_733c_2894_9004, every_host: true, from: 0xc94, to: 0xc98, words: &[0x7E18_0283] },
+    Code { len: 4608, fnv: 0x9c6d_733c_2894_9004, every_host: true, from: 0xdd4, to: 0xdd8, words: &[0x7DA4_1883] },
+    Code { len: 6528, fnv: 0x8a1b_3b67_bd5b_1757, every_host: true, from: 0x13d8, to: 0x13dc, words: &[0x7E18_0283] },
+    Code { len: 6528, fnv: 0x8a1b_3b67_bd5b_1757, every_host: true, from: 0x1524, to: 0x1528, words: &[0x7DA4_1883] },
+    // Street name signs (material `signs`): the plate was shaded as a hole, as the program held the letters' texture, which is
+    // 0 off the letters, against the material's limit. The street's shader has no such test. Here it never fails.
+    // (`s_mov_b32 s7, 0` and `s_mov_b32 vcc_lo, 0` for the two v_cmp; the first is 8e8696b916e3b141.)
+    Code { len: 72448, fnv: 0x52ad_cb6b_deb1_66cb, every_host: true, from: 0x1f8c, to: 0x1f94, words: &[0xBE87_0380, 0xBF80_0000] },
+    // A hit's second word: its bits 10 to 16 are ours now, how much of the light around the place does not let in (`crate::dim`). The traces
+    // put the number of a window's colour there, `v_and_b32 v27, 0x1fc00, ..`, which nothing reads any more (the rows after these).
+    // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    Code { len: 34048, fnv: 0x1e77_5929_6a0c_3ea4, every_host: true, from: 0x6c7c, to: 0x6c80, words: &[0] },
+    // .._Shared_WithFar
+    Code { len: 65216, fnv: 0x4c04_45ee_d773_4714, every_host: true, from: 0xd400, to: 0xd404, words: &[0] },
+    // CS_RaytraceVBuffer_ShaderBinning_WithFar
+    Code { len: 65472, fnv: 0xb1ff_1c27_7dc8_54c6, every_host: true, from: 0xd4f8, to: 0xd4fc, words: &[0] },
+    // CS_RaytraceVBuffer_ShaderBinning
+    Code { len: 34240, fnv: 0xb45b_79d0_6f09_7bca, every_host: true, from: 0x6d5c, to: 0x6d60, words: &[0] },
+    // .._Mixed_WithFar
+    Code { len: 57152, fnv: 0x819b_5549_368a_f520, every_host: true, from: 0xb48c, to: 0xb490, words: &[0] },
+    // .._Mixed
+    Code { len: 30464, fnv: 0xc46a_e4d2_728f_03c6, every_host: true, from: 0x5e94, to: 0x5e98, words: &[0] },
+    // And the street's own light probes on the screen, whose hits the same programs light: nothing is taken off there.
+    // CS_ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
+    // CS_ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
+    // CS_ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
+    // CS_ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
+    // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    // CS_ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    // CS_ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+
+    // The windows' rooms (`*_interior`): a hit multiplies the light of the room by the colour of the window's lit box, from a table of
+    // 64, by the number the trace keeps from the box it went through (bits 10 to 16 of the hit's second word); without a box the
+    // room is black. The direct view's programs (PS_DeferredTextured_4dbafe93 and its kind) have the same product without that
+    // colour: rooms were orange or brown and dim in reflections, or not lit at all, and white on the street. The colour is 1.0 here.
+    // Good and plain programs only: the light probes' (f21e9178) keep it. Checked at 22:30, 13:00, 19:40 and 08:32.
+    // standard_2lyr_curved_interior:18a17e12: v17, v16, v15 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x2854, to: 0x28c4, words: &[0x7E22_02F2, 0x7E20_02F2, 0x7E1E_02F2, 0x0FD8_1508, 0x0FDA_9D08, 0x0FDC_1708], every_host: true },
+    // standard_2lyr_curved_interior:c5cb017e: v17, v18, v19 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    // standard_2lyr_interior:18a17e12: v17, v16, v15 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x2bc8, to: 0x2c34, words: &[0x7E22_02F2, 0x7E20_02F2, 0x7E1E_02F2, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000], every_host: true },
+    // standard_2lyr_interior:c5cb017e: v19, v18, v17 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    // standard_2lyr_pxm_interior:18a17e12: v17, v16, v15 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x2ba8, to: 0x2c14, words: &[0x7E22_02F2, 0x7E20_02F2, 0x7E1E_02F2, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000, 0xBF80_0000], every_host: true },
+    // standard_2lyr_pxm_interior:c5cb017e: v19, v18, v17 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    // standard_interior:ae7b7f3c: v40, v42, v39 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    // standard_interior:b1139868: v41, v43, v40 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x27d0, to: 0x2838, words: &[0x7E52_02F2, 0x7E56_02F2, 0x7E50_02F2, 0x0FD8_8508, 0x0FDA_1508, 0x0FDC_1708], every_host: true },
+    // standard_pxm_interior:ae7b7f3c: v40, v42, v39 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    // standard_pxm_interior:b1139868: v41, v43, v40 = 1.0 (v_mov_b32), then s_nop to the end of the block
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x27d8, to: 0x2840, words: &[0x7E52_02F2, 0x7E56_02F2, 0x7E50_02F2, 0x0FD8_8508, 0x0FDA_1508, 0x0FDC_1708], every_host: true },
+    // Rooms behind windows. The title sets the eye behind the pane by the line from the camera to the hit, which in the picture is the look; a
+    // ray that comes by way of a mirror looks another way, and the room stood beside its place. Now by the ray itself: t * d, in v236-v238
+    // (made in the rows of colour 1.0 above where there is no room of its own).
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x2c38, to: 0x2c3c, words: &[0x0880_33EC], every_host: true }, // was 0x0880_3305
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x2c44, to: 0x2c48, words: &[0x0882_2BEE], every_host: true }, // was 0x0882_2B07
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x2c90, to: 0x2c94, words: &[0x0826_27ED], every_host: true }, // was 0x0826_2706
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x30b4, to: 0x30b8, words: &[0x7E3E_030A], every_host: true }, // was 0x0E3E_5105
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x30d4, to: 0x30d8, words: &[0x7E44_030B], every_host: true }, // was 0x0E44_5107
+    Code { len: 101248, fnv: 0x2dd7_54c0_8715_4a8d, from: 0x30d8, to: 0x30dc, words: &[0x7E50_034E], every_host: true }, // was 0x0E50_5106
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x3008, to: 0x300c, words: &[0x0FDC_1708], every_host: true }, // was 0x0E5E_0F07
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x3024, to: 0x3028, words: &[0x0FD8_1508], every_host: true }, // was 0x565E_0B05
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x3040, to: 0x3044, words: &[0x0FDA_9D08], every_host: true }, // was 0x565E_0D06
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x3080, to: 0x3084, words: &[0x7E3C_030A], every_host: true }, // was 0x0E3C_5F05
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x30ac, to: 0x30b0, words: &[0x7E3E_030B], every_host: true }, // was 0x0E3E_5F07
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x30dc, to: 0x30e0, words: &[0x7E42_034E], every_host: true }, // was 0x0E42_5F06
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x33dc, to: 0x33e0, words: &[0x7EAE_03ED], every_host: true }, // was 0x7EAE_0306
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x3420, to: 0x3424, words: &[0x7E9E_03EE], every_host: true }, // was 0x7E9E_0307
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x342c, to: 0x3430, words: &[0x7E5A_03EC], every_host: true }, // was 0x7E5A_0305
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x351c, to: 0x3520, words: &[0x069F_DDEE], every_host: true }, // was 0x069E_0F07
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x352c, to: 0x3530, words: &[0x065B_D9EC], every_host: true }, // was 0x065A_0B05
+    Code { len: 102464, fnv: 0x40b2_1ca0_a474_37fb, from: 0x353c, to: 0x3540, words: &[0x06AF_DBED], every_host: true }, // was 0x06AE_0D06
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x2ff8, to: 0x2ffc, words: &[0x0FDC_1708], every_host: true }, // was 0x0E3C_0F07
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x3010, to: 0x3014, words: &[0x0FD8_1508], every_host: true }, // was 0x563C_0B05
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x3028, to: 0x302c, words: &[0x0FDA_9D08], every_host: true }, // was 0x563C_0D06
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x308c, to: 0x3090, words: &[0x7E3C_030A], every_host: true }, // was 0x0E3C_7505
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x30c8, to: 0x30cc, words: &[0x7E3E_030B], every_host: true }, // was 0x0E3E_7507
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x3118, to: 0x311c, words: &[0x7E42_034E], every_host: true }, // was 0x0E42_7506
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x33ac, to: 0x33b0, words: &[0x7EAE_03ED], every_host: true }, // was 0x7EAE_0306
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x33f0, to: 0x33f4, words: &[0x7E9E_03EE], every_host: true }, // was 0x7E9E_0307
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x33fc, to: 0x3400, words: &[0x7E5A_03EC], every_host: true }, // was 0x7E5A_0305
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x34ec, to: 0x34f0, words: &[0x069F_DDEE], every_host: true }, // was 0x069E_0F07
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x34fc, to: 0x3500, words: &[0x065B_D9EC], every_host: true }, // was 0x065A_0B05
+    Code { len: 102400, fnv: 0x5b0e_b26d_f1f6_dd60, from: 0x350c, to: 0x3510, words: &[0x06AF_DBED], every_host: true }, // was 0x06AE_0D06
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x30d8, to: 0x30dc, words: &[0x7EBA_030B], every_host: true }, // was 0x0EBA_C107
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x30e4, to: 0x30e8, words: &[0x7EBC_030A], every_host: true }, // was 0x0EBC_C106
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x30e8, to: 0x30ec, words: &[0x7EBE_0342], every_host: true }, // was 0x0EBE_C105
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x31dc, to: 0x31e0, words: &[0x0AD3_DA44], every_host: true }, // was 0x7ED2_0317
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x31f0, to: 0x31f4, words: &[0x0AD5_DC45], every_host: true }, // was 0x7ED4_0318
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x31f4, to: 0x31f8, words: &[0x0ADF_D846], every_host: true }, // was 0x7EDE_0316
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x32b8, to: 0x32c0, words: &[0xD54B_0069, 0x8111_E9ED], every_host: true }, // was 0xD54B_0069, 0x8111_E906
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x32c0, to: 0x32c8, words: &[0xD54B_006A, 0x8115_E9EE], every_host: true }, // was 0xD54B_006A, 0x8115_E907
+    Code { len: 98304, fnv: 0xf16a_f187_30c0_ca72, from: 0x32c8, to: 0x32d0, words: &[0xD54B_006F, 0x8119_E9EC], every_host: true }, // was 0xD54B_006F, 0x8119_E905
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x30d0, to: 0x30d4, words: &[0x7EBA_030B], every_host: true }, // was 0x0EBA_BF07
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x30dc, to: 0x30e0, words: &[0x7EBC_030A], every_host: true }, // was 0x0EBC_BF06
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x30e0, to: 0x30e4, words: &[0x7EBE_0342], every_host: true }, // was 0x0EBE_BF05
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x31d0, to: 0x31d4, words: &[0x0AD3_DA44], every_host: true }, // was 0x7ED2_0317
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x31e4, to: 0x31e8, words: &[0x0AD5_DC45], every_host: true }, // was 0x7ED4_0318
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x31e8, to: 0x31ec, words: &[0x0ADF_D846], every_host: true }, // was 0x7EDE_0316
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x32a8, to: 0x32b0, words: &[0xD54B_0069, 0x8111_E9ED], every_host: true }, // was 0xD54B_0069, 0x8111_E906
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x32b0, to: 0x32b8, words: &[0xD54B_006A, 0x8115_E9EE], every_host: true }, // was 0xD54B_006A, 0x8115_E907
+    Code { len: 99072, fnv: 0xc019_0c64_5248_7d3a, from: 0x32b8, to: 0x32c0, words: &[0xD54B_006F, 0x8119_E9EC], every_host: true }, // was 0xD54B_006F, 0x8119_E905
+    // Leaves mirror .017 straight on, not .04: what CS_2GBufFixupAndClearTemp (root constant 0x3C8B4396) gives every plant on the street, F90 49.5 times that.
+    // trees_standard_wind and trees_standard_vehicle_clip_wind, the good programs only: the plain ones shade the street's own screen probes (`grass_f0.rs` has the grass)
+    Code { len: 85440, fnv: 0xbb74_e129_e71b_9677, every_host: true, from: 0x2474, to: 0x2478, words: &[0x3C8B_4396] },
+    Code { len: 85440, fnv: 0xbb74_e129_e71b_9677, every_host: true, from: 0x2480, to: 0x2484, words: &[0x3F57_6C8B] },
+    Code { len: 86144, fnv: 0xac93_e246_7bf8_b3df, every_host: true, from: 0x2474, to: 0x2478, words: &[0x3C8B_4396] },
+    Code { len: 86144, fnv: 0xac93_e246_7bf8_b3df, every_host: true, from: 0x2480, to: 0x2484, words: &[0x3F57_6C8B] },
+    // Signs with light of their own read their pictures at the level of the title's rule (its own angle, at the block's +0x30: rtultra/sharp.rs) and without its cap
+    // of (levels - 5), which left small pictures at the finest: neon tubes were 1.3 to 1.5 times too bright. standard_emissive_layer and _dirt, the good programs only.
+    Code { len: 83840, fnv: 0x1be6_7631_30a1_b66e, every_host: true, from: 0x1fd8, to: 0x1fdc, words: &[0xFA00_0030] }, // was 0xFA00_0010
+    Code { len: 83840, fnv: 0x1be6_7631_30a1_b66e, every_host: true, from: 0x2010, to: 0x2014, words: &[0x7E36_031B] }, // was v_min_f32 v27, v27, v40
+    Code { len: 85056, fnv: 0xc942_5650_a8f4_c654, every_host: true, from: 0x20c0, to: 0x20c4, words: &[0xFA00_0030] }, // was 0xFA00_0010
+    Code { len: 85056, fnv: 0xc942_5650_a8f4_c654, every_host: true, from: 0x20f8, to: 0x20fc, words: &[0x7E36_031B] }, // was v_min_f32 v27, v27, v36
+];
+const RECORD_ROWS: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < RECORD_BITS.len() {
+        n += RECORD_BITS[i].2.len();
+        i += 1;
+    }
+    n
+};
+// (By another name: `tests/sun_rate.rs` reads the rows above from this text.)
+type Row = Code;
+const NONE: Row = Row { len: 0, fnv: 0, from: 0, to: 0, words: &[], every_host: true };
+const ALL: [Code; ROWS.len() + RECORD_ROWS] = {
+    let mut all = [NONE; ROWS.len() + RECORD_ROWS];
+    let mut n = 0;
+    while n < ROWS.len() {
+        let Row { len, fnv, from, to, words, every_host } = ROWS[n];
+        all[n] = Row { len, fnv, from, to, words, every_host };
+        n += 1;
+    }
+    let mut i = 0;
+    while i < RECORD_BITS.len() {
+        let (len, fnv, at) = RECORD_BITS[i];
+        let mut k = 0;
+        while k < at.len() {
+            all[n] = Row { len, fnv, from: at[k].0, to: at[k].0 + 4, words: std::slice::from_ref(&at[k].1), every_host: true };
+            (n, k) = (n + 1, k + 1);
+        }
+        i += 1;
+    }
+    all
+};
+&ALL
 }

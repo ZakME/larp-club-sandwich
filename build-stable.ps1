@@ -12,6 +12,9 @@ $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
 cmd /c "cargo build --release -p larp -p larp-launcher 2>&1"
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 Copy-Item -Force .\target\release\larp.exe ..\bin\larp.exe
+# The replacement shaders belong to this larp.exe: the whole folder is changed, so that no old one stays.
+if (Test-Path ..\bin\shader-replace) { Remove-Item -Recurse -Force ..\bin\shader-replace }
+Copy-Item -Recurse -Force .\target\shader-replace ..\bin\shader-replace
 Copy-Item -Force .\packaging\shader_tune_table.json ..\bin\shader_tune_table.json
 Copy-Item -Force .\target\release\LarpClubSandwich.exe ..\LarpClubSandwich.exe
 Write-Host "Stable larp.exe copied to bin\larp.exe, launcher to LarpClubSandwich.exe"

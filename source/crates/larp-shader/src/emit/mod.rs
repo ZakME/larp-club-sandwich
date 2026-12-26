@@ -155,7 +155,7 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot, mirror_slot, mirror_words_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -737,7 +737,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
-fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
+pub(crate) fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
@@ -2054,6 +2054,8 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(Form, Option<u32>), ShaderError> {
+    #[cfg(test)]
+    crate::standing::tried(p);
     let sig = |fourcc, native_16bit| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature_with(part.data, native_16bit),

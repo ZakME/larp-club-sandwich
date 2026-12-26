@@ -6317,7 +6317,8 @@ mod tests {
             assert!(meanings_check(s).is_ok());
         }
         assert_eq!(probes.sites[0].flags, CULL_BACK_FACING_TRIANGLES);
-        assert_eq!(probes.sites[0].mask, 0xda);
+        // The title's 0xda without the bit of our grass (`rtultra/grass.rs`).
+        assert_eq!(probes.sites[0].mask, 0xda & !0x02);
         assert_eq!(probes.sites[0].body.as_ref().unwrap().commit, Commit::Eq(u32::MAX));
         for s in &probes.sites[1..] {
             assert_eq!((s.flags, s.mask), (FORCE_NON_OPAQUE, 0xff));

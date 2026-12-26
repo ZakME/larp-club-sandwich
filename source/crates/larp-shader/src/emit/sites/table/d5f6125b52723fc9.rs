@@ -61,7 +61,7 @@ Entry {
             roots: &[0x798],
             flags: CULL_BACK_FACING_TRIANGLES,
             lane_flags: None,
-            mask: 0xda,
+            mask: 0xd8, // the title's 0xda without the grass of ours (`rtultra/grass.rs`)
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (27, Meaning::Hit),
@@ -126,7 +126,7 @@ Entry {
             roots: &[0x167c],
             flags: CULL_BACK_FACING_TRIANGLES,
             lane_flags: None,
-            mask: 0xda,
+            mask: 0xd8, // the title's 0xda without the grass of ours (`rtultra/grass.rs`)
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (32, Meaning::Hit),
@@ -194,7 +194,7 @@ Entry {
             roots: &[0x2240],
             flags: CULL_BACK_FACING_TRIANGLES,
             lane_flags: None,
-            mask: 0xda,
+            mask: 0xd8, // the title's 0xda without the grass of ours (`rtultra/grass.rs`)
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (32, Meaning::Hit),

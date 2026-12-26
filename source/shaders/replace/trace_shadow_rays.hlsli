@@ -125,6 +125,8 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     uint _10280 = ((16777215u & _10174) >> 20u) & 15u;
     uint _10316 = _10278 * 116u;
     uint _10329 = asuint(asfloat(heap_srv_raw(p.records).Load<uint>(shifted(p.records, (min(_10316, 2147483584u) >> 2u) * 4 + 0)))); // R[r] +0 (0x2524)
+    // (local) A far plant's stand-in (dword1 bit 4): its record names no geometry or UVs. Whole, as when it was opaque.
+    if (0u != (16u & heap_srv_raw(p.records).Load<uint>(shifted(p.records, (min(_10316 + 4u, 2147483584u) >> 2u) * 4)))) return 0xFFFFFFFFu;
     uint _10331 = 16777215u & c.instance_id; // instance +48 & 0xFFFFFF (0x2518)
     uint _10336 = (((_10331 >> 7u) & 131071u) << 4u) | _10280;
     // The owner match (0x2510-0x2574).

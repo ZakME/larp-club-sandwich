@@ -124,7 +124,7 @@ Entry {
                     (0x131c, Field::Base),
                     (0x1364, Field::Primitive),
                     (0x13e4, Field::InstanceId),
-                    (0x1480, Field::InstanceId),
+                    (0x1480, Field::Contribution),
                     (0x14d0, Field::Base),
                     (0x1500, Field::Geometry),
                     (0x155c, Field::Base),

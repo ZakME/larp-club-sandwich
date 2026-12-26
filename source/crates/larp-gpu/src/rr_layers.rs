@@ -310,6 +310,19 @@ pub(crate) fn notes(hash: &str) -> bool {
     WATER_PRE_PASSES.contains(&hash) || hash == WATER_RESOLVE || hash == GLASS_RESOLVE
 }
 
+/// The size of the title texture `view` names, where it has a host copy.
+pub(crate) fn texture_size(view: &View) -> Option<[u32; 2]> {
+    // SAFETY: a plain query of a live texture.
+    texture_of(view).map(|texture| size(&unsafe { texture.GetDesc() }))
+}
+
+/// The host texture a view shows, where one is made.
+pub(crate) fn texture_of(view: &View) -> Option<ID3D12Resource> {
+    let (View::Shader(address, _) | View::Unordered(address, _, _)) = view else { return None };
+    let copy = host_copy_alive(*address)?;
+    Some(copy.texture.clone())
+}
+
 /// After an execution of `hash` on `list`, one of [`notes`]': its views, as
 /// `view` gives what a table root parameter's dword names; `source`: where
 /// the card reads the water's roughness bias, for a pre-pass.

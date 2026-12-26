@@ -10899,6 +10899,24 @@ impl<'a> Lower<'a> {
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
+        if let Some(t) = crate::mirror::Take::of(&inst.machine) {
+            return self.take_answer(inst, b, i, t).map_err(|why| unsupported(offset, why));
+        }
+        if let Some(t) = crate::near_ray::NearRay::of(&inst.machine) {
+            return self.take_near_ray(inst, b, i, t).map_err(|why| unsupported(offset, why));
+        }
+        if let Some(t) = crate::air_lamps::AirLamps::of(&inst.machine) {
+            return self.take_air_lamps(inst, b, i, t).map_err(|why| unsupported(offset, why));
+        }
+        if let Some(t) = crate::rough_lobe::Weigh::of(&inst.machine) {
+            return self.weigh_shine(inst, b, i, t).map_err(|why| unsupported(offset, why));
+        }
+        if let Some(t) = crate::rough_lobe::Tell::of(&inst.machine) {
+            return self.tell_shine(inst, b, i, t).map_err(|why| unsupported(offset, why));
+        }
+        if let Some(t) = crate::cell_lamps::CellLamp::of(&inst.machine) {
+            return self.cell_lamp(inst, b, i, t).map_err(|why| unsupported(offset, why));
+        }
         self.fence_before_bvh_atomic(name);
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -13299,6 +13317,570 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         )
+    }
+
+    /// A second reflection's light into the three registers of what comes in from around, in the
+    /// lanes whose pixel has an answer of this frame ([`crate::mirror`]).
+    fn take_answer(&mut self, inst: &Inst, b: usize, i: usize, t: crate::mirror::Take) -> Result<(), Why> {
+        let read = |l: &mut Self, reg: Reg| l.i32_of(inst.read(reg).ok_or("an unread register of a second reflection")?);
+        let mut old = Vec::new();
+        for r in t.light {
+            old.push(read(self, Reg::V(r))?);
+        }
+        let alpha = read(self, Reg::V(t.alpha))?;
+        let (x, y) = (read(self, Reg::V(t.pixel[0]))?, read(self, Reg::V(t.pixel[1]))?);
+        let mut coat = Vec::new();
+        for r in t.coat.into_iter().flatten() {
+            coat.push(read(self, Reg::V(r))?);
+        }
+        let kind = read(self, crate::names::kind_reg(t.kind))?;
+        let guard = self.guard(b, i)?;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+
+        let c = self.cur;
+        let slot = self.s.m.i32(super::shader::mirror_slot());
+        // (a raw buffer, writable: the pass before writes it, and it stays in that state)
+        let h = self.s.heap_handle(c, slot, false, false, (11 | 0x1000, 0));
+        self.s.flags |= super::shader::flags::RAW_BUFFERS;
+        let load = |l: &mut Self, at: V, components: u8| -> Vec<V> {
+            let (undef, mask, align) = (l.s.m.undef(i32t), l.s.m.i8((1 << components) - 1), l.s.m.i32(4));
+            let ret = l.s.t.res_ret;
+            let row = l.s.op(l.cur, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, at, undef, mask, align]);
+            (0..u32::from(components))
+                .map(|k| {
+                    let v = l.s.m.extract(l.cur, row, k);
+                    l.as_int(v)
+                })
+                .collect()
+        };
+        // The head of the hit's kind of reflection; a program run for anything else reads the fourth, which nobody writes.
+        let zero = self.s.m.i32(0);
+        let (three, four) = (self.s.m.i32(3), self.s.m.i32(4));
+        let which = self.s.m.bin(c, Bin::Sub, kind, four);
+        let known = self.s.m.cmp(c, pred::IULT, which, three);
+        let which = self.s.m.select(c, known, which, three);
+        let head = self.s.m.bin(c, Bin::Shl, which, four);
+        let head = load(self, head, 4);
+        let (width, height, tag, fade) = (head[0], head[1], head[2], head[3]);
+        let on = self.s.m.cmp(c, pred::NE, tag, zero);
+        let run = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, on),
+            None => on,
+        };
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        // 64 + 8 * ((which * height + y) * width + x)
+        let m = &mut self.s.m;
+        let (first, sixteen, low) = (m.i32(crate::mirror::HEAD), m.i32(16), m.i32(0xffff));
+        let at = m.bin(d, Bin::Mul, which, height);
+        let at = m.bin(d, Bin::Add, at, y);
+        let at = m.bin(d, Bin::Mul, at, width);
+        let at = m.bin(d, Bin::Add, at, x);
+        let at = m.bin(d, Bin::Shl, at, three);
+        let at = m.bin(d, Bin::Add, at, first);
+        let answer = load(self, at, 2);
+        let halves = |l: &mut Self, v: V| -> [V; 2] {
+            let high = l.s.m.bin(d, Bin::LShr, v, sixteen);
+            let low = l.s.m.bin(d, Bin::And, v, low);
+            [low, high]
+        };
+        let float = |l: &mut Self, v: V| l.s.op(d, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[v]);
+        let ([red, green], [blue, stamp], [end, slope]) = (halves(self, answer[0]), halves(self, answer[1]), halves(self, fade));
+        // (red's sign: the light of a ray for the whole of the shine, crate::rough_lobe)
+        let (sign, rest) = (self.s.m.i32(0x8000), self.s.m.i32(0x7fff));
+        let whole = self.s.m.bin(d, Bin::And, red, sign);
+        let whole = self.s.m.cmp(d, pred::NE, whole, zero);
+        let red = self.s.m.bin(d, Bin::And, red, rest);
+        let fresh = self.s.m.cmp(d, pred::EQ, stamp, tag);
+        let (end, slope) = (float(self, end), float(self, slope));
+        let one = self.s.m.f32(1f32.to_bits());
+        let sharp = |l: &mut Self, alpha: V| {
+            let m = &mut l.s.m;
+            let left = m.bin(d, Bin::Sub, end, alpha);
+            let part = m.bin(d, Bin::Mul, left, slope);
+            let part = l.s.op(d, "unary.f32", Attr::ReadNone, f32t, 7, &[part]);
+            let m = &mut l.s.m;
+            let smooth = m.bin(d, Bin::Sub, one, alpha);
+            let part = m.bin(d, Bin::Mul, part, smooth);
+            m.bin(d, Bin::Mul, part, smooth)
+        };
+        let mix = |l: &mut Self, from: V, to: V, part: V| {
+            let m = &mut l.s.m;
+            let step = m.bin(d, Bin::Sub, to, from);
+            let step = m.bin(d, Bin::Mul, step, part);
+            m.bin(d, Bin::Add, from, step)
+        };
+        let alpha = self.as_float(alpha);
+        let part = sharp(self, alpha);
+        let part = self.s.m.select(d, whole, one, part);
+        // A clear coat over the paint: whether there is one, how much it mirrors, its part and the part of what is under it.
+        let coat: Vec<V> = coat.into_iter().map(|v| self.as_float(v)).collect();
+        let coat = if let &[weight, rough, high, low, r, g, b] = coat.as_slice() {
+            let none = self.s.m.f32(0);
+            let there = self.s.m.cmp(d, pred::OGT, weight, none);
+            let weight = self.s.op(d, "unary.f32", Attr::ReadNone, f32t, 7, &[weight]);
+            let m = &mut self.s.m;
+            let (straight, least) = (m.f32(0.04f32.to_bits()), m.f32(0.001f32.to_bits()));
+            let range = m.bin(d, Bin::Sub, high, low);
+            let range = m.bin(d, Bin::Mul, range, straight);
+            let mirrors = m.bin(d, Bin::Add, low, range);
+            let mirrors = m.bin(d, Bin::Mul, mirrors, weight);
+            let own = m.bin(d, Bin::Mul, rough, rough);
+            let twice = m.bin(d, Bin::Add, weight, weight);
+            let own = self.s.op(d, "binary.f32", Attr::ReadNone, f32t, 35, &[own, least]);
+            let own = sharp(self, own);
+            let twice = self.s.op(d, "binary.f32", Attr::ReadNone, f32t, 36, &[twice, one]);
+            let seldom = self.s.m.bin(d, Bin::Sub, one, twice);
+            let under = self.s.m.bin(d, Bin::Mul, part, seldom);
+            Some((there, mirrors, own, under, [r, g, b]))
+        } else {
+            None
+        };
+        let mut taken = Vec::new();
+        for (k, (&was, colour)) in old.iter().zip([red, green, blue]).enumerate() {
+            let (colour, from) = (float(self, colour), self.as_float(was));
+            let mut sum = mix(self, from, colour, part);
+            if let Some((there, mirrors, own, under, all)) = coat {
+                let (paint, film) = (mix(self, from, colour, under), mix(self, from, colour, own));
+                let none = self.s.m.f32(0);
+                let rest = self.s.m.bin(d, Bin::Sub, all[k], mirrors);
+                let rest = self.s.op(d, "binary.f32", Attr::ReadNone, f32t, 35, &[rest, none]);
+                let least = self.s.m.f32(0.0001f32.to_bits());
+                let whole = self.s.op(d, "binary.f32", Attr::ReadNone, f32t, 35, &[all[k], least]);
+                let m = &mut self.s.m;
+                let paint = m.bin(d, Bin::Mul, paint, rest);
+                let film = m.bin(d, Bin::Mul, film, mirrors);
+                let both = m.bin(d, Bin::Add, paint, film);
+                let both = m.bin(d, Bin::SDiv, both, whole);
+                sum = m.select(d, there, both, sum);
+            }
+            let sum = self.as_int(sum);
+            taken.push((self.s.m.select(d, fresh, sum, was), was));
+        }
+        let out = self.end_guarded(gate, &taken);
+        for (r, v) in t.light.into_iter().zip(out) {
+            self.write_placed(inst, Reg::V(r), v, guard);
+        }
+        Ok(())
+    }
+
+    /// The light of what a hit's own short ray met, in place of the three products of its light around ([`crate::near_ray`]).
+    fn take_near_ray(&mut self, inst: &Inst, b: usize, i: usize, t: crate::near_ray::NearRay) -> Result<(), Why> {
+        let read = |l: &mut Self, reg: Reg| l.i32_of(inst.read(reg).ok_or("an unread register of the light around")?);
+        let mut old = Vec::new();
+        for r in t.light {
+            old.push(read(self, Reg::V(r))?);
+        }
+        let (x, y) = (read(self, Reg::V(t.pixel[0]))?, read(self, Reg::V(t.pixel[1]))?);
+        let kind = read(self, crate::names::kind_reg(t.kind))?;
+        let guard = self.guard(b, i)?;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let c = self.cur;
+        let slot = self.s.m.i32(super::shader::mirror_slot());
+        let h = self.s.heap_handle(c, slot, false, false, (11 | 0x1000, 0));
+        self.s.flags |= super::shader::flags::RAW_BUFFERS;
+        let load = |l: &mut Self, at: V, components: u8| -> Vec<V> {
+            let (undef, mask, align) = (l.s.m.undef(i32t), l.s.m.i8((1 << components) - 1), l.s.m.i32(4));
+            let ret = l.s.t.res_ret;
+            let row = l.s.op(l.cur, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, at, undef, mask, align]);
+            (0..u32::from(components))
+                .map(|k| {
+                    let v = l.s.m.extract(l.cur, row, k);
+                    l.as_int(v)
+                })
+                .collect()
+        };
+        let m = &mut self.s.m;
+        let (zero, one, two, three, four) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4));
+        let which = m.bin(c, Bin::Sub, kind, four);
+        let known = m.cmp(c, pred::IULT, which, three);
+        let which = m.select(c, known, which, three);
+        let head = m.bin(c, Bin::Shl, which, four);
+        let head = load(self, head, 3);
+        let (width, height, tag) = (head[0], head[1], head[2]);
+        let on = self.s.m.cmp(c, pred::NE, tag, zero);
+        let run = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, on),
+            None => on,
+        };
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        let m = &mut self.s.m;
+        // the picture before this kind's own, round: 0 -> 2, 1 -> 0, 2 -> 1
+        let first_kind = m.cmp(d, pred::EQ, which, zero);
+        let before = m.bin(d, Bin::Sub, which, one);
+        let picture = m.select(d, first_kind, two, before);
+        let (first, sixteen, low) = (m.i32(crate::mirror::HEAD), m.i32(16), m.i32(0xffff));
+        let at = m.bin(d, Bin::Mul, picture, height);
+        let at = m.bin(d, Bin::Add, at, y);
+        let at = m.bin(d, Bin::Mul, at, width);
+        let at = m.bin(d, Bin::Add, at, x);
+        let at = m.bin(d, Bin::Shl, at, three);
+        let at = m.bin(d, Bin::Add, at, first);
+        let answer = load(self, at, 2);
+        let m = &mut self.s.m;
+        let red = m.bin(d, Bin::And, answer[0], low);
+        let green = m.bin(d, Bin::LShr, answer[0], sixteen);
+        let blue = m.bin(d, Bin::And, answer[1], low);
+        let stamp = m.bin(d, Bin::LShr, answer[1], sixteen);
+        let fresh = m.cmp(d, pred::EQ, stamp, tag);
+        let mut taken = Vec::new();
+        for (&was, half) in old.iter().zip([red, green, blue]) {
+            let colour = self.s.op(d, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
+            let colour = self.as_int(colour);
+            taken.push((self.s.m.select(d, fresh, colour, was), was));
+        }
+        let mut out = self.end_guarded(gate, &taken);
+        // The far lamps' light on the hit, from place + 8 * (y * width + x), and which part of the sum it is.
+        if let Some(regs) = t.lamps {
+            let c = self.cur;
+            let place = self.s.m.i32(crate::near_ray::LIT);
+            let place = load(self, place, 1)[0];
+            let back = t.through.map(|_| self.s.m.i32(crate::near_ray::BACK)).map(|at| load(self, at, 1)[0]);
+            let there = self.s.m.cmp(c, pred::NE, place, zero);
+            let run = self.s.m.bin(c, Bin::And, run, there);
+            let gate = self.begin_guarded(Some(run));
+            let d = self.cur;
+            let m = &mut self.s.m;
+            let at = m.bin(d, Bin::Mul, y, width);
+            let at = m.bin(d, Bin::Add, at, x);
+            let nth = m.bin(d, Bin::Shl, at, three);
+            let at = m.bin(d, Bin::Add, nth, place);
+            let lamps = load(self, at, 2);
+            // How much light it lets through, and what falls on the other side: by its place in the second picture.
+            let behind = match (t.through, back) {
+                (Some(reg), Some(back)) => {
+                    let through = read(self, Reg::V(reg))?;
+                    let at = self.s.m.bin(d, Bin::Add, nth, back);
+                    let words = load(self, at, 2);
+                    let m = &mut self.s.m;
+                    let told = m.cmp(d, pred::NE, back, zero);
+                    Some(self.light_through(d, through, told, [words[0], words[1]]))
+                }
+                _ => None,
+            };
+            let m = &mut self.s.m;
+            let red = m.bin(d, Bin::And, lamps[0], low);
+            let green = m.bin(d, Bin::LShr, lamps[0], sixteen);
+            let blue = m.bin(d, Bin::And, lamps[1], low);
+            let stamp = m.bin(d, Bin::LShr, lamps[1], sixteen);
+            let fresh = m.cmp(d, pred::EQ, stamp, tag);
+            let none = m.f32(0);
+            let (mut sums, mut parts) = (Vec::new(), Vec::new());
+            for (k, (&was, half)) in out.iter().zip([red, green, blue]).enumerate() {
+                let mut lamps = self.s.op(d, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
+                if let Some((some, front, back)) = behind {
+                    let m = &mut self.s.m;
+                    let less = m.bin(d, Bin::Mul, lamps, front);
+                    let both = m.bin(d, Bin::Add, less, back[k]);
+                    lamps = m.select(d, some, both, lamps);
+                }
+                let light = self.as_float(was);
+                let m = &mut self.s.m;
+                let sum = m.bin(d, Bin::Add, light, lamps);
+                let part = m.bin(d, Bin::SDiv, lamps, sum);
+                let lit = m.cmp(d, pred::OGT, lamps, none);
+                let lit = m.bin(d, Bin::And, lit, fresh);
+                let (sum, part) = (self.as_int(sum), self.as_int(part));
+                sums.push((self.s.m.select(d, lit, sum, was), was));
+                parts.push((self.s.m.select(d, lit, part, zero), zero));
+            }
+            sums.extend(parts);
+            let one = self.s.m.i32(1.0f32.to_bits());
+            sums.extend(t.told.map(|_| (self.s.m.select(d, fresh, one, zero), zero)));
+            let mut all = self.end_guarded(gate, &sums);
+            if let Some(told) = t.told {
+                let v = all.pop().ok_or("no word of the far lamps")?;
+                self.write_placed(inst, Reg::V(told), v, guard);
+            }
+            for (r, v) in regs.into_iter().zip(all.split_off(3)) {
+                self.write_placed(inst, Reg::V(r), v, guard);
+            }
+            out = all;
+        }
+        for (r, v) in t.light.into_iter().zip(out) {
+            self.write_placed(inst, Reg::V(r), v, guard);
+        }
+        Ok(())
+    }
+
+    /// The street's far lamps on a surface that lets the part `through` of light through, by the title's rule ([`crate::near_ray`]): whether it
+    /// lets any, what is left of the light on its front, and what comes from behind. `words`: that light on the other side as four halves, the
+    /// fourth the cosine between the way to the eye and to the lamp. Without a second picture (`told`) all is as for one that lets none.
+    fn light_through(&mut self, d: usize, through: V, told: V, words: [V; 2]) -> (V, V, [V; 3]) {
+        let f32t = self.s.t.f32;
+        let t = self.as_float(through);
+        let unary = |l: &mut Self, code: u32, x: V| l.s.op(d, "unary.f32", Attr::ReadNone, f32t, code, &[x]);
+        const SATURATE: u32 = 7;
+        const EXP: u32 = 21;
+        const RSQRT: u32 = 25;
+        let f = |l: &mut Self, x: f32| l.s.m.f32(x.to_bits());
+        let mul = |l: &mut Self, a: V, b: V| l.s.m.bin(d, Bin::Mul, a, b);
+        let add = |l: &mut Self, a: V, b: V| l.s.m.bin(d, Bin::Add, a, b);
+        let none = f(self, 0.0);
+        let some = self.s.m.cmp(d, pred::OGT, t, none);
+        let some = self.s.m.bin(d, Bin::And, some, told);
+        // front: 1 - .6 clamp(2 T)
+        let (one, two, half) = (f(self, 1.0), f(self, 2.0), f(self, -0.5));
+        let twice = add(self, t, t);
+        let c = unary(self, SATURATE, twice);
+        let less = self.s.m.f32(0xBF19_999A);
+        let front = mul(self, c, less);
+        let front = add(self, front, one);
+        // E = 2^((c^2 .0914 - .0962) / max(1e-4, .2 T)), of it .25 E (E^2 + 3)
+        let (curve, start, fifth, least) = (self.s.m.f32(0x3DBB_208E), self.s.m.f32(0xBDC4_F9D9), self.s.m.f32(0x3E4C_CCCD), self.s.m.f32(0x38D1_B717));
+        let up = mul(self, c, c);
+        let up = mul(self, up, curve);
+        let up = add(self, up, start);
+        let thick = mul(self, t, fifth);
+        let thick = self.s.op(d, "binary.f32", Attr::ReadNone, f32t, 35, &[thick, least]);
+        let up = self.s.m.bin(d, Bin::SDiv, up, thick);
+        let e = unary(self, EXP, up);
+        let (quarter, three) = (f(self, 0.25), f(self, 3.0));
+        let much = mul(self, e, e);
+        let much = add(self, much, three);
+        let much = mul(self, much, e);
+        let much = mul(self, much, quarter);
+        // h = clamp(2 T - 1), g = .9 h: (1 - .8284 h) (2 + (1 - g^2) / (1 + g^2 + 2 g cos)^1.5)
+        let h = add(self, t, half);
+        let h = mul(self, h, two);
+        let h = unary(self, SATURATE, h);
+        let nine = self.s.m.f32(0x3F66_6666);
+        let g = mul(self, h, nine);
+        let drop = self.s.m.f32(0xBF54_10BB);
+        let drop = mul(self, h, drop);
+        let drop = add(self, drop, one);
+        let (low, sixteen) = (self.s.m.i32(0xffff), self.s.m.i32(16));
+        let halves: Vec<V> = words
+            .into_iter()
+            .flat_map(|w| [(w, false), (w, true)])
+            .map(|(w, high)| {
+                let half = if high { self.s.m.bin(d, Bin::LShr, w, sixteen) } else { self.s.m.bin(d, Bin::And, w, low) };
+                self.s.op(d, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half])
+            })
+            .collect();
+        let square = mul(self, g, g);
+        let way = mul(self, g, halves[3]);
+        let way = mul(self, way, two);
+        let way = add(self, way, square);
+        let way = add(self, way, one);
+        let way = unary(self, RSQRT, way);
+        let cube = mul(self, way, way);
+        let cube = mul(self, cube, way);
+        let minus = f(self, -1.0);
+        let left = mul(self, square, minus);
+        let left = add(self, left, one);
+        let lobe = mul(self, left, cube);
+        let lobe = add(self, lobe, two);
+        let much = mul(self, much, drop);
+        let much = mul(self, much, lobe);
+        let scale = f(self, crate::near_ray::BACK_SCALE);
+        let much = mul(self, much, scale);
+        let back = [halves[0], halves[1], halves[2]].map(|x| mul(self, x, much));
+        (some, front, back)
+    }
+
+    /// `Y` of a colour, in block `b`.
+    fn brightness(&mut self, b: usize, colour: &[V]) -> V {
+        let m = &mut self.s.m;
+        let mut sum = m.f32(0);
+        for (&c, part) in colour.iter().zip([0.2126f32, 0.7152, 0.0722]) {
+            let part = m.f32(part.to_bits());
+            let part = m.bin(b, Bin::Mul, c, part);
+            sum = m.bin(b, Bin::Add, sum, part);
+        }
+        sum
+    }
+
+    /// Alpha and the brightness of the shine, by the title's light around and after the answer, for [`Self::tell_shine`].
+    fn weigh_shine(&mut self, inst: &Inst, b: usize, i: usize, t: crate::rough_lobe::Weigh) -> Result<(), Why> {
+        let read = |l: &mut Self, reg: u8| l.i32_of(inst.read(Reg::V(reg)).ok_or("an unread register of the shine")?);
+        let mut products = [[None; 3]; 2];
+        for c in 0..3 {
+            let shine = read(self, t.shine[c])?;
+            let shine = self.as_float(shine);
+            for (products, light) in products.iter_mut().zip([t.before[c], t.after[c]]) {
+                let light = read(self, light)?;
+                let light = self.as_float(light);
+                products[c] = Some(self.s.m.bin(self.cur, Bin::Mul, light, shine));
+            }
+        }
+        let alpha = read(self, t.alpha)?;
+        let guard = self.guard(b, i)?;
+        self.write_placed(inst, Reg::V(t.to[0]), alpha, guard);
+        for (products, to) in products.into_iter().zip([t.to[1], t.to[2]]) {
+            let sum = self.brightness(self.cur, &products.into_iter().flatten().collect::<Vec<_>>());
+            let sum = self.as_int(sum);
+            self.write_placed(inst, Reg::V(to), sum, guard);
+        }
+        Ok(())
+    }
+
+    /// How rough a hit is and how much of its light is shine, for the next frame's pass ([`crate::rough_lobe`]).
+    fn tell_shine(&mut self, inst: &Inst, b: usize, i: usize, t: crate::rough_lobe::Tell) -> Result<(), Why> {
+        let read = |l: &mut Self, reg: Reg| l.i32_of(inst.read(reg).ok_or("an unread register of the shine")?);
+        let three = |l: &mut Self, regs: [u8; 3]| -> Result<Vec<V>, Why> { regs.into_iter().map(|r| read(l, Reg::V(r))).collect() };
+        let (light, kept) = (three(self, t.light)?, three(self, t.kept)?);
+        let exposure = read(self, Reg::V(t.exposure))?;
+        let (x, y) = (read(self, Reg::V(t.pixel[0]))?, read(self, Reg::V(t.pixel[1]))?);
+        let kind = read(self, crate::names::kind_reg(t.kind))?;
+        let guard = self.guard(b, i)?;
+        let (i32t, f32t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let c = self.cur;
+        let slot = self.s.m.i32(super::shader::mirror_slot());
+        let h = self.s.heap_handle(c, slot, false, false, (11 | 0x1000, 0));
+        // (a buffer of the host's own: no range of the title's to copy back)
+        self.s.m.note_store_handle(h, super::StoreProvenance { store_flags: super::StoreProvenance::STORES_FAULT_RING, ..super::StoreProvenance::no_stores() });
+        self.s.flags |= super::shader::flags::RAW_BUFFERS;
+        let load = |l: &mut Self, at: V, components: u8| -> Vec<V> {
+            let (undef, mask, align) = (l.s.m.undef(i32t), l.s.m.i8((1 << components) - 1), l.s.m.i32(4));
+            let ret = l.s.t.res_ret;
+            let row = l.s.op(l.cur, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, at, undef, mask, align]);
+            (0..u32::from(components))
+                .map(|k| {
+                    let v = l.s.m.extract(l.cur, row, k);
+                    l.as_int(v)
+                })
+                .collect()
+        };
+        let m = &mut self.s.m;
+        let (zero, two, three, four) = (m.i32(0), m.i32(2), m.i32(3), m.i32(4));
+        let which = m.bin(c, Bin::Sub, kind, four);
+        let known = m.cmp(c, pred::IULT, which, three);
+        let which = m.select(c, known, which, three);
+        let head = m.bin(c, Bin::Shl, which, four);
+        let place = m.i32(crate::rough_lobe::PLACE);
+        let head = load(self, head, 3);
+        let place = load(self, place, 1)[0];
+        let (width, height, tag) = (head[0], head[1], head[2]);
+        let m = &mut self.s.m;
+        let (made, there) = (m.cmp(c, pred::NE, tag, zero), m.cmp(c, pred::NE, place, zero));
+        // (alpha is -1 in lanes the shine never came by)
+        let lit = m.cmp(c, pred::SGT, kept[0], zero);
+        let mut run = m.bin(c, Bin::And, made, there);
+        run = m.bin(c, Bin::And, run, lit);
+        // (a kind of its own only: of the fourth head this very word is the third, where the others have a tag, and its size is places)
+        run = m.bin(c, Bin::And, run, known);
+        if let Some(g) = guard {
+            run = self.s.m.bin(c, Bin::And, g, run);
+        }
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        // place + 4 * ((which * height + y) * width + x)
+        let m = &mut self.s.m;
+        let at = m.bin(d, Bin::Mul, which, height);
+        let at = m.bin(d, Bin::Add, at, y);
+        let at = m.bin(d, Bin::Mul, at, width);
+        let at = m.bin(d, Bin::Add, at, x);
+        let at = m.bin(d, Bin::Shl, at, two);
+        let at = m.bin(d, Bin::Add, at, place);
+        let told = load(self, at, 1)[0];
+        let floats = |l: &mut Self, v: Vec<V>| -> Vec<V> { v.into_iter().map(|v| l.as_float(v)).collect() };
+        let (light, kept, exposure) = (floats(self, light), floats(self, kept), self.as_float(exposure));
+        let (alpha, mine, taken) = (kept[0], kept[1], kept[2]);
+        let shown = self.brightness(d, &light);
+        let m = &mut self.s.m;
+        let shown = m.bin(d, Bin::SDiv, shown, exposure);
+        let rest = m.bin(d, Bin::Sub, shown, taken);
+        let all = m.bin(d, Bin::Add, rest, mine);
+        let share = self.s.m.bin(d, Bin::SDiv, mine, all);
+        let byte = |l: &mut Self, v: V, least: u32| {
+            let v = l.s.op(d, "unary.f32", Attr::ReadNone, f32t, 7, &[v]);
+            let (most, half) = (l.s.m.f32(255f32.to_bits()), l.s.m.f32(0.5f32.to_bits()));
+            let v = l.s.m.bin(d, Bin::Mul, v, most);
+            let v = l.s.m.bin(d, Bin::Add, v, half);
+            let v = l.s.m.cast(d, Cast::FpToUi, v, i32t);
+            let least = l.s.m.i32(least);
+            l.s.op(d, "binary.i32", Attr::ReadNone, i32t, 39, &[v, least])
+        };
+        // (a rough byte of 0 means that nobody told)
+        let (rough, share) = (byte(self, alpha, 1), byte(self, share, 0));
+        let m = &mut self.s.m;
+        let (eight, high) = (m.i32(8), m.i32(0xffff_0000));
+        let mark = m.bin(d, Bin::And, told, high);
+        let rough = m.bin(d, Bin::Shl, rough, eight);
+        let word = m.bin(d, Bin::Or, mark, rough);
+        let word = m.bin(d, Bin::Or, word, share);
+        let (undef, mask, align) = (m.undef(i32t), m.i8(1), m.i32(4));
+        self.s.op(d, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, word, undef, undef, undef, mask, align]);
+        self.end_guarded(gate, &[]);
+        Ok(())
+    }
+
+    /// The lamps' glow in the air of the way onto the light that is about to be stored ([`crate::air_lamps`]).
+    fn take_air_lamps(&mut self, inst: &Inst, b: usize, i: usize, t: crate::air_lamps::AirLamps) -> Result<(), Why> {
+        let read = |l: &mut Self, reg: Reg| l.i32_of(inst.read(reg).ok_or("an unread register of the lamps' glow")?);
+        let mut old = Vec::new();
+        for r in t.light {
+            old.push(read(self, Reg::V(r))?);
+        }
+        let (x, y) = (read(self, Reg::V(t.pixel[0]))?, read(self, Reg::V(t.pixel[1]))?);
+        let (kind, first) = t.kind();
+        let kind = read(self, kind)?;
+        let guard = self.guard(b, i)?;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let c = self.cur;
+        let slot = self.s.m.i32(super::shader::mirror_slot());
+        let h = self.s.heap_handle(c, slot, false, false, (11 | 0x1000, 0));
+        self.s.flags |= super::shader::flags::RAW_BUFFERS;
+        let load = |l: &mut Self, at: V, components: u8| -> Vec<V> {
+            let (undef, mask, align) = (l.s.m.undef(i32t), l.s.m.i8((1 << components) - 1), l.s.m.i32(4));
+            let ret = l.s.t.res_ret;
+            let row = l.s.op(l.cur, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, at, undef, mask, align]);
+            (0..u32::from(components))
+                .map(|k| {
+                    let v = l.s.m.extract(l.cur, row, k);
+                    l.as_int(v)
+                })
+                .collect()
+        };
+        let m = &mut self.s.m;
+        let (zero, three, four, first) = (m.i32(0), m.i32(3), m.i32(4), m.i32(first));
+        let which = m.bin(c, Bin::Sub, kind, first);
+        let known = m.cmp(c, pred::IULT, which, three);
+        let which = m.select(c, known, which, three);
+        let head = m.bin(c, Bin::Shl, which, four);
+        let place = m.i32(crate::air_lamps::PLACE);
+        let head = load(self, head, 3);
+        let place = load(self, place, 1)[0];
+        let (width, height, tag) = (head[0], head[1], head[2]);
+        let m = &mut self.s.m;
+        let (made, there) = (m.cmp(c, pred::NE, tag, zero), m.cmp(c, pred::NE, place, zero));
+        let mut run = m.bin(c, Bin::And, made, there);
+        if let Some(g) = guard {
+            run = self.s.m.bin(c, Bin::And, g, run);
+        }
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        // place + 8 * ((which * height + y) * width + x)
+        let m = &mut self.s.m;
+        let (sixteen, low) = (m.i32(16), m.i32(0xffff));
+        let at = m.bin(d, Bin::Mul, which, height);
+        let at = m.bin(d, Bin::Add, at, y);
+        let at = m.bin(d, Bin::Mul, at, width);
+        let at = m.bin(d, Bin::Add, at, x);
+        let at = m.bin(d, Bin::Shl, at, three);
+        let at = m.bin(d, Bin::Add, at, place);
+        let glow = load(self, at, 2);
+        let m = &mut self.s.m;
+        let red = m.bin(d, Bin::And, glow[0], low);
+        let green = m.bin(d, Bin::LShr, glow[0], sixteen);
+        let blue = m.bin(d, Bin::And, glow[1], low);
+        let stamp = m.bin(d, Bin::LShr, glow[1], sixteen);
+        let fresh = m.cmp(d, pred::EQ, stamp, tag);
+        let mut taken = Vec::new();
+        for (&was, half) in old.iter().zip([red, green, blue]) {
+            let glow = self.s.op(d, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
+            let light = self.as_float(was);
+            let sum = self.s.m.bin(d, Bin::Add, light, glow);
+            let sum = self.as_int(sum);
+            taken.push((self.s.m.select(d, fresh, sum, was), was));
+        }
+        let out = self.end_guarded(gate, &taken);
+        for (r, v) in t.light.into_iter().zip(out) {
+            self.write_placed(inst, Reg::V(r), v, guard);
+        }
+        Ok(())
     }
 
     /// The dword at the computed byte `a` (taken down to a dword's start,

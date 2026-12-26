@@ -1,0 +1,38 @@
+# 0873f80dd84a3c5c.compute.hlsl: the title's program has no sampler and picks no buffers from the heap, which the leaves' alpha test
+# needs. With this and the .views file the interface is the console layout's (user data 4 the module's table, 5 the pass', 6..9 the
+# constants, t252, t253) and these lines, and nothing is translated (pipeline.rs, direct_replacement).
+user 12 group-base                             # the first group in x (the program reads its group from s12, 0x24)
+strides                                        # the heap's buffer views made ready (records, vertices, UVs)
+sampler 0 00000000 00c00000 18500000 00000000  # s0: the alpha test's, as in 002e93a6cc2aa355.compute.interface
+sampler 1 00000092 00c00000 14500000 00000000  # s1: the title's for its light probes and its sky (linear, to the edge)
+sampler 2 00003092 00c00000 18500000 00000000 compare  # s2: the lamps' shadow maps (second_lights.hlsli)
+sampler 3 000001b6 00c00000 18500000 00000000  # s3: the pictures before spot lights (nothing past the edge)
+sampler 4 00000092 00c00000 18500000 00000000  # s4: their second pictures
+# second_ray.hlsli: entries of the module's table the title's program does not name. The hit programs (d43289c11944a7a1) read the same
+# things at other places of their own table.
+reads 4 0 buffer 136                           # the lamps' shadow maps
+reads 4 20 buffer 68                           # the objects: which room each is in
+reads 4 160 buffer 56                          # the light probes
+reads 4 240 buffer 116                         # the geometry records
+reads 4 2c0 buffer 16                          # the exposure
+reads 4 320 buffer 2044                        # the irradiance cache's shape
+reads 4 360 buffer 4                           # its cells: which probe
+reads 4 380 buffer 2048                        # where the ground map lies
+reads 4 3c0 buffer 512                         # the lamps
+reads 4 400 buffer 12                          # the sun's strength
+reads 4 420 buffer 16                          # the lamps' colours
+reads 4 500 buffer 4                           # which lamps reach where
+reads 4 5c0 buffer 48                          # the instances' own data: which tint, which brightness
+reads 4 6c0 texture                            # the ground map
+reads 4 8c0 texture                            # the sky's light by place
+reads 4 b20 texture                            # how much of a ball of light a surface sees
+reads 4 be0 texture                            # how far each probe sees
+reads 4 c20 texture                            # the clouds over the sun, about the camera
+reads 4 ec0 texture                            # the sun through the air, by height
+reads 4 fc0 texture                            # the sky
+# air_lamps.hlsli: the air, as the hit programs and CS_RayMiss have it
+reads 4 7c0 texture                            # the ground fog's map
+reads 4 880 texture                            # where it rains
+reads 4 8a0 texture                            # the air by height
+reads 4 1000 constants                         # the air of the day
+reads 4 1080 constants                         # fog and rain

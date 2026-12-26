@@ -181,6 +181,12 @@ float2 sun_leaf_uv(uint slot, uint at, bool floats, float scale)
 // what differs from the local lights' test.
 bool sun_alpha_commits(bool whole, uint records, uint at, uint primitive, float2 bary, SamplerState s)
 {
+    // (local) A far plant's stand-in, squares with a picture of it (R[r] +4, bit 4): no candidate on the console, where they
+    // are solid. Reflections look at the picture (larp-shader's emit/by_hash/code.rs), so they are not opaque any more.
+    if (0u != (16u & sun_leaf_record(records, at + 4u)))
+    {
+        return true;
+    }
     uint kinds = sun_leaf_record(records, at);
     float threshold = asfloat(sun_leaf_record(records, at + 84u));
     if ((0u != (245760u & kinds)) || !(0.0f < threshold))

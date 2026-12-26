@@ -58,8 +58,12 @@ const SRVS: u32 = 15;
 /// Views in a heap: the shader resource views, then the five outputs and
 /// the reflection trace's hit words and the instances' pairs of transforms
 /// (`crate::rr_objects`; null views where they are not read), then this
-/// frame's distances.
-const VIEWS: u32 = SRVS + 8;
+/// frame's distances and the hit words of the frame's other traces, then
+/// each trace's picture of how far what it hit moved, then the title's motion
+/// blur's vectors ([`blur_motion`]).
+const VIEWS: u32 = SRVS + 8 + 2 * crate::rr_objects::TRACES as u32;
+/// The motion blur's vectors in the table: the last.
+const BLUR_SLOT: u32 = VIEWS - SRVS - 1;
 /// Root constants (`Constants` in [`SOURCE`]).
 const CONSTANTS: usize = 41;
 
@@ -77,6 +81,16 @@ const HISTORY: u32 = 32;
 /// With [`SPECULAR_MV`]: solve for curved surfaces and follow what moves in
 /// view (`smv_curve 0` in the live controls' `switch.txt` leaves it out).
 const CURVED: u32 = 64;
+/// Water and glass follow what moves in them: where it is in view too, and
+/// by the trace's hit words where it is not. `live/switch.txt`'s `smv_glass`:
+/// 0 neither, 1 the first (as before, the default), 2 both.
+const LAYER_SEEN: u32 = 128;
+const LAYER_OBJECTS: u32 = 256;
+/// What moves by its corners (a plant in the wind, a person) moves in water
+/// and glass, and in opaque surfaces, as the trace itself worked it out at
+/// the point it hit (`crate::rr_objects::motion_wanted`, `smv_sway`).
+const LAYER_MOTION: u32 = 512;
+const OPAQUE_MOTION: u32 = 1024;
 
 // The layers' bits (constant 36; `SOURCE`), as Fidelity's `layer_words`.
 const LAYER_WATER: u32 = 1;
@@ -92,7 +106,7 @@ const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=41, b0), DescriptorTable(SRV(t0, numDescriptors=15), UAV(u0, numDescriptors=8))";
+const ROOT: &str = "RootConstants(num32BitConstants=41, b0), DescriptorTable(SRV(t0, numDescriptors=15), UAV(u0, numDescriptors=14))";
 
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
@@ -106,7 +120,7 @@ cbuffer Constants : register(b0)
     float far_plane;
     uint hit_width;
     uint hit_height;
-    uint padding;
+    float motion_floor;         // what the title's place now less the one before is at rest at most (traced_motion)
     float3 camera_right;
     float projection_x;
     float3 camera_up;
@@ -134,6 +148,10 @@ cbuffer Constants : register(b0)
 #define SPECULAR_MV 16u
 #define HISTORY 32u         // previous_distance_in holds the last frame's
 #define CURVED 64u          // the reflections' motion on curved surfaces, and of what moves in view
+#define LAYER_SEEN 128u     // water and glass follow what moves in view
+#define LAYER_OBJECTS 256u  // and what moves off the screen, by the hit words
+#define LAYER_MOTION 512u   // in water and glass: how far the very point a ray hit moved, by the trace (traced_motion)
+#define OPAQUE_MOTION 1024u // and in the opaque surfaces' reflections
 #define LAYER_WATER 1u      // water_in, water_depth_in and water_hit_in are bound
 #define LAYER_WATER_RAYS 2u // with LAYER_WATER: water_rays_in too
 #define LAYER_GLASS 4u      // glass_in and glass_hit_in are bound
@@ -175,6 +193,16 @@ RWStructuredBuffer<uint> hit_words : register(u5);
 RWStructuredBuffer<uint> instance_pairs : register(u6);
 // This frame's distance along the view, for the next (previous_distance_in).
 RWTexture2D<float> distance_out : register(u7);
+// As hit_words: the frame's other traces' (the opaque surfaces', the glass's and the water's, in no known order).
+RWStructuredBuffer<uint> hit_words_2 : register(u8);
+RWStructuredBuffer<uint> hit_words_3 : register(u9);
+// How far what each trace's rays hit moved since the last frame, in the hit words' order and texels (traced_motion): read only,
+// null where the trace was given no picture for it.
+RWTexture2D<uint> hit_motion : register(u10);
+RWTexture2D<uint> hit_motion_2 : register(u11);
+RWTexture2D<uint> hit_motion_3 : register(u12);
+// The title's motion vectors for its motion blur, with what glass mirrors in place of the pane's own.
+RWTexture2D<float2> blur_mv_out : register(u13);
 
 // Depth as rz: 1 at the near plane, 0 at the far one.
 float rz_of(float d)
@@ -538,24 +566,83 @@ bool regular_hit(uint record, uint marks)
         && (marks & 0xa0000000u) == 0x80000000u;
 }
 
-// What the thing at h (from the eye) that pixel p's reflection ray hit moved
-// by itself, from its place now to the last frame's: the motion of the
-// ray-tracing instance the trace's hit words name at p's texel, between its
-// transform now and the last frame's (crate::rr_objects; Fidelity's
-// instance_motion). 0 where the words are not bound, the ray hit nothing, or
+// The first of a texel's three hit words has how long its ray was, as a half.
+float ray_length(uint word)
+{
+    return f16tof32(word & 0x7fffu);
+}
+
+// Takes the hit words of a texel of trace `of` where they are of a hit and their ray is the nearest yet to `hit` metres.
+void nearer_ray(uint of, uint length_word, uint record, uint marks, float hit, inout float off, inout uint2 found)
+{
+    float away = abs(ray_length(length_word) - hit);
+    if (regular_hit(record, marks) && away <= off)
+    {
+        off = away;
+        found = uint2(record >> 17u, of);
+    }
+}
+
+// The hit of pixel p's reflection ray, `hit` metres long: of the frame's traces (opaque, glass, water) the one whose ray at p's
+// texel t is as long. The ray-tracing instance it hit, and which trace; 0xffffffff where the words are not bound or no ray is.
+uint2 ray_hit(int2 p, float hit, bool layer, out uint2 t)
+{
+    uint2 found = uint2(0xffffffffu, 0xffffffffu);
+    t = uint2(0u, 0u);
+    [branch] if (words_pitch != 0u)
+    {
+        // (A texel past the words' rows reads 0: no hit.)
+        t = (uint2)p >> words_shift;
+        t.x = min(t.x, words_pitch - 1u);
+        uint at = 3u * (t.y * words_pitch + t.x);
+        // (A layer's distance is the trace's own, the same half as in its word: all but equal. An opaque
+        // surface's comes back from the resolve, less the depth before it.)
+        float off = layer ? 0.001 + 0.002 * hit : 0.05 + 0.03 * hit;
+        nearer_ray(0u, hit_words[at], hit_words[at + 1u], hit_words[at + 2u], hit, off, found);
+        nearer_ray(1u, hit_words_2[at], hit_words_2[at + 1u], hit_words_2[at + 2u], hit, off, found);
+        nearer_ray(2u, hit_words_3[at], hit_words_3[at + 1u], hit_words_3[at + 2u], hit, off, found);
+    }
+    return found;
+}
+
+// How far the thing at h (from the eye) that pixel p's reflection ray hit after `hit` metres moved by itself, from its place now
+// to the last frame's, as the trace worked it out at the very point: from the velocities of the hit triangle's corners (a plant in
+// the wind, a person), else of its part. The title's word has its place now less the one before, in world axes: a sign and eight
+// bits an axis (from bit 0, 9 and 18) and a power of two for all (from bit 27, 24 less). 0 where the trace was given no picture,
+// the thing is at rest, or the move is beyond 4 m (one that was not there before has its whole place for it).
+// At rest the two places can differ by their last bit (seen on a still wheel): motion_floor.
+float3 traced_motion(int2 p, float3 h, float hit, bool layer)
+{
+    uint2 t;
+    uint of = ray_hit(p, hit, layer, t).y;
+    uint word = 0u;
+    [branch] if (of == 0u)
+        word = hit_motion[t];
+    else if (of == 1u)
+        word = hit_motion_2[t];
+    else if (of == 2u)
+        word = hit_motion_3[t];
+    uint3 axes = uint3(word, word >> 9u, word >> 18u);
+    float3 v = float3(axes & 0x1feu) * exp2(float(word >> 27u) - 24.0);
+    v = float3((axes.x & 1u) != 0u ? -v.x : v.x, (axes.y & 1u) != 0u ? -v.y : v.y, (axes.z & 1u) != 0u ? -v.z : v.z);
+    float reach = length(v);
+    return reach > max(motion_floor, 2e-5 * (1.0 + length(h))) && reach <= 4.0 ? -v : float3(0.0, 0.0, 0.0);
+}
+
+// What the thing at h (from the eye) that pixel p's reflection ray hit after
+// `hit` metres moved by itself, from its place now to the last frame's: the
+// motion of the ray-tracing instance the hit words name at p's texel, between
+// its transform now and the last frame's (crate::rr_objects; Fidelity's
+// instance_motion). 0 where the words are not bound, no ray is (ray_hit), or
 // the move is none or beyond 4 m.
-float3 instance_motion(int2 p, float3 h)
+float3 instance_motion(int2 p, float3 h, float hit, bool layer)
 {
     float3 moved = float3(0.0, 0.0, 0.0);
     [branch] if (words_pitch != 0u)
     {
-        // (A texel past the words' rows reads 0: no hit.)
-        uint2 t = (uint2)p >> words_shift;
-        uint at = 3u * (t.y * words_pitch + min(t.x, words_pitch - 1u));
-        uint record = hit_words[at + 1u];
-        uint instance = record >> 17u;
-        uint marks = hit_words[at + 2u];
-        [branch] if (regular_hit(record, marks) && instance < instance_pairs[0])
+        uint2 t;
+        uint instance = ray_hit(p, hit, layer, t).x;
+        [branch] if (instance < instance_pairs[0])
         {
             uint i = 4u + 24u * instance;
             float4 n0 = pair_row(i);
@@ -977,12 +1064,14 @@ bool residual(float2 at, float3 o, float3 n, Shape s, float3 target, out float3 
 // as far as it is rough (Frostbite's specular dominant direction factor). On a plane its mirror image is
 // projected; on a curved surface (shape_at: car bodies) Gauss-Newton steps find the point of the last
 // frame's screen whose ray reflected into it. Both the surface and the thing may have moved by themselves:
+// the thing by the trace's word (traced_motion), else
 // by the title's vectors where they are in view, else by the ray-tracing instance `own_hit` names (the
-// distance of this pixel's own ray of this frame, 0 for none; not under a layer, whose rays are others).
+// distance of this pixel's own ray of this frame, 0 for none).
 // The title's vector where that is not known (no surface, behind the last eye). The title's vector at a
 // `pane` is of the room behind it, on another depth: the pane's own point is taken instead, as if it kept
 // its place (none behind the last eye). Without CURVED: a flat mirror, and instances' motion only.
-float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, bool pane, float roughness, float hit, float own_hit)
+// `traced`: the trace's word may say how the thing moved.
+float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, bool pane, float roughness, float hit, float own_hit, bool traced)
 {
     float2 centre = (float2)p + 0.5;
     float2 mv;
@@ -1023,10 +1112,16 @@ float2 specular_motion(int2 p, float z, float3 ray, float3 n, bool layer, bool p
         {
             float3 h = c.position + reflect(dir, n) * own_hit;
             bool seen = false;
-            [branch] if (curved)
+            // (The trace's own word first, where there is one: of the point it hit, however little it moved.)
+            [branch] if (traced && (flags & (layer ? LAYER_MOTION : OPAQUE_MOTION)) != 0u)
+            {
+                thing = traced_motion(p, h, own_hit, layer);
+                seen = any(thing != 0.0);
+            }
+            [branch] if (!seen && curved && (!layer || (flags & LAYER_SEEN) != 0u))
                 thing = own_motion(h, seen);
-            [branch] if (!seen && !layer)
-                thing = instance_motion(p, h);
+            [branch] if (!seen && (!layer || (flags & LAYER_OBJECTS) != 0u))
+                thing = instance_motion(p, h, own_hit, layer);
         }
         float3 relative = thing - surface;
         float3 was = c.position + surface;
@@ -1177,6 +1272,8 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     Layer layer = no_layer(0.0);
     [branch] if (has_depth && (layers & (LAYER_WATER | LAYER_GLASS)) != 0u)
         layer = layer_at(int2(id.xy), rz_of(raw_depth));
+    // The motion blur's: the title's as they are, but in glass (below).
+    blur_mv_out[id.xy] = vectors_in.Load(int3(id.xy, 0)).xy;
     // For the next frame's motion: the opaque surface's, a layer or not.
     distance_out[id.xy] = has_depth ? linear_depth(raw_depth) : 0.0;
     if (clear && !layer.on)
@@ -1319,8 +1416,20 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     [branch] if (smv)
     {
         bool pane = layer.glass && layer.rz != rz_of(raw_depth);
-        specular_mv_out[id.xy] = specular_motion(int2(id.xy), zc, view_ray, own_normal, layer.on, pane, own_rough,
-                                                  mirror_hit > 0.0 ? mirror_hit : FAR, own_hit);
+        // (One call in a loop: the function written out twice would double the time its compiling takes.)
+        uint calls = layer.glass && (flags & LAYER_MOTION) != 0u ? 2u : 1u;
+        float2 mirrored = float2(0.0, 0.0);
+        [loop] for (uint call = 0u; call < calls; ++call)
+        {
+            mirrored = specular_motion(int2(id.xy), zc, view_ray, own_normal, layer.on, pane, own_rough,
+                                       mirror_hit > 0.0 ? mirror_hit : FAR, own_hit, call == 0u);
+            [branch] if (call == 0u)
+                specular_mv_out[id.xy] = mirrored;
+        }
+        // The blur without what the trace's word says: it runs over the finished picture, where a pane also shows
+        // the room behind it and what sticks on it, and would drag them along with a car that passes in it.
+        if (layer.glass)
+            blur_mv_out[id.xy] = mirrored;
     }
 }
 "#;
@@ -1408,6 +1517,8 @@ pub(crate) fn clear() {
         crate::host::retire(old);
     }
     forget_camera();
+    // (Lists that read ours hold it.)
+    *BLUR.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn make() -> Option<Pass> {
@@ -1463,6 +1574,8 @@ pub(crate) struct Outputs {
     /// units; `GBuffer.SpecularMvec`), written only where
     /// [`Recorded::specular_mv`] says so.
     pub specular_mv: ID3D12Resource,
+    /// The title's motion vectors for its motion blur (RG16F), in glass those of what it mirrors ([`blur_motion`]).
+    blur_mv: ID3D12Resource,
     /// The surfaces' distance along the view (R32F), this frame's and the
     /// last one's by turns, and whose turn it is.
     distances: [ID3D12Resource; 2],
@@ -1496,6 +1609,53 @@ impl Turn {
 }
 
 static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
+
+/// The title's `CS_MotionBlurDownSampleWithVBD`, the first program of its motion blur, and where it reads the motion
+/// vectors: root table 1, dword 8 (t74).
+pub(crate) const BLUR_PROGRAM: &str = "51e19585b4753814";
+pub(crate) const BLUR_VECTORS: (usize, u32) = (1, 8);
+
+/// The motion vectors the pass read last, and ours made from them.
+struct Blur {
+    frame: u64,
+    title: ID3D12Resource,
+    ours: ID3D12Resource,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Blur {}
+
+static BLUR: Mutex<Option<Blur>> = Mutex::new(None);
+
+/// The vectors for the title's motion blur in place of `title`, which has at glass the pane's own (the title draws them
+/// in: `PS_AlphaVelocityDepthResolve`): what a pane mirrors was blurred as if painted on it, and what moves in it by
+/// itself not at all. Ours have the mirrored thing's there. Only for the picture the guide pass read, this frame or
+/// the last (the blur's list may be recorded before the pass's; it runs after). `blur_glass 0` in the live folder's
+/// `switch.txt` leaves the title's.
+pub(crate) fn blur_motion(title: &ID3D12Resource) -> Option<ID3D12Resource> {
+    if crate::live::switch("blur_glass") == Some(0) {
+        return None;
+    }
+    let blur = BLUR.lock().unwrap_or_else(|e| e.into_inner());
+    let blur = blur.as_ref().filter(|b| crate::frame::current().saturating_sub(b.frame) <= 1)?;
+    // The blur's program reads by shares of the whole picture: one of another size (the title's with room to spare around
+    // the render size) would be read in the wrong places.
+    // SAFETY: plain queries of live textures.
+    let [of_title, of_ours] = [title, &blur.ours].map(|t| unsafe { t.GetDesc() });
+    let (same, fits) = (blur.title == *title, of_title.Width == of_ours.Width && of_title.Height == of_ours.Height);
+    static SAID: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+    if !SAID[usize::from(same) * 2 + usize::from(fits)].swap(true, Ordering::Relaxed) {
+        tracing::info!(same, fits, "Ray Reconstruction: vectors of ours for the motion blur, where `same` and `fits` (said once each way)");
+    }
+    (same && fits).then(|| blur.ours.clone())
+}
+
+/// The blur's list was given ours (`crate::draw`): said once.
+pub(crate) fn blur_given() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("Ray Reconstruction: the motion blur reads our vectors (said once)");
+    }
+}
 struct Heaps(Vec<ID3D12DescriptorHeap>);
 // SAFETY: as above.
 unsafe impl Send for Heaps {}
@@ -1639,6 +1799,7 @@ pub(crate) fn record_with(
                     specular: output(device, size)?,
                     hit_distance: output_as(device, size, DXGI_FORMAT_R16_FLOAT)?,
                     specular_mv: output_as(device, size, DXGI_FORMAT_R16G16_FLOAT)?,
+                    blur_mv: output_as(device, size, DXGI_FORMAT_R16G16_FLOAT)?,
                     distances: [
                         output_as(device, size, DXGI_FORMAT_R32_FLOAT)?,
                         output_as(device, size, DXGI_FORMAT_R32_FLOAT)?,
@@ -1747,7 +1908,13 @@ pub(crate) fn record_with(
         | (u32::from(mirror) * HIT_MIRROR)
         | (u32::from(specular_mv) * SPECULAR_MV)
         | (u32::from(turn.follows && !extra.reset) * HISTORY)
-        | (u32::from(curved) * CURVED);
+        | (u32::from(curved) * CURVED)
+        | match crate::live::switch("smv_glass").unwrap_or(1) {
+            0 => 0,
+            1 => LAYER_SEEN,
+            _ => LAYER_SEEN | LAYER_OBJECTS,
+        }
+        | motion_flags(crate::rr_objects::motion_wanted());
     let mut words = [0u32; CONSTANTS];
     words[..7].copy_from_slice(&[
         size[0],
@@ -1758,6 +1925,7 @@ pub(crate) fn record_with(
         hit_size[0],
         hit_size[1],
     ]);
+    words[7] = motion_floor(&eye_of(&camera[0])).to_bits();
     words[8..20].copy_from_slice(&camera_constants(camera));
     if specular_mv && let (Some(rows), Some((_, _, scale))) = (previous_words, vectors) {
         words[20..34].copy_from_slice(&rows);
@@ -1788,6 +1956,7 @@ pub(crate) fn record_with(
         &outputs.hit_distance,
         &outputs.specular_mv,
         distance,
+        &outputs.blur_mv,
     ];
     let out_formats = [
         DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1796,9 +1965,10 @@ pub(crate) fn record_with(
         DXGI_FORMAT_R16_FLOAT,
         DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16G16_FLOAT,
     ];
     // Where each is in the table: the two buffers are u5 and u6.
-    let out_slots = [0, 1, 2, 3, 4, 7];
+    let out_slots = [0, 1, 2, 3, 4, 7, BLUR_SLOT as usize];
     let l = &list.list;
     // SAFETY: an open list; views of live textures (or null views, which
     // read zero) in a heap no frame in flight reads (taken in turn); the
@@ -1884,9 +2054,11 @@ pub(crate) fn record_with(
         // null view of one word where not read). The words' host copy is a
         // buffer the title's trace writes, in a state a UAV reads
         // (`crate::shadow`); the pairs rest as UAVs (`crate::rr_objects`).
-        let words_view = objects.as_ref().map(|b| (&b.words.0, b.words.1, b.words.2));
+        let words_view = |k: usize| objects.as_ref().and_then(|b| b.words.get(k)).map(|(b, first, count)| (b, *first, *count));
         let pairs_view = objects.as_ref().map(|b| (&b.pairs, 0u64, crate::rr_objects::PAIR_WORDS));
-        for (i, buffer) in [(SRVS as usize + 5, words_view), (SRVS as usize + 6, pairs_view)] {
+        // (u8 and u9: the frame's other traces' words.)
+        for (slot, buffer) in [(5, words_view(0)), (6, pairs_view), (8, words_view(1)), (9, words_view(2))] {
+            let i = SRVS as usize + slot;
             let (first, count) = buffer.map_or((0, 1), |(_, first, count)| (first, count));
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_UNKNOWN,
@@ -1903,6 +2075,18 @@ pub(crate) fn record_with(
             };
             device.CreateUnorderedAccessView(buffer.map(|(b, ..)| b), None::<&ID3D12Resource>, Some(&desc), at(i));
         }
+        // u10 to u12 how far what each trace hit moved, resting as UAVs (null where it was not asked).
+        for k in 0..crate::rr_objects::TRACES {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            let motion = objects.as_ref().and_then(|b| b.motions.get(k)?.as_ref());
+            device.CreateUnorderedAccessView(motion, None::<&ID3D12Resource>, Some(&desc), at(SRVS as usize + 10 + k));
+        }
+        let motions = objects.as_ref().map_or(&[][..], |b| &b.motions);
+        crate::rr_objects::settle(list, motions);
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, READ, uav)));
         l.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -1912,8 +2096,12 @@ pub(crate) fn record_with(
         l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, uav, READ)));
+        crate::rr_objects::settle(list, motions);
     }
     list.hold(Box::new(outputs.clone()));
+    *BLUR.lock().unwrap_or_else(|e| e.into_inner()) = vectors
+        .filter(|_| specular_mv)
+        .map(|(title, ..)| Blur { frame: crate::frame::current(), title: title.clone(), ours: outputs.blur_mv.clone() });
     if let Some(hit) = hit {
         list.keep(&hit.texture);
         list.hold(Box::new(hit.lease));
@@ -1946,6 +2134,15 @@ fn layer_words(water: Option<(bool, f32)>, glass: Option<bool>, seeded: bool) ->
     ];
     let bits = bits.iter().filter(|(on, _)| *on).fold(0, |all, (_, bit)| all | bit);
     [bits, water.map_or(0.0f32, |(_, bias)| bias).to_bits()]
+}
+
+/// The flags of `smv_sway`'s value ([`crate::rr_objects::motion_wanted`]).
+fn motion_flags(wanted: u32) -> u32 {
+    match wanted {
+        0 => 0,
+        1 => LAYER_MOTION,
+        _ => LAYER_MOTION | OPAQUE_MOTION,
+    }
 }
 
 /// A motion vector texture's format as the pass reads it.
@@ -2014,6 +2211,13 @@ fn eye_of(m: &[[f32; 4]; 4]) -> [f64; 3] {
     let t = [0, 1, 2].map(|j| f64::from(m[3][j]));
     let a = [axis(0), axis(1), axis(2)];
     [0, 1, 2].map(|k| -(t[0] * a[0][k] + t[1] * a[1][k] + t[2] * a[2][k]))
+}
+
+/// The least the trace's word must say for a thing to have moved ([`SOURCE`]'s `traced_motion`): two steps of a single-precision
+/// number at the world's places around `eye`, which the title subtracts from each other (a step is 0.12 mm at 1,500 m, 0.5 mm at 7,400 m).
+fn motion_floor(eye: &[f64; 3]) -> f32 {
+    let far = eye.iter().fold(1.0f64, |most, v| most.max(v.abs())).min(65536.0) as f32;
+    2.0 * (f32::from_bits(far.to_bits() + 1) - far)
 }
 
 /// Where the last frame's eye is from this one's, in world axes
@@ -2285,6 +2489,10 @@ mod tests {
             ("SPECULAR_MV", SPECULAR_MV),
             ("HISTORY", HISTORY),
             ("CURVED", CURVED),
+            ("LAYER_SEEN", LAYER_SEEN),
+            ("LAYER_OBJECTS", LAYER_OBJECTS),
+            ("LAYER_MOTION", LAYER_MOTION),
+            ("OPAQUE_MOTION", OPAQUE_MOTION),
             ("LAYER_WATER", LAYER_WATER),
             ("LAYER_WATER_RAYS", LAYER_WATER_RAYS),
             ("LAYER_GLASS", LAYER_GLASS),
@@ -2307,7 +2515,8 @@ mod tests {
         }
         let outputs = [
             "albedo_out", "normal_roughness_out", "specular_out", "hit_distance_out", "specular_mv_out", "hit_words",
-            "instance_pairs", "distance_out",
+            "instance_pairs", "distance_out", "hit_words_2", "hit_words_3", "hit_motion", "hit_motion_2", "hit_motion_3",
+            "blur_mv_out",
         ];
         assert_eq!(outputs.len(), (VIEWS - SRVS) as usize);
         for (n, output) in outputs.iter().enumerate() {
@@ -2419,6 +2628,23 @@ mod tests {
         /// Where the eye was in the last frame, from this frame's.
         eye: [f32; 3],
         flags: u32,
+        /// The glass layer: its two words, its rays' distances and words.
+        glass: Option<Glass>,
+        /// Three hit words a texel, for each trace, and the instances' pairs.
+        traces: Vec<Vec<u32>>,
+        /// The traces' own words of how far what they hit moved, in their order.
+        motions: Vec<Vec<u32>>,
+        pairs: Vec<u32>,
+        /// The least move that is one ([`motion_floor`]).
+        floor: f32,
+        /// Read the motion blur's vectors back, not the specular ones.
+        blur: bool,
+    }
+
+    struct Glass {
+        layer: Vec<[u32; 2]>,
+        hits: Vec<[f32; 4]>,
+        rays: Vec<u32>,
     }
 
     const NEAR: f32 = 0.1;
@@ -2526,7 +2752,9 @@ mod tests {
             let four = DXGI_FORMAT_R32G32B32A32_FLOAT;
             let flat = |v: &[[f32; 4]]| v.iter().flatten().copied().collect::<Vec<f32>>();
             let grey = vec![0.5f32; 4 * n];
-            let inputs: [(u32, DXGI_FORMAT, Vec<f32>); 7] = [
+            // (Words go up as the floats of the same bits, only copied.)
+            let bits = |v: &[u32]| v.iter().map(|w| f32::from_bits(*w)).collect::<Vec<f32>>();
+            let mut inputs: Vec<(u32, DXGI_FORMAT, Vec<f32>)> = vec![
                 (0, four, grey.clone()),
                 (1, four, flat(&scene.normals)),
                 (2, four, grey),
@@ -2535,6 +2763,11 @@ mod tests {
                 (5, four, flat(&scene.vectors)),
                 (14, DXGI_FORMAT_R32_FLOAT, scene.previous.clone()),
             ];
+            if let Some(g) = &scene.glass {
+                inputs.push((10, DXGI_FORMAT_R32G32_UINT, bits(&g.layer.concat())));
+                inputs.push((11, four, flat(&g.hits)));
+                inputs.push((12, DXGI_FORMAT_R32_UINT, bits(&g.rays)));
+            }
             for slot in 0..SRVS {
                 let (format, view) = match slot {
                     9 | 12 => (DXGI_FORMAT_R32_UINT, D3D12_SRV_DIMENSION_TEXTURE2D),
@@ -2571,11 +2804,19 @@ mod tests {
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             let mut motion = None;
             for slot in 0..VIEWS - SRVS {
-                let words = slot == 5 || slot == 6;
+                let words = [5, 6, 8, 9].contains(&slot);
+                let of: &[u32] = match slot {
+                    5 => scene.traces.first().map_or(&[], |t| t),
+                    8 => scene.traces.get(1).map_or(&[], |t| t),
+                    9 => scene.traces.get(2).map_or(&[], |t| t),
+                    6 => &scene.pairs,
+                    _ => &[],
+                };
                 let format = match slot {
                     3 | 7 => DXGI_FORMAT_R32_FLOAT,
-                    4 => DXGI_FORMAT_R32G32_FLOAT,
-                    5 | 6 => DXGI_FORMAT_UNKNOWN,
+                    4 | BLUR_SLOT => DXGI_FORMAT_R32G32_FLOAT,
+                    5 | 6 | 8 | 9 => DXGI_FORMAT_UNKNOWN,
+                    10.. => DXGI_FORMAT_R32_UINT,
                     _ => four,
                 };
                 let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -2583,15 +2824,53 @@ mod tests {
                     ViewDimension: if words { D3D12_UAV_DIMENSION_BUFFER } else { D3D12_UAV_DIMENSION_TEXTURE2D },
                     Anonymous: if words {
                         D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_UAV { NumElements: 1, StructureByteStride: 4, ..Default::default() },
+                            Buffer: D3D12_BUFFER_UAV { NumElements: of.len().max(1) as u32, StructureByteStride: 4, ..Default::default() },
                         }
                     } else {
                         D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() }
                     },
                 };
-                let made = (!words).then(|| texture(format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uav));
+                let made = if words {
+                    (!of.is_empty()).then(|| {
+                        let desc = |flags| D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: std::mem::size_of_val(of) as u64,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: one,
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        };
+                        let up = make(D3D12_HEAP_TYPE_UPLOAD, &desc(D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut data = std::ptr::null_mut();
+                        up.Map(0, None, Some(&mut data)).unwrap();
+                        std::ptr::copy_nonoverlapping(of.as_ptr(), data.cast::<u32>(), of.len());
+                        let made =
+                            make(D3D12_HEAP_TYPE_DEFAULT, &desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON);
+                        list.CopyResource(&made, &up);
+                        list.ResourceBarrier(&[crate::host::transition(&made, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
+                        kept.push(up);
+                        made
+                    })
+                } else if slot >= 10 && slot != BLUR_SLOT {
+                    scene.motions.get(slot as usize - 10).map(|texels| {
+                        let t = texture(format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                        let (up, data) = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        for (y, row) in texels.chunks(SIDE as usize).enumerate() {
+                            std::ptr::copy_nonoverlapping(row.as_ptr().cast(), data.add(y * ROW as usize), 4 * row.len());
+                        }
+                        list.CopyTextureRegion(&whole(&t), 0, 0, 0, &rows(&up, format), None);
+                        list.ResourceBarrier(&[crate::host::transition(&t, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
+                        kept.push(up);
+                        t
+                    })
+                } else {
+                    Some(texture(format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uav))
+                };
                 device.CreateUnorderedAccessView(made.as_ref(), None::<&ID3D12Resource>, Some(&desc), at(SRVS + slot));
-                if slot == 4 {
+                if slot == if scene.blur { BLUR_SLOT } else { 4 } {
                     motion = made.clone();
                 }
                 kept.extend(made);
@@ -2611,9 +2890,12 @@ mod tests {
             let mut words = [0u32; CONSTANTS];
             let flags = HIT | DEPTH_INVERTED | DEPTH | SPECULAR_MV | scene.flags;
             words[..7].copy_from_slice(&[SIDE, SIDE, flags, NEAR.to_bits(), FAR_PLANE.to_bits(), SIDE, SIDE]);
+            words[7] = scene.floor.to_bits();
             words[8..20].copy_from_slice(&camera_constants(&now));
             words[20..34].copy_from_slice(&previous_constants(&now, &looks(scene.eye)).unwrap());
             words[34..36].copy_from_slice(&[1.0f32.to_bits(); 2]);
+            words[36..38].copy_from_slice(&layer_words(None, scene.glass.as_ref().map(|_| true), false));
+            words[38] = if scene.traces.is_empty() { 0 } else { SIDE };
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -2686,6 +2968,12 @@ mod tests {
             previous: vec![(before - eye[2]) as f32; n],
             eye: eye.map(|v| v as f32),
             flags,
+            glass: None,
+            traces: Vec::new(),
+            motions: Vec::new(),
+            pairs: Vec::new(),
+            floor: 0.0,
+            blur: false,
         };
         let mut want = Vec::new();
         for i in 0..n {
@@ -2750,6 +3038,12 @@ mod tests {
             previous: vec![0.0; n],
             eye: eye.map(|v| v as f32),
             flags: HISTORY | CURVED,
+            glass: None,
+            traces: Vec::new(),
+            motions: Vec::new(),
+            pairs: Vec::new(),
+            floor: 0.0,
+            blur: false,
         };
         let mut want = vec![None; n];
         for i in 0..n {
@@ -2806,6 +3100,12 @@ mod tests {
             previous: vec![5.0; n],
             eye: [0.0; 3],
             flags: HISTORY | CURVED,
+            glass: None,
+            traces: Vec::new(),
+            motions: Vec::new(),
+            pairs: Vec::new(),
+            floor: 0.0,
+            blur: false,
         };
         let mut want = vec![None; n];
         for i in 0..n {
@@ -2827,5 +3127,267 @@ mod tests {
         assert!(off < 0.05, "{off} pixels off");
         scene.flags = 0;
         assert!(farthest(&run_pass(&scene), &want) > 0.5, "this scene is a test of it");
+    }
+
+    /// A pane 5 m ahead of a room's wall at 9 m; a thing behind the eye, 4 m from the pane, went 0.5 m across since the last
+    /// frame. The glass's rays hit it (instance 1); the opaque trace's words at the same pixels name another, as far off that
+    /// its rays are not the glass's (instance 0, which moved the other way).
+    #[cfg(windows)]
+    #[test]
+    fn a_thing_off_the_screen_moves_its_reflection_in_glass() {
+        let n = (SIDE * SIDE) as usize;
+        let normal = [0.0, 0.0, -1.0];
+        let t = packed(normal).map(|v| (v * 255.0).round() as u32);
+        // (`oct24`: smoothness, then the 24 bits' bytes; the glass has them in the low three.)
+        let bits = t[1] | t[2] << 8 | t[3] << 16;
+        let rays: Vec<f64> = (0..n).map(|i| 4.0 * dot(ray(centre(i)), ray(centre(i))).sqrt()).collect();
+        let half = |v: f64| {
+            let bits = (v as f32).to_bits();
+            ((bits >> 13) - (112 << 10)) & 0x7fff
+        };
+        let trace = |instance: u32, of: &dyn Fn(usize) -> f64| -> Vec<u32> {
+            (0..n).flat_map(|i| [half(of(i)), instance << 17 | 5, 0x8000_0000]).collect()
+        };
+        let still = [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let pair = |was: f32| {
+            let mut before = still;
+            before[0][3] = was;
+            still.concat().into_iter().chain(before.concat()).map(f32::to_bits).collect::<Vec<u32>>()
+        };
+        let mut scene = Scene {
+            depth: vec![stored_depth(9.0); n],
+            normals: vec![packed(normal); n],
+            hits: vec![[-3.0, 0.0, 0.0, 0.0]; n],
+            vectors: vec![[0.0; 4]; n],
+            previous: vec![9.0; n],
+            eye: [0.0; 3],
+            flags: HISTORY | CURVED | LAYER_SEEN | LAYER_OBJECTS,
+            glass: Some(Glass {
+                layer: vec![[bits, stored_depth(5.0).to_bits()]; n],
+                hits: rays.iter().map(|d| [*d as f32, 0.0, 0.0, 0.0]).collect(),
+                rays: vec![0x8000_0000; n],
+            }),
+            traces: vec![trace(0, &|_| 3.0), trace(1, &|i| rays[i])],
+            motions: Vec::new(),
+            pairs: [vec![2, 0, 0, 0], pair(0.5), pair(-0.5)].concat(),
+            floor: 0.0,
+            blur: false,
+        };
+        let mut want = vec![None; n];
+        for i in 0..n {
+            let c = centre(i);
+            let place = ray(c).map(|v| 5.0 * v);
+            let image = plus(plus(place, unit(ray(c)), rays[i]), [-0.5, 0.0, 0.0], 1.0);
+            let to = pixel(image);
+            want[i] = Some([to[0] - c[0], to[1] - c[1]]);
+        }
+        let off = farthest(&run_pass(&scene), &want);
+        eprintln!("glass: {off:.4} pixels off at most");
+        assert!(off < 0.05, "{off} pixels off");
+        // The motion blur gets the same in glass, and the title's own where there is none.
+        scene.blur = true;
+        assert!(farthest(&run_pass(&scene), &want) < 0.05, "the blur's in glass");
+        let glass = scene.glass.take();
+        scene.vectors = vec![[3.0, -2.0, 0.0, 0.0]; n];
+        assert!(run_pass(&scene).iter().all(|m| *m == [3.0, -2.0]), "the blur's without glass");
+        scene.vectors = vec![[0.0; 4]; n];
+        scene.glass = glass;
+        scene.blur = false;
+        // With the glass's part switched off: at rest.
+        scene.flags &= !LAYER_OBJECTS;
+        assert!(run_pass(&scene).iter().all(|m| m[0].abs() < 0.01 && m[1].abs() < 0.01), "switched off");
+        scene.flags |= LAYER_OBJECTS;
+        // Whichever was recorded last.
+        scene.traces.reverse();
+        assert!(farthest(&run_pass(&scene), &want) < 0.05);
+        // Without the glass's own trace: at rest, not the other thing's motion.
+        scene.traces.truncate(2);
+        scene.traces.remove(0);
+        let rest = run_pass(&scene);
+        assert!(rest.iter().all(|m| m[0].abs() < 0.01 && m[1].abs() < 0.01), "at rest");
+        // Nor where the other trace's ray is nearly as long (2%): the glass's own distance is its word's.
+        scene.traces = vec![trace(0, &|i| 1.02 * rays[i])];
+        let rest = run_pass(&scene);
+        assert!(rest.iter().all(|m| m[0].abs() < 0.01 && m[1].abs() < 0.01), "at rest beside a ray nearly as long");
+    }
+
+    /// `v` (metres a frame, place now less place before) as the title packs it.
+    fn velocity_word(v: [f32; 3]) -> u32 {
+        let most = v.iter().fold(0.0f32, |m, a| m.max(a.abs()));
+        if most == 0.0 {
+            return 0;
+        }
+        // (The smallest power of two that leaves eight bits, the lowest of the nine being the sign's.)
+        let power = (0..32).find(|e| most * (24.0 - *e as f32).exp2() < 511.0).unwrap();
+        let axis = |a: f32| ((a.abs() * (24.0 - power as f32).exp2()) as u32 & 0x1fe) | u32::from(a < 0.0);
+        axis(v[0]) | axis(v[1]) << 9 | axis(v[2]) << 18 | power << 27
+    }
+
+    /// As above, but what the glass's rays hit has an instance at rest: only its corners moved (a leaf in the wind), and the
+    /// trace's word at each texel says how far.
+    #[cfg(windows)]
+    #[test]
+    fn a_swaying_thing_moves_its_reflection_in_glass() {
+        let n = (SIDE * SIDE) as usize;
+        let normal = [0.0, 0.0, -1.0];
+        let t = packed(normal).map(|v| (v * 255.0).round() as u32);
+        let bits = t[1] | t[2] << 8 | t[3] << 16;
+        let rays: Vec<f64> = (0..n).map(|i| 4.0 * dot(ray(centre(i)), ray(centre(i))).sqrt()).collect();
+        let half = |v: f64| (((v as f32).to_bits() >> 13) - (112 << 10)) & 0x7fff;
+        let trace = |instance: u32, of: &dyn Fn(usize) -> f64| -> Vec<u32> {
+            (0..n).flat_map(|i| [half(of(i)), instance << 17 | 5, 0x8000_0000]).collect()
+        };
+        let still = [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let rest: Vec<u32> = still.concat().into_iter().chain(still.concat()).map(f32::to_bits).collect();
+        // Another way at every other texel, as leaves go.
+        let sways = |i: usize, by: f32| if i % 2 == 0 { [by, 0.5 * by, 0.0] } else { [-by, 0.0, 0.25 * by] };
+        let words = |by: f32| (0..n).map(|i| velocity_word(sways(i, by))).collect::<Vec<u32>>();
+        let want = |by: f32| -> Vec<Option<[f64; 2]>> {
+            let of = |i: usize| {
+                let c = centre(i);
+                let v = sways(i, by).map(f64::from);
+                // Back to where it was; its mirror image goes the other way in depth.
+                let image = plus(plus(ray(c).map(|v| 5.0 * v), unit(ray(c)), rays[i]), [-v[0], -v[1], v[2]], 1.0);
+                let to = pixel(image);
+                Some([to[0] - c[0], to[1] - c[1]])
+            };
+            (0..n).map(of).collect()
+        };
+        let mut scene = Scene {
+            depth: vec![stored_depth(9.0); n],
+            normals: vec![packed(normal); n],
+            hits: vec![[-3.0, 0.0, 0.0, 0.0]; n],
+            vectors: vec![[0.0; 4]; n],
+            previous: vec![9.0; n],
+            eye: [0.0; 3],
+            flags: HISTORY | CURVED | LAYER_SEEN | LAYER_MOTION,
+            glass: Some(Glass {
+                layer: vec![[bits, stored_depth(5.0).to_bits()]; n],
+                hits: rays.iter().map(|d| [*d as f32, 0.0, 0.0, 0.0]).collect(),
+                rays: vec![0x8000_0000; n],
+            }),
+            traces: vec![trace(0, &|_| 3.0), trace(1, &|i| rays[i])],
+            // (The opaque trace's own words are of another thing.)
+            motions: vec![vec![velocity_word([1.0, 1.0, 1.0]); n], words(0.4)],
+            pairs: [vec![2, 0, 0, 0], rest.clone(), rest].concat(),
+            floor: 0.0,
+            blur: false,
+        };
+        let still = |scene: &Scene| run_pass(scene).iter().all(|m| m[0].abs() < 0.01 && m[1].abs() < 0.01);
+        let off = farthest(&run_pass(&scene), &want(0.4));
+        eprintln!("sway in glass: {off:.4} pixels off at most");
+        assert!(off < 0.05, "{off} pixels off");
+        // Whichever was recorded last.
+        scene.traces.reverse();
+        scene.motions.reverse();
+        assert!(farthest(&run_pass(&scene), &want(0.4)) < 0.05, "the other order");
+        // Less than a pixel a frame, as leaves mostly go: followed all the same.
+        scene.motions[0] = words(0.05);
+        let small = run_pass(&scene);
+        assert!(farthest(&small, &want(0.05)) < 0.01, "a small move");
+        assert!(small.iter().any(|m| m[0].abs() > 0.05), "a small move is one");
+        // The motion blur's vectors leave it out.
+        scene.motions[0] = words(0.4);
+        scene.blur = true;
+        assert!(still(&scene), "the blur");
+        scene.blur = false;
+        assert!(farthest(&run_pass(&scene), &want(0.4)) < 0.05, "Ray Reconstruction's beside it");
+        scene.motions[0] = words(0.05);
+        // Below what the places' last bit makes: at rest.
+        scene.floor = 0.1;
+        assert!(still(&scene), "the last bit");
+        scene.floor = 0.0;
+        // Switched off, at rest, not there before (its whole place for a move), and with no picture given: at rest.
+        scene.flags &= !LAYER_MOTION;
+        assert!(still(&scene), "switched off");
+        scene.flags |= LAYER_MOTION;
+        scene.motions[0] = vec![0; n];
+        assert!(still(&scene), "at rest");
+        scene.motions[0] = vec![velocity_word([-384.0, 1560.0, 24.0]); n];
+        assert!(still(&scene), "not there before");
+        scene.motions.clear();
+        assert!(still(&scene), "no picture");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_blur_is_what_it_was_without_the_traces_words() {
+        let n = (SIDE * SIDE) as usize;
+        let normal = [0.0, 0.0, -1.0];
+        let t = packed(normal).map(|v| (v * 255.0).round() as u32);
+        let bits = t[1] | t[2] << 8 | t[3] << 16;
+        let rays: Vec<f64> = (0..n).map(|i| 4.0 * dot(ray(centre(i)), ray(centre(i))).sqrt()).collect();
+        let half = |v: f64| (((v as f32).to_bits() >> 13) - (112 << 10)) & 0x7fff;
+        let row = |x: f32| vec![vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], vec![1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]]
+            .concat().into_iter().map(f32::to_bits).collect::<Vec<u32>>();
+        for layers in [LAYER_SEEN, LAYER_SEEN | LAYER_OBJECTS] {
+            let mut scene = Scene {
+                depth: vec![stored_depth(9.0); n],
+                normals: vec![packed(normal); n],
+                hits: vec![[-3.0, 0.0, 0.0, 0.0]; n],
+                vectors: (0..n).map(|i| [(i % 7) as f32 - 3.0, (i % 5) as f32, 0.0, 0.0]).collect(),
+                previous: vec![9.0; n],
+                eye: [0.12, -0.03, 0.2],
+                flags: HISTORY | CURVED | layers,
+                // glass on the left half only
+                glass: Some(Glass {
+                    layer: (0..n).map(|i| if i % 32 < 16 { [bits, stored_depth(5.0).to_bits()] } else { [0, 0] }).collect(),
+                    hits: rays.iter().map(|d| [*d as f32, 0.0, 0.0, 0.0]).collect(),
+                    rays: vec![0x8000_0000; n],
+                }),
+                traces: vec![(0..n).flat_map(|i| [half(rays[i]), 1 << 17 | 5, 0x8000_0000]).collect()],
+                motions: vec![(0..n).map(|i| velocity_word([0.3, (i % 9) as f32 * 0.1, -0.2])).collect()],
+                pairs: [vec![2, 0, 0, 0], row(0.25), row(-0.5)].concat(),
+                floor: 0.0,
+                blur: true,
+            };
+            let mut both = |blur: bool| {
+                scene.blur = blur;
+                scene.flags &= !LAYER_MOTION;
+                let off = run_pass(&scene);
+                scene.flags |= LAYER_MOTION;
+                (off, run_pass(&scene))
+            };
+            let same = |(a, b): &(Vec<[f32; 2]>, Vec<[f32; 2]>)| a.iter().zip(b).filter(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)).count();
+            let (blur, rr) = (both(true), both(false));
+            eprintln!("layers {layers:x}: blur the same at {} of {n}, Ray Reconstruction's at {}", same(&blur), same(&rr));
+            let apart = |(a, b): &(Vec<[f32; 2]>, Vec<[f32; 2]>)| a.iter().zip(b).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs())).fold(0.0f32, f32::max);
+            for i in [5usize, 6, 200, 500] { eprintln!("  {i}: blur off {:?} on {:?}, RR off {:?} on {:?}", blur.0[i], blur.1[i], rr.0[i], rr.1[i]); }
+            eprintln!("  farthest apart: blur {} RR {}", apart(&blur), apart(&rr));
+            assert!(apart(&blur) < 0.01, "apart");
+            assert!(same(&rr) < n * 3 / 4 && same(&rr) >= n / 2 - 64);
+            assert!(blur.0.iter().any(|m| m[0].abs() > 0.5));
+        }
+    }
+
+    #[test]
+    fn the_least_motion_grows_with_the_place() {
+        let floor = |v: f64| motion_floor(&[3.0, -v, 70.0]);
+        assert_eq!(floor(1511.0), 2.0f32.powi(-12));
+        assert_eq!(floor(7373.0), 2.0f32.powi(-10));
+        assert!(floor(0.0) > 0.0 && motion_floor(&[f64::INFINITY; 3]).is_finite() && motion_floor(&[f64::NAN; 3]).is_finite());
+    }
+
+    /// The same for an opaque mirror: only with its own flag.
+    #[cfg(windows)]
+    #[test]
+    fn a_swaying_thing_moves_its_reflection_in_an_opaque_mirror() {
+        let n = (SIDE * SIDE) as usize;
+        let (mut scene, _) = wall([0.0; 3], 5.0, HISTORY | CURVED | LAYER_MOTION);
+        let length = (((4.0f32).to_bits() >> 13) - (112 << 10)) & 0x7fff;
+        scene.traces = vec![(0..n).flat_map(|_| [length, 5, 0x8000_0000]).collect()];
+        scene.motions = vec![vec![velocity_word([0.25, 0.0, 0.0]); n]];
+        scene.pairs = vec![0; 4];
+        assert!(run_pass(&scene).iter().all(|m| m[0].abs() < 0.01 && m[1].abs() < 0.01), "the layers' flag only");
+        scene.flags |= OPAQUE_MOTION;
+        let want: Vec<_> = (0..n)
+            .map(|i| {
+                let c = centre(i);
+                let to = pixel(plus(plus(ray(c).map(|v| 5.0 * v), unit(ray(c)), 4.0), [-0.25, 0.0, 0.0], 1.0));
+                Some([to[0] - c[0], to[1] - c[1]])
+            })
+            .collect();
+        let off = farthest(&run_pass(&scene), &want);
+        assert!(off < 0.05, "{off} pixels off");
     }
 }

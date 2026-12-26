@@ -145,6 +145,23 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.raytracing", &["bvh_quality", "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"]),
+            (
+                "look.section.reflections",
+                &[
+                    "reflection_leaves",
+                    "reflection_textures",
+                    "reflection_normals",
+                    "reflection_mirrors",
+                    "reflection_people",
+                    "reflection_vehicles",
+                    "reflection_objects",
+                    "reflection_trees",
+                    "reflection_plants",
+                    "reflection_grass",
+                    "reflection_buildings",
+                    "reflection_range",
+                ],
+            ),
             ("look.section.textures", &["texture_quality", "texture_streaming_quality", "tessellation", "pom_quality", "decal_quality"]),
             ("look.section.water", &["water_quality", "water_lighting_quality", "water_simulation_quality", "water_surface_wave_sim_quality", "water_tessellation_quality"]),
             ("look.section.effects", &["motion_blur", "motion_blur_limit", "motion_blur_scale", "+depth_of_field"]),
@@ -449,7 +466,12 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if menu::opt_lock(s, o).is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if menu::opt_lock(s, o).is_none() => {
+            // (local) What a variable gave it runs until it is changed here.
+            let opt = &s.opts[o];
+            let at = opt.env.as_ref().map_or(opt.wanted, |env| super::choice_pick(opt.def, env.1));
+            Some((opt.def.choices.len() + 1, menu::index(at)))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::OverlayStyle => Some((2, usize::from(super::overlay_style_classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),

@@ -119,10 +119,17 @@ fn model(s: &State) -> ui::Model {
         }
         model.tabs.push(made);
     }
-    if let Some((k, at, _)) = place_of(s, help) {
+    if let Some((k, at, item)) = place_of(s, help) {
         let mut text = view_at(s, Some((k, at))).help_text;
         if let Some(detail) = default_is {
             text.push_str(&format!("\n\ndefault: {detail}"));
+        }
+        if let Item::Opt(o) = item {
+            let now = crate::settings::ours_status(s.opts[o].def.target);
+            if !now.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&now);
+            }
         }
         model.help = Some((help, text));
     }

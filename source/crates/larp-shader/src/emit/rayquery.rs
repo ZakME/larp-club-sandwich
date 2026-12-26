@@ -104,6 +104,110 @@ pub(super) struct OpenQuery {
 }
 
 impl<'a> Lower<'a> {
+    /// What of a lamp's light comes to a hit of the light around's rays, for a lamp with no shadow map ([`crate::cell_lamps`]): one ray, 1 or 0.
+    pub(super) fn cell_lamp(&mut self, inst: &Inst, b: usize, i: usize, lamp: crate::cell_lamps::CellLamp) -> Result<(), Why> {
+        const FLAGS: u32 = 1 | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;                 // FORCE_OPAQUE: every triangle whole
+        const MASK: u32 = 0x40;
+        const HOUSING: f32 = 0.35;
+        const OWN: f32 = 2.0;
+        let mut floats = Vec::with_capacity(14);
+        for reg in lamp.registers() {
+            let v = self.i32_of(inst.read(reg).ok_or("an unread register of a lamp's ray")?)?;
+            floats.push(self.as_float(v));
+        }
+        let of = |k: usize| [floats[k], floats[k + 1], floats[k + 2]];
+        let (point, normal, way, ray, t, strength) = (of(0), of(3), of(6), of(9), floats[12], floats[13]);
+        let guard = self.guard(b, i)?;
+        let (i32t, f32t, entry) = (self.s.t.i32, self.s.t.f32, self.s.entry);
+        let c = self.cur;
+        let [none, one, out_least, out_part, back_least, back_part, housing, far] =
+            [0.0, 1.0, 0.01, 0.001, 0.02, 0.002, HOUSING, 10000.0].map(|f: f32| self.s.m.f32(f.to_bits()));
+        let first = back_least;                                                     // (0.02 m, where the ray begins to count)
+        // Where it starts, and where the lamp is from there.
+        let m = &mut self.s.m;
+        let out = m.bin(c, Bin::Mul, t, out_part);
+        let out = m.bin(c, Bin::Add, out, out_least);
+        let back = m.bin(c, Bin::Mul, t, back_part);
+        let back = m.bin(c, Bin::Add, back, back_least);
+        // (from behind: all of it the other way, to the lamp's side of the sheet)
+        let mut side = none;
+        for k in 0..3 {
+            let own = m.bin(c, Bin::Mul, normal[k], way[k]);
+            side = m.bin(c, Bin::Add, side, own);
+        }
+        let behind = m.cmp(c, pred::OLT, side, none);
+        let turn = m.f32((-1.0_f32).to_bits());
+        let turn = m.select(c, behind, turn, one);
+        let out = m.bin(c, Bin::Mul, out, turn);
+        let back = m.bin(c, Bin::Mul, back, turn);
+        let (mut from, mut to, mut square) = ([none; 3], [none; 3], none);
+        for k in 0..3 {
+            let up = m.bin(c, Bin::Mul, normal[k], out);
+            let away = m.bin(c, Bin::Mul, ray[k], back);
+            let step = m.bin(c, Bin::Sub, up, away);
+            from[k] = m.bin(c, Bin::Add, point[k], step);
+            to[k] = m.bin(c, Bin::Sub, way[k], step);
+            let own = m.bin(c, Bin::Mul, to[k], to[k]);
+            square = m.bin(c, Bin::Add, square, own);
+        }
+        let off = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 24, &[square]);   // (the root)
+        let m = &mut self.s.m;
+        let end = m.bin(c, Bin::Sub, off, housing);
+        let dir = to.map(|x| m.bin(c, Bin::SDiv, x, off));
+        // (no ray where a number is none)
+        let casts = m.cmp(c, pred::OGT, strength, none);
+        let long = m.cmp(c, pred::OGT, end, first);
+        let short = m.cmp(c, pred::OLT, end, far);
+        let run = m.bin(c, Bin::And, casts, long);
+        let run = m.bin(c, Bin::And, run, short);
+        let run = match guard {
+            Some(g) => m.bin(c, Bin::And, g, run),
+            None => run,
+        };
+        let (valid, _) = emit_ray_valid(&mut self.s, c, first, false, end, from, dir);
+        let run = self.s.m.bin(c, Bin::And, run, valid);
+        let handle = self.s.rtas_handle(SLOT_RTAS);
+        let flags = self.s.m.i32(FLAGS);
+        let rq = self.s.op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        let mask = self.s.m.i32(MASK);
+        emit_trace_ray_inline(&mut self.s, d, rq, handle, flags, mask, from, first, dir, end);
+        // (nothing comes back to be looked at: every triangle is whole, and boxes are skipped)
+        self.s.op(d, "rayQuery_Proceed.i1", Attr::NoUnwind, self.s.t.i1, 180, &[rq]);
+        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 184, &[rq]);
+        let triangle = self.s.m.i32(1);
+        let met = self.s.m.cmp(d, pred::EQ, status, triangle);
+        let inner = self.begin_guarded(Some(met));
+        let e = self.cur;
+        // What it met first may be the lamp's own post or housing: that stands by the lamp, and is met by it.
+        // The place of a post is its foot, on the ground: below the lamp only the way sideways counts ([`above`]).
+        let mut square = none;
+        for k in 0..3 {
+            let (row, column) = (self.s.m.i32(k as u32), self.s.m.i8(3));
+            let stands = self.s.op(e, "rayQuery_StateMatrix.f32", Attr::NoUnwind, f32t, 188, &[rq, row, column]);
+            let m = &mut self.s.m;
+            let place = m.bin(e, Bin::Add, from[k], to[k]);
+            let step = m.bin(e, Bin::Sub, stands, place);
+            let step = if k == 2 { above(m, e, step) } else { step };
+            let own = m.bin(e, Bin::Mul, step, step);
+            square = m.bin(e, Bin::Add, square, own);
+        }
+        let hit = self.s.op(e, "rayQuery_StateScalar.f32", Attr::NoUnwind, f32t, 200, &[rq]);
+        let m = &mut self.s.m;
+        let (own, all) = (m.f32(OWN.to_bits()), m.f32((OWN * OWN).to_bits()));
+        let left = m.bin(e, Bin::Sub, off, hit);
+        let by_it = m.cmp(e, pred::OLT, left, own);
+        let near = m.cmp(e, pred::OLT, square, all);
+        let its = m.bin(e, Bin::And, by_it, near);
+        let through = m.select(e, its, one, none);
+        let through = self.end_guarded(inner, &[(through, one)])[0];
+        let through = self.end_guarded(gate, &[(through, one)])[0];
+        let through = self.as_int(through);
+        self.write_placed(inst, lamp.out(), through, guard);
+        Ok(())
+    }
+
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
@@ -1059,6 +1163,13 @@ fn abort_query(s: &mut crate::emit::shader::Shader, block: usize, rq: V) {
     s.op(block, "rayQuery_Abort", Attr::NoUnwind, s.t.void, 181, &[rq]);
 }
 
+/// How far a thing's place is above the lamp; 0 where it is below.
+fn above(m: &mut crate::emit::bitcode::Module, block: usize, step: V) -> V {
+    let none = m.f32(0);
+    let higher = m.cmp(block, pred::OGT, step, none);
+    m.select(block, higher, step, none)
+}
+
 /// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,
 /// origin, clamped_tmin, direction, tmax)`.
 #[allow(clippy::too_many_arguments)]
@@ -1351,6 +1462,18 @@ mod ray_valid_tests {
         });
         assert_eq!(calls, 12, "one query, nine stores, and two handle operations");
         assert_eq!(extracts, 9);
+    }
+
+    #[test]
+    fn a_things_place_below_the_lamp_counts_sideways_alone() {
+        for (step, out) in [(-16.1_f32, 0.0_f32), (-0.0, 0.0), (0.0, 0.0), (1.5, 1.5), (2.5, 2.5), (f32::NAN, 0.0)] {
+            let got = eval(true, |s, c| {
+                let step = s.m.f32(step.to_bits());
+                let v = above(&mut s.m, c, step);
+                (v, v)
+            });
+            assert_eq!(f32::from_bits(got.0), out, "{step}");
+        }
     }
 
     #[test]

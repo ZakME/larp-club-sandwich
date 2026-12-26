@@ -764,7 +764,7 @@ pub(super) fn current_lowering() -> Lowering {
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
-pub(super) fn stripped_gone(c: &Container) -> bool {
+pub(crate) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
 }
 

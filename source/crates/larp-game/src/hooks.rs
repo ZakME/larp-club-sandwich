@@ -1378,6 +1378,20 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// Fine texture levels for what only the rays see (`apps/larp` `hooks.rs`
+    /// `ray_textures`): two places in the title's texture streaming.
+    ///
+    /// 0. The walk over all things for a streaming view. The main view asks
+    ///    for the levels of a thing only when the main picture has it (bit 29
+    ///    of its row's word). Here the word of the ray list (bit 40, read
+    ///    from the title's own variable) counts as well: the two loads and
+    ///    their stores change places, the second load becomes an `or`.
+    /// 1. The band of a model (`entity` path): the test of its boxes against
+    ///    the view's pyramid, band 0 outside, is passed over.
+    ///
+    /// The title has a streaming view for the ray list too (`0x7129098`), but
+    /// lets hardly anything in: 2 of the 5,740 things only the rays saw.
+    pub ray_textures: Option<[Load; 2]>,
     pub letterbox: Option<Letterbox>,
     pub weather: Option<Weather>,
     pub job_pool: Option<JobPool>,
@@ -2288,6 +2302,28 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    ray_textures: Some([
+        Load {
+            rva: 0x220_1057,
+            old: &[
+                0x48, 0x8B, 0x05, 0xB2, 0x53, 0x6E, 0x07, 0x48, 0x8B, 0x0D, 0x7B, 0xB4, 0xDD, 0x06,
+                0x48, 0x8B, 0x3D, 0x2C, 0x80, 0xF2, 0x04, 0x4C, 0x8B, 0x15, 0x65, 0xDC, 0x7F, 0x07,
+                0x8A, 0x5E, 0x40, 0x48, 0x89, 0x44, 0x24, 0x60, 0x48, 0x8B, 0x05, 0xA6, 0x53, 0x6E,
+                0x07, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x0D, 0x8F, 0x53,
+                0x6E, 0x07, 0x48, 0x0B, 0x0D, 0x80, 0x53, 0x6E, 0x07, 0x41, 0x29, 0xD0, 0x48, 0x89,
+                0xBC, 0x24, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x84, 0x24, 0xA8, 0x00, 0x00, 0x00,
+            ],
+            new: &[
+                0x48, 0x8B, 0x05, 0xCA, 0x53, 0x6E, 0x07, 0x48, 0x8B, 0x0D, 0x7B, 0xB4, 0xDD, 0x06,
+                0x48, 0x8B, 0x3D, 0x2C, 0x80, 0xF2, 0x04, 0x4C, 0x8B, 0x15, 0x65, 0xDC, 0x7F, 0x07,
+                0x8A, 0x5E, 0x40, 0x48, 0x89, 0x84, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x0B, 0x05,
+                0x8B, 0x53, 0x6E, 0x07, 0x48, 0x89, 0x44, 0x24, 0x60, 0x48, 0x89, 0x8C, 0x24, 0x98,
+                0x00, 0x00, 0x00, 0x48, 0x8B, 0x0D, 0x87, 0x53, 0x6E, 0x07, 0x48, 0x0B, 0x0D, 0x78,
+                0x53, 0x6E, 0x07, 0x41, 0x29, 0xD0, 0x48, 0x89, 0xBC, 0x24, 0xA0, 0x00, 0x00, 0x00,
+            ],
+        },
+        Load { rva: 0x4F5_003E, old: &[0x0F, 0x85, 0xBA, 0, 0, 0], new: &[0x90, 0xE9, 0xBA, 0, 0, 0] },
+    ]),
     cull_area: Some(CullArea {
         corner: 0x55C_A220,
         // sub rsp, 88h; vmovaps [rsp+70h..0], xmm13..xmm6 (eight); vmovaps xmm5, [rcx+90h];
@@ -2836,6 +2872,40 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The walk's new code reads the same seven variables as the old, the ray
+    /// list's bit first and the main picture's with an `or`, and both keep
+    /// their length; the pyramid's test goes to where it went.
+    #[test]
+    fn the_ray_textures_read_the_same_variables() {
+        for h in HOOKS {
+            let Some([walk, band]) = h.ray_textures else { continue };
+            assert_eq!(walk.old.len(), walk.new.len());
+            let reads = |code: &[u8]| {
+                let mut v = Vec::new();
+                for i in 0..code.len() - 6 {
+                    // mov / or r64, [rip + x]
+                    if matches!(code[i], 0x48 | 0x4C) && matches!(code[i + 1], 0x8B | 0x0B) && code[i + 2] & 0xC7 == 5 {
+                        let x = i32::from_le_bytes(code[i + 3..i + 7].try_into().unwrap());
+                        v.push((walk.rva as i64 + i as i64 + 7 + x as i64, code[i + 1]));
+                    }
+                }
+                v
+            };
+            let (old, new) = (reads(walk.old), reads(walk.new));
+            assert_eq!(old.len(), 7);
+            // main picture, ray list: rax holds both when it is stored for the test
+            assert_eq!((old[0].1, old[4].1), (0x8B, 0x8B));
+            assert_eq!(new[0], (old[4].0, 0x8B));
+            assert_eq!(new[4], (old[0].0, 0x0B));
+            for i in [1, 2, 3, 5, 6] {
+                assert_eq!(old[i], new[i]);
+            }
+            let to = |at: usize, end: usize, code: &[u8]| at as i64 + end as i64 + i32::from_le_bytes(code[2..6].try_into().unwrap()) as i64;
+            assert_eq!(to(band.rva, 6, band.old), to(band.rva, 6, band.new));
+            assert_eq!((&band.old[..2], &band.new[..2]), (&[0x0F, 0x85][..], &[0x90, 0xE9][..]));
+        }
     }
 
     /// The turn limit is one `ja rel32` made nops of the same length: the way

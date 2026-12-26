@@ -257,6 +257,28 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Renames a folder. The host refuses that ("access denied") while any other
+/// program has a file in it open, and a virus scanner opens each new file
+/// just after it is closed. So a refusal is tried again for about 2 s.
+fn rename_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let mut wait = std::time::Duration::from_millis(1);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e)
+                if wait.as_millis() <= 1024
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(SHARING_VIOLATION)) =>
+            {
+                tracing::debug!(dir = %from.display(), %e, "game save: in use, trying again");
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -286,8 +308,7 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    Ok(())
+    rename_folder(&staged, &dir.join(format!("v{number}")))
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -527,6 +548,27 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(test)]
+#[test]
+fn a_save_waits_for_a_scanner_to_let_go_of_its_file() {
+    let root = std::env::temp_dir().join(format!("larp-save-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (from, to) = (root.join("v1.new"), root.join("v1"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::write(from.join("0"), b"save").unwrap();
+    let scanner = std::fs::File::open(from.join("0")).unwrap();
+    // The host really refuses it while the file is open.
+    assert!(std::fs::rename(&from, &to).is_err());
+    let scan = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(scanner);
+    });
+    rename_folder(&from, &to).unwrap();
+    scan.join().unwrap();
+    assert_eq!(std::fs::read(to.join("0")).unwrap(), b"save");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
@@ -538,7 +580,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_folder(&dir, &gone) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);

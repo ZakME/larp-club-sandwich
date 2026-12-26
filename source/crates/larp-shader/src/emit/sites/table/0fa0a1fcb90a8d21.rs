@@ -97,7 +97,7 @@ Entry {
                     (0x1578, Field::Base),
                     (0x15c0, Field::Primitive),
                     (0x163c, Field::InstanceId),
-                    (0x16e0, Field::InstanceId),
+                    (0x16e0, Field::Contribution),
                     (0x172c, Field::Base),
                     (0x175c, Field::Geometry),
                     (0x17c8, Field::Base),

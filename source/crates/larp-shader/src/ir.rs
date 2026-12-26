@@ -51,6 +51,9 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// The program without what [`crate::true_level`] put in, if it did. That goes by values and has no registers
+    /// of its own, so a form of the program that is named anew from its registers is made of this one, and the pass runs on that.
+    pub before: Option<Box<Program>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -911,6 +914,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         vgprs,
         blocks,
         inputs,
+        before: None,
     }
 }
 
@@ -922,6 +926,9 @@ pub(crate) fn rebuilt(
     p: &Program,
     edit: impl FnOnce(&mut Vec<Block>) -> Result<(), &'static str>,
 ) -> Result<Program, ShaderError> {
+    if let Some(p) = p.before.as_deref() {
+        return rebuilt(p, edit).map(crate::true_level::again);
+    }
     let mut blocks = p.blocks.clone();
     for block in &mut blocks {
         block.phis.clear();
@@ -964,6 +971,9 @@ pub(crate) fn thread_edges(
     p: &Program,
     edges: &[(usize, usize, usize)],
 ) -> Result<Program, ShaderError> {
+    if let Some(p) = p.before.as_deref() {
+        return thread_edges(p, edges).map(crate::true_level::again);
+    }
     let mut blocks = p.blocks.clone();
     for block in &mut blocks {
         block.phis.clear();
@@ -1011,6 +1021,9 @@ pub(crate) fn thread_edges(
 /// That one has no mark: the instruction goes, as it did before the marks.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
+    if let Some(p) = p.before.as_deref() {
+        return without_early_outs(p).map(crate::true_level::again);
+    }
     let which = (0..p.blocks.len())
         .filter_map(|b| Some((b, early_out_continuation(p, b)?)))
         .collect();
@@ -1018,6 +1031,9 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 }
 
 pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
+    if let Some(program) = program.before.as_deref() {
+        return reconverge_entry_barrier(program).map(crate::true_level::again);
+    }
     let entry = program.blocks.first()?;
     let Exit::Branch { taken, not_taken } = entry.exit else {
         return None;
@@ -1521,6 +1537,9 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    if let Some(p) = p.before.as_deref() {
+        return without_skips(p, deep).map(crate::true_level::again);
+    }
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -2399,6 +2418,24 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     let lanes = 1 + u8::from(p.wave64);
     if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
         return s.operand_reads(lanes);
+    }
+    if let Some(t) = crate::mirror::Take::of(&inst.machine) {
+        return t.operand_reads(lanes);
+    }
+    if let Some(t) = crate::near_ray::NearRay::of(&inst.machine) {
+        return t.operand_reads(lanes);
+    }
+    if let Some(t) = crate::air_lamps::AirLamps::of(&inst.machine) {
+        return t.operand_reads(lanes);
+    }
+    if let Some(t) = crate::rough_lobe::Weigh::of(&inst.machine) {
+        return t.operand_reads(lanes);
+    }
+    if let Some(t) = crate::rough_lobe::Tell::of(&inst.machine) {
+        return t.operand_reads(lanes);
+    }
+    if let Some(t) = crate::cell_lamps::CellLamp::of(&inst.machine) {
+        return t.operand_reads(lanes);
     }
     effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
         .ok()

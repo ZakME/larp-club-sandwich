@@ -26,12 +26,24 @@ const FIRST: u32 = 16;
 
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]) and the sun on a
-/// light cache cell read as a share ([`crate::cell_sun`]).
+/// light cache cell read as a share ([`crate::cell_sun`]), and the second reflections taken by the
+/// programs that light smooth things ([`crate::mirror`]), the light of what stands near a hit ([`crate::near_ray`]),
+/// the lamps' glow in the air ([`crate::air_lamps`]), walls for the lamps of the light around ([`crate::cell_lamps`]),
+/// and hits' pictures read at the street's level ([`crate::true_level`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let _zone = larp_tracy::zone!("shader: build IR");
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
     crate::cell_sun::take_shares(&mut p);
+    let key = crate::emit::code_key(&native.code);
+    crate::mirror::take_answers(&mut p, key);
+    let mut code = native.code.clone();
+    crate::emit::by_hash::replace_code(&mut code);
+    let _ = crate::near_ray::take(&mut p, &code);
+    let _ = crate::rough_lobe::take(&mut p);
+    let _ = crate::air_lamps::take(&mut p, &code, key);
+    let _ = crate::cell_lamps::take(&mut p, native.code.len());
+    crate::true_level::take_levels(&mut p, key);    // (the last: a form named anew is made of the program before it)
     Ok(p)
 }
 

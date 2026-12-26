@@ -917,6 +917,10 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     pub(crate) uber: Option<super::dual::Twin>,
     pub(crate) rr_strip: Option<RrStripSibling>,
+    /// The second half of a replaced compute program and its third, run right after each of its dispatches.
+    pub(crate) after: Vec<AfterPipeline>,
+    /// Smaller programs for the place of the first and its second half ([`crate::shader_replace::split_variants`]), all or none.
+    pub(crate) split: Vec<AfterPipeline>,
     pub(crate) gfx_canon: bool,
     pub(crate) t4_shader_facts: std::sync::OnceLock<(bool, bool)>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -1917,11 +1921,15 @@ impl HostPipeline {
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             let uber = bound.first().and_then(|stage| super::dual::load_compute(stage, &bytecode[0], &host.device, &root));
-            let rr_strip = bound.first().and_then(|stage| rr_strip_sibling(stage, &host.device, &root, compute_name));
+            let rr_strip = bound.first().and_then(|stage| rr_strip_sibling(stage, &host.device, &root, &compute_name));
+            let after = bound.first().map_or_else(Vec::new, |stage| after_pipelines(stage, &host.device, &root, &compute_name));
+            let split = bound.first().map_or_else(Vec::new, |stage| split_pipelines(stage, &host.device, &root, &compute_name));
             return Some(HostPipeline {
                 first_bind: FirstBind::default(),
                 uber,
                 rr_strip,
+                after,
+                split,
                 gfx_canon: false,
                 t4_shader_facts: Default::default(),
                 depth_bias: None,
@@ -2054,6 +2062,8 @@ impl HostPipeline {
                 first_bind: FirstBind::default(),
                 uber: None,
                 rr_strip: None,
+                after: Vec::new(),
+                split: Vec::new(),
                 gfx_canon,
                 t4_shader_facts: Default::default(),
                 depth_bias,
@@ -2234,6 +2244,8 @@ impl HostPipeline {
             first_bind: FirstBind::default(),
             uber,
             rr_strip: None,
+            after: Vec::new(),
+            split: Vec::new(),
             gfx_canon,
             t4_shader_facts: Default::default(),
             depth_bias,
@@ -2534,6 +2546,89 @@ pub(crate) struct RrStripSibling {
     pso: ID3D12PipelineState,
     /// Whether any thread has finished binding it yet ([`FirstBind`]).
     first_bind: FirstBind,
+}
+
+/// The pipeline of a replaced program's second half, third or fourth program ([`crate::shader_replace::after_variants`]).
+pub(crate) struct AfterPipeline {
+    pub(crate) pso: ID3D12PipelineState,
+    /// Whether any thread has finished binding it yet ([`FirstBind`]).
+    first_bind: FirstBind,
+}
+
+impl AfterPipeline {
+    /// Binds it on `list`.
+    pub(crate) fn bind(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: an open list and a live pipeline. A PSO's first bind is not run on two threads at once.
+        self.first_bind.run(self.pso.as_raw() as usize, || unsafe { list.SetPipelineState(&self.pso) });
+    }
+}
+
+fn after_pipelines(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: impl Fn(&[u8]) -> String,
+) -> Vec<AfterPipeline> {
+    let which = ["second half", "third program", "fourth program", "fifth program"];
+    let codes = || crate::shader_replace::after_variants(&stage.shader.hash, stage.shader.stage, &stage.translated().host);
+    further_pipelines(stage, device, root, name, codes, |k| which[k.min(3)].to_owned())
+}
+
+fn split_pipelines(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: impl Fn(&[u8]) -> String,
+) -> Vec<AfterPipeline> {
+    let codes = || crate::shader_replace::split_variants(&stage.shader.hash, stage.shader.stage, &stage.translated().host);
+    let made = further_pipelines(stage, device, root, name, codes, |k| format!("split program {}", k + 1));
+    if made.len() == crate::shader_replace::SPLIT { made } else { Vec::new() }
+}
+
+fn further_pipelines(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: impl Fn(&[u8]) -> String,
+    codes: impl FnOnce() -> Vec<Arc<[u8]>>,
+    which: impl Fn(usize) -> String,
+) -> Vec<AfterPipeline> {
+    if stage.quad || stage.fallback || stage.specialized.is_some() || !stage.translated().replaced {
+        return Vec::new();
+    }
+    let codes = codes();
+    if codes.is_empty() || super::blobs::is_cached_only() {
+        return Vec::new();
+    }
+    codes.iter().enumerate().map_while(|(k, code)| after_pipeline(stage, device, root, &name, &which(k), code)).collect()
+}
+
+fn after_pipeline(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: impl Fn(&[u8]) -> String,
+    which: &str,
+    code: &[u8],
+) -> Option<AfterPipeline> {
+    let hash = &stage.shader.hash;
+    let native = larp_shader::emit::sites::nvapi_op98() && larp_shader::emit::uses_nvapi_op98(code);
+    if native != stage.nvapi_extn_param.is_some() {
+        tracing::warn!(%hash, "{which}: native NVAPI extension binding differs from the first's, not run");
+        return None;
+    }
+    let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
+    match compute_pipeline(device, root, cs, &name(code), native) {
+        Ok(pso) => {
+            tracing::info!(%hash, "{which}: made");
+            crate::host::name(&pso, || format!("{hash} {which}"));
+            Some(AfterPipeline { pso, first_bind: FirstBind::default() })
+        }
+        Err(error) => {
+            tracing::warn!(%hash, %error, "{which}: refused, not run");
+            None
+        }
+    }
 }
 
 fn rr_strip_sibling(
@@ -3369,6 +3464,8 @@ impl HostPipeline {
             first_bind: FirstBind::default(),
             uber: None,
             rr_strip: None,
+            after: Vec::new(),
+            split: Vec::new(),
             gfx_canon: false,
             t4_shader_facts: Default::default(),
             depth_bias: None,

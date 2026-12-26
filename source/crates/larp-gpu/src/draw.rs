@@ -738,6 +738,21 @@ pub(crate) struct State {
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    /// The picture of ours the stage being bound writes the velocities of what its rays hit into, in place of the title's
+    /// (`crate::rr_objects::MOTION`): the reflection trace's, else none.
+    trace_motion: Option<ID3D12Resource>,
+    /// The motion vectors of ours the stage being bound reads in place of the title's
+    /// (`crate::rrdecode::blur_motion`): the first program's of its motion blur, else none.
+    blur_motion: Option<ID3D12Resource>,
+    /// What of the reflections' own light cache the program being bound is shown in place of the title's (`crate::own_light`), and
+    /// whether this is a writer's second run.
+    own_light: crate::own_light::Views,
+    own_light_run: bool,
+    /// The same of the reflections' own sky (`crate::own_sky`).
+    own_sky: Option<crate::own_sky::Views>,
+    own_sky_run: bool,
+    /// The views the program before the far windows' pass was just bound with, if it is about to run (`crate::far_windows`).
+    far_windows: Option<Box<[u32; crate::far_windows::VIEWS.len()]>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     transient_tables: Option<Box<TransientTables>>,
@@ -4165,6 +4180,13 @@ impl State {
             byte_views,
             own_cache_list,
             own_table_cache,
+            trace_motion,
+            blur_motion,
+            own_light,
+            own_light_run,
+            own_sky,
+            own_sky_run,
+            far_windows,
             tables_gone,
             transient_tables,
             transient_tables_v2,
@@ -4266,6 +4288,13 @@ impl State {
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
+        *trace_motion = None;
+        *blur_motion = None;
+        *own_light = Default::default();
+        *own_light_run = false;
+        *own_sky = None;
+        *own_sky_run = false;
+        *far_windows = None;
         *tables_gone = false;
         forget_transient_tables(transient_tables);
         forget_transient_tables_v2(transient_tables_v2);
@@ -5014,6 +5043,37 @@ impl State {
         crate::descriptor::view(table + u64::from(dword) * 4).as_ref().and_then(crate::bvh::structure_view)
     }
 
+    /// The picture the reflection trace about to be bound writes the velocities of what its rays hit into
+    /// (`crate::rr_objects::motion_image`), where it is one of ours.
+    fn rr_trace_motion(&self) -> Option<ID3D12Resource> {
+        use crate::rr_objects::{DISTANCE, MOTION, WORDS};
+        let wanted = crate::rr_objects::motion_wanted();
+        if wanted == 0 || !crate::dlss::rr_active() {
+            return None;
+        }
+        let view = |(slot, dword): (usize, u64)| match self.roots_ref(true).get(slot) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + dword * 4),
+            _ => None,
+        };
+        let size = |at| view(at).as_ref().and_then(crate::rr_layers::texture_size);
+        let texels = size(DISTANCE)?;
+        if !crate::rr_objects::takes_ours(wanted, size(MOTION), texels) {
+            return None;
+        }
+        crate::rr_objects::motion_image(&view(WORDS)?, texels)
+    }
+
+    /// The motion vectors of ours for the title's motion blur about to be bound (`crate::rrdecode::blur_motion`).
+    fn rr_blur_motion(&self) -> Option<ID3D12Resource> {
+        if !crate::dlss::rr_active() {
+            return None;
+        }
+        let (slot, dword) = crate::rrdecode::BLUR_VECTORS;
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(slot) else { return None };
+        let view = crate::descriptor::view(table + u64::from(dword) * 4)?;
+        crate::rrdecode::blur_motion(&crate::rr_layers::texture_of(&view)?)
+    }
+
     /// The reflection trace is bound with the host top level `top_level`
     /// (`crate::rr_objects::traced`): with the view of its hit words.
     fn rr_reflection_trace(&self, compute: bool, top_level: u64) {
@@ -5024,7 +5084,7 @@ impl State {
         if let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot)
             && let Some(words) = crate::descriptor::view(table + dword * 4)
         {
-            crate::rr_objects::traced(top_level, &words);
+            crate::rr_objects::traced(top_level, &words, self.trace_motion.clone());
         }
     }
 
@@ -5134,6 +5194,212 @@ impl State {
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
+    }
+
+    /// What `entry` of the root table `table` of the compute program whose tables were just made names, its view held
+    /// for a program of a later list to read by its slot. The state is live since those tables were made.
+    fn seen_in_table(&self, table_ats: &[(u8, At)], table: usize, entry: usize) -> Option<crate::mirror::Seen<crate::descriptor::stage::Hold>> {
+        use crate::mirror::Seen;
+        let &(_, at) = table_ats.iter().find(|t| usize::from(t.0) == table)?;
+        let built: &Built = match at {
+            At::Slot(slot) => &self.table_slots[1][usize::from(slot)].built,
+            At::Persistent(i) => self.persistent.get(i)?,
+        };
+        let word = *built.words.get(entry)?;
+        Some(if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+            Seen::Bytes(word)
+        } else if table_word_slot(word) == built.title_null {
+            Seen::Null(word)
+        } else {
+            match crate::descriptor::stage::hold(table_word_slot(word), &self.live) {
+                Some(hold) => Seen::Held(word, hold),
+                None => Seen::Loose,
+            }
+        })
+    }
+
+    /// The words of [`crate::far_windows::VIEWS`] in the tables just made for that program: the pass behind it reads the same views
+    /// in the same list, so nothing has to hold them.
+    fn far_window_views(&self, table_ats: &[(u8, At)]) -> Option<[u32; crate::far_windows::VIEWS.len()]> {
+        let mut words = [0; crate::far_windows::VIEWS.len()];
+        for (word, (table, entry)) in words.iter_mut().zip(crate::far_windows::VIEWS) {
+            let &(_, at) = table_ats.iter().find(|t| usize::from(t.0) == table)?;
+            let built: &Built = match at {
+                At::Slot(slot) => &self.table_slots[1][usize::from(slot)].built,
+                At::Persistent(i) => self.persistent.get(i)?,
+            };
+            let found = *built.words.get(entry)?;
+            *word = if found & larp_shader::emit::BYTES_IN_HEAP != 0 { found } else { table_word_slot(found) };
+        }
+        Some(words)
+    }
+
+    /// What entry `entry` of the compute root table `table` names.
+    fn compute_view(&self, table: u8, entry: u16) -> Option<View> {
+        match self.compute.get(usize::from(table)) {
+            Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(entry) * 32),
+            _ => None,
+        }
+    }
+
+    /// What of the reflections' own light cache a compute program is shown (`crate::own_light::read`).
+    fn own_light_read(&self, shader: &crate::pipeline::Shader) -> crate::own_light::Views {
+        if self.heaps[0] == 0 {
+            return Default::default();
+        }
+        crate::descriptor::heap(self.heaps[0] as This)
+            .host()
+            .map(|heap| crate::own_light::read(&shader.hash, shader.lights_hits, heap, |table, entry| self.compute_view(table, entry)))
+            .unwrap_or_default()
+    }
+
+    /// Behind the title's dispatch of `p`, if it is one that writes the light cache: the same again into the reflections' own
+    /// (`crate::own_light`). `command` records the dispatch. True if it ran: the list is bound for that run then.
+    fn own_light_after(&mut self, list: &HostList, p: &HostPipeline, command: impl FnOnce()) -> bool {
+        let Some(stage) = p.stages.first().filter(|_| p.compute) else { return false };
+        let Some(which) = crate::own_light::writer(&stage.shader.hash) else { return false };
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten();
+        let views = heap
+            .filter(|_| crate::own_light::on() && stage.plan.lists)
+            .and_then(|heap| crate::own_light::write(which, heap, |table, entry| self.compute_view(table, entry)));
+        let Some((views, whole)) = views else {
+            crate::own_light::lost();
+            return false;
+        };
+        (self.own_light, self.own_light_run) = (views, true);
+        let bound = self.bind(list, p, true);
+        (self.own_light, self.own_light_run) = (Default::default(), false);
+        if bound {
+            // (No wait before it: what both runs write to the title's memory is the same.)
+            command();
+            crate::barriers::sync_wait(list);
+            crate::own_light::wrote(which, &whole);
+        } else {
+            crate::own_light::lost();
+        }
+        // What is bound now is ours: the next bind makes the title's again.
+        self.bind_cache[1].valid = false;
+        bound
+    }
+
+    /// What of the reflections' own sky a compute program is shown (`crate::own_sky::read`).
+    fn own_sky_read(&self, shader: &crate::pipeline::Shader) -> Option<crate::own_sky::Views> {
+        if self.heaps[0] == 0 || !crate::own_sky::is_program(&shader.hash) {
+            return None;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This).host()?;
+        crate::own_sky::read(&shader.hash, heap, |table, entry| self.compute_view(table, entry))
+    }
+
+    /// Behind the title's dispatch of `p`: what of the reflections' own hangs on it, their light cache or their sky. `command` records the
+    /// dispatch. True if it ran: the list is bound for that run then.
+    fn own_after(&mut self, list: &HostList, p: &HostPipeline, command: impl FnOnce()) -> bool {
+        match p.stages.first().filter(|_| p.compute).and_then(|s| crate::own_sky::writer(&s.shader.hash)) {
+            Some(which) => self.own_sky_after(list, p, which),
+            None => self.own_light_after(list, p, command),
+        }
+    }
+
+    /// Behind the title's dispatch of `p`, one of the three that make its sky cube: once more, finer, into the reflections' own (`crate::own_sky`).
+    fn own_sky_after(&mut self, list: &HostList, p: &HostPipeline, which: crate::own_sky::Writer) -> bool {
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten();
+        let run = heap
+            .filter(|_| p.stages[0].plan.lists)
+            .and_then(|heap| crate::own_sky::write(which, self.pipeline, heap, |table, entry| self.compute_view(table, entry)))
+            .filter(|(_, ours, _)| ours.stages[0].plan.lists);
+        let Some((views, ours, [x, y, z])) = run else {
+            crate::own_sky::lost();
+            return false;
+        };
+        (self.own_sky, self.own_sky_run) = (Some(views), true);
+        // (Reflections of the frame before may still read what is written now.)
+        crate::barriers::sync_wait(list);
+        let bound = self.bind(list, ours, true);
+        (self.own_sky, self.own_sky_run) = (None, false);
+        if bound {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+            crate::barriers::sync_wait(list);
+            crate::own_sky::wrote(which);
+        } else {
+            crate::own_sky::lost();
+        }
+        // What is bound now is ours: the next bind makes the title's again.
+        self.bind_cache[1].valid = false;
+        bound
+    }
+
+    /// The far towers' lit windows (`crate::far_windows`), behind the dispatch of `p` just recorded if it is the program they follow.
+    fn far_windows_after(&mut self, list: &HostList, p: &HostPipeline) {
+        if self.far_windows.is_none() || !p.stages.first().is_some_and(|s| s.shader.hash == crate::far_windows::PASS) {
+            return;
+        }
+        let Some(views) = self.far_windows.take() else { return };
+        let kind = match self.compute.get(crate::far_windows::KIND) {
+            Some(Root::Constants(words)) => words.first().copied(),
+            _ => None,
+        };
+        let light = match self.compute.get(crate::far_windows::LIGHT_VIEW.0) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + crate::far_windows::LIGHT_VIEW.1),
+            _ => None,
+        };
+        let size = light.as_ref().and_then(crate::rr_layers::texture_size);
+        let shifts = if self.heaps[0] == 0 {
+            None
+        } else {
+            crate::descriptor::heap(self.heaps[0] as This).host().and_then(|h| h.shifts_gpu())
+        };
+        if let (Some(kind), Some(size), Some(shifts)) = (kind, size, shifts)
+            && crate::far_windows::record(list, *views, kind, shifts, size)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// Tells the second reflections which slots of the view heap show the title's lists of
+    /// instances (the reflections' trace has them), of portals, of the materials' constants and of the rows
+    /// of their palettes (a hit program has them), of the objects' own brightness (the programs that glow have it) and of
+    /// the city's light and the clouds (a hit program and the sky cube's).
+    fn tell_mirror(&self, hash: &str, table_ats: &[(u8, At)]) {
+        use crate::mirror::{
+            CAR, CITY_MAP, CLOUD_COVER, CLOUD_NOISE, CONSTANTS, EVEN_LIGHT, FAR_LIST, HIT, HIT_TABLE, NEAR_LIST, OBJECT_GLOWS, PAINTS, PAINT_LAYERS, PORTAL_LIST, SKY_CUBE,
+            STICKERS, TINT_ROWS, TRACE_TABLE,
+        };
+        if hash == crate::rr_objects::TRACE {
+            let seen = |entry| self.seen_in_table(table_ats, TRACE_TABLE, entry);
+            if let (Some(near), Some(far)) = (seen(NEAR_LIST), seen(FAR_LIST)) {
+                crate::mirror::set_lists(near, far);
+            }
+        } else if hash == HIT {
+            if let Some(portals) = self.seen_in_table(table_ats, HIT_TABLE, PORTAL_LIST) {
+                crate::mirror::set_portals(portals);
+            }
+            for (which, entry) in [(0, CONSTANTS), (2, TINT_ROWS), (6, EVEN_LIGHT), (7, CITY_MAP)] {
+                if let Some(list) = self.seen_in_table(table_ats, HIT_TABLE, entry) {
+                    crate::mirror::set_material(which, list);
+                }
+            }
+        } else if hash == CAR {
+            for (which, entry) in [(3, PAINTS), (4, PAINT_LAYERS), (5, STICKERS)] {
+                if let Some(list) = self.seen_in_table(table_ats, HIT_TABLE, entry) {
+                    crate::mirror::set_material(which, list);
+                }
+            }
+        } else if hash == SKY_CUBE {
+            for (which, entry) in [(8, CLOUD_COVER), (9, CLOUD_NOISE)] {
+                if let Some(list) = self.seen_in_table(table_ats, HIT_TABLE, entry) {
+                    crate::mirror::set_material(which, list);
+                }
+            }
+        } else if let Some(glows) = self.seen_in_table(table_ats, HIT_TABLE, OBJECT_GLOWS) {
+            crate::mirror::set_material(1, glows);
+        }
+    }
+
+    /// Whether the bound view heap is the one with the staged views, whose slots the reflections' sun ray pass is told.
+    fn staged_heap_bound(&self) -> bool {
+        self.heaps[0] != 0
+            && crate::descriptor::heap(self.heaps[0] as This).host().is_some_and(|h| crate::descriptor::stage::region_in(&h.heap))
     }
 
     /// The bound heap holding `handle`.
@@ -5511,6 +5777,12 @@ impl State {
                         || crate::probes::is_program(&s.shader.hash)
                         || crate::cell_sun::is_program(&s.shader.hash)
                         || crate::rr_sun::is_program(&s.shader.hash)
+                        || crate::rr_objects::TRACE == s.shader.hash.as_str()
+                        || crate::rrdecode::BLUR_PROGRAM == s.shader.hash.as_str()
+                        || crate::mirror::awake() && crate::mirror::is_program(&s.shader.hash)
+                        || crate::far_windows::PASS == s.shader.hash.as_str() && crate::far_windows::wanted()
+                        || crate::own_light::is_program(&s.shader.hash, s.shader.lights_hits)
+                        || crate::own_sky::is_program(&s.shader.hash)
                 }));
         #[cfg(not(feature = "diagnostics"))]
         if fast_bind {
@@ -5659,6 +5931,12 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let fast_bind = false;
+        // Second reflections: this heap shows their answers, or no longer does.
+        if compute && crate::mirror::awake() && p.stages.iter().any(|s| crate::mirror::is_program(&s.shader.hash)) {
+            for heap in self.heaps.iter().filter(|h| **h != 0).filter_map(|&h| crate::descriptor::heap(h as This).host()) {
+                crate::mirror::settle(heap);
+            }
+        }
         if !self.bind_stages(list, p, compute, fast_bind) {
             return false;
         }
@@ -5769,6 +6047,18 @@ impl State {
             flat_vas.clear();
             table_ats.clear();
             promo_vas.clear();
+            self.trace_motion = if compute && plan.structures && stage.shader.hash == crate::rr_objects::TRACE {
+                self.rr_trace_motion()
+            } else {
+                None
+            };
+            self.blur_motion = if compute && stage.shader.hash == crate::rrdecode::BLUR_PROGRAM { self.rr_blur_motion() } else { None };
+            if !self.own_light_run {
+                self.own_light = if compute && crate::own_light::on() { self.own_light_read(&stage.shader) } else { Default::default() };
+            }
+            if !self.own_sky_run {
+                self.own_sky = if compute { self.own_sky_read(&stage.shader) } else { None };
+            }
             let list_view = if plan.lists {
                 match self.table_lists(list, list_inputs, plan, compute, &mut made, &mut flat_vas, &mut table_ats) {
                     Some(view) => view,
@@ -5800,6 +6090,35 @@ impl State {
                 );
                 return false;
             }
+            // (local) The far plants' cards towards the sun, for the reflections' sun rays (`crate::rr_sun`).
+            if compute
+                && crate::rr_sun::PROGRAMS.binary_search(&stage.shader.hash.as_str()).is_ok()
+                && let Some(list) = self.seen_in_table(&table_ats, crate::rr_sun::CARDS_TABLE, crate::rr_sun::CARDS_LIST)
+            {
+                crate::rr_sun::set_cards(list);
+            }
+            if compute && (matches!(stage.shader.hash.as_str(), crate::rr_objects::TRACE | crate::mirror::HIT | crate::mirror::CAR | crate::mirror::SKY_CUBE) || crate::mirror::glow(&stage.shader.hash).is_some())
+                && crate::mirror::wanted()
+            {
+                self.tell_mirror(&stage.shader.hash, &table_ats);
+            }
+            if compute && stage.shader.hash == crate::far_windows::PASS {
+                self.far_windows = if crate::far_windows::wanted() { self.far_window_views(&table_ats).map(Box::new) } else { None };
+            }
+            // The views the reflections' sun ray pass leaves by number for its next runs.
+            let is_mirror = compute && stage.shader.hash == crate::mirror::PASS;
+            let staged_heap = is_mirror && self.staged_heap_bound();
+            let mut left = if staged_heap && crate::mirror::on() {
+                use crate::mirror::{LEFT, LEFT_TABLE, Seen};
+                // (A program that takes every entry as a slot has bytes shown in a slot of this list's own.)
+                let every_slot = plan.tables.iter().any(|t| usize::from(t.slot) == LEFT_TABLE && t.every_slot);
+                Some(LEFT.map(|entry| match self.seen_in_table(&table_ats, LEFT_TABLE, entry) {
+                    Some(Seen::Bytes(_)) if every_slot => Seen::Loose,
+                    seen => seen.unwrap_or(Seen::Loose),
+                }))
+            } else {
+                None
+            };
             self.promo_deltas = 0;
             self.promo_deltas_wide = [0; 4];
             if !stage.promo_cbvs.is_empty() {
@@ -5908,7 +6227,12 @@ impl State {
                     // The sun's shadow programs that trace every pixel read a word of the layer's
                     // and the frame's seed in dwords 0 and 1, which none of them reads otherwise
                     // (`crate::rr_sun`).
-                    if let Some(words) = crate::rr_sun::words(hash) {
+                    if crate::mirror::awake() {
+                        crate::mirror::words_of(hash, values, staged_heap, left.take());
+                    } else {
+                        crate::mirror::told_nothing();
+                    }
+                    if let Some(words) = crate::rr_sun::words(hash, staged_heap) {
                         for (dword, word) in words {
                             if let Some(slot) = values.get_mut(dword) {
                                 *slot = word;
@@ -6139,7 +6463,11 @@ impl State {
                     let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                     let title = plan.structure_user[k as usize]
                         .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                    let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                    // (The lamps of the light around have none of the title's: `crate::cell_lamps`.)
+                    let title = crate::cell_lamps::world(&stage.shader.hash, plan.structure_user[k as usize].map(|v| v.1), title, self.own_light_run);
+                    // (Reflections have a structure of their own: `crate::two_struct`.)
+                    let theirs = crate::two_struct::theirs(&stage.shader.hash, self.own_light_run);
+                    let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k, theirs) else {
                         return false;
                     };
                     // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
@@ -7634,7 +7962,10 @@ impl State {
                         self.flicker_batch_cull(list, p, Some([part, y, z]), None);
                     }
                     list.list.SetComputeRoot32BitConstant(param, base, dword);
-                    list.list.Dispatch(part, y, z);
+                    if !runs_split(p) {
+                        list.list.Dispatch(part, y, z);
+                    }
+                    self.run_after(list, p, || list.list.Dispatch(part, y, z));
                     base += crate::indirect::PART;
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
@@ -7645,7 +7976,11 @@ impl State {
             if flicker_enabled {
                 self.flicker_batch_cull(list, p, Some([x, y, z]), None);
             }
-            self.run_uber(list, Some(p), true, || unsafe { list.list.Dispatch(x, y, z) });
+            if !runs_split(p) {
+                self.run_uber(list, Some(p), true, || unsafe { list.list.Dispatch(x, y, z) });
+            }
+            // SAFETY: as the first half's.
+            self.run_after(list, p, || unsafe { list.list.Dispatch(x, y, z) });
         }
         if gather.after {
             crate::barriers::sync_wait(list);
@@ -7657,8 +7992,56 @@ impl State {
         if crate::mini_pix::active() {
             self.mini_pix_record_draw(list, "cs", Some(p), "ready", [x, y, z], true, None);
         }
+        // SAFETY: an open list with everything set.
+        self.own_after(list, p, || unsafe { list.list.Dispatch(x, y, z) });
         self.rr_layers_noted(list, p);
+        self.far_windows_after(list, p);
         self.local_dispatched += 1;
+    }
+
+    /// Runs the second half of a replaced program and its third (`crate::shader_replace::after_variants`) over the bindings its
+    /// first half just ran with: `command` records the same dispatch again. Each reads what the first wrote, and
+    /// what follows reads all, so it waits before and after. The third is the reflections' sun ray pass' (the lamps' glow
+    /// and the rays to lamps with no shadow map, the street's far lamps) and only runs while one of them is asked for
+    /// (`crate::mirror::third`, `crate::far_lamps::runs`). The fourth is the same rays to lamps with no shadow map for what the
+    /// hits' own rays met (`crate::mirror::fourth`, which only holds where the third runs too). The fifth comes before the third: its first
+    /// group makes the lamps' short list the third reads, and the rest, by day alone, the far plants' cards (`crate::mirror::far_cards`).
+    ///
+    /// Where the run goes in smaller programs ([`runs_split`]), those come first here, in the place of the first half, which the caller then
+    /// has not run, and of the second. Each does its part for all groups of the dispatch and leaves the next what it needs in the answers.
+    fn run_after(&self, list: &HostList, p: &HostPipeline, command: impl Fn()) {
+        if p.after.is_empty() {
+            return;
+        }
+        let split = split_run(p);
+        if let Some(night) = split {
+            for number in split_order(night) {
+                let part = &p.split[number];
+                crate::barriers::sync_wait(list);
+                list.keep_pipeline(&part.pso, &p.root, &p.name);
+                part.bind(&list.list);
+                command();
+            }
+        }
+        let third = p.after.len() > 1 && (crate::far_lamps::runs() | crate::mirror::third());
+        for (number, whole) in after_order(p.after.len(), third, crate::mirror::fourth(), crate::mirror::far_cards()) {
+            if split.is_some() && number == 0 {
+                continue; // (the second half's work is done)
+            }
+            let after = &p.after[number];
+            crate::barriers::sync_wait(list);
+            list.keep_pipeline(&after.pso, &p.root, &p.name);
+            after.bind(&list.list);
+            if whole {
+                command();
+            } else {
+                // SAFETY: an open list with the pass' root signature and bindings, which the dispatches before it ran with.
+                unsafe { list.list.Dispatch(1, 1, 1) };
+            }
+        }
+        // SAFETY: an open list and a live pipeline, the one `host_pipeline` names.
+        unsafe { list.list.SetPipelineState(p.bound_pso()) };
+        crate::barriers::sync_wait(list);
     }
 
     fn run_uber(&self, list: &HostList, p: Option<&HostPipeline>, compute: bool, command: impl Fn()) {
@@ -9123,17 +9506,33 @@ impl State {
                     }
                 }
             }
+            // The reflection trace's velocities go into a picture of ours (`crate::rr_objects`).
+            let (motion_slot, motion_dword) = crate::rr_objects::MOTION;
+            let motion = self.trace_motion.clone().filter(|_| usize::from(slot) == motion_slot);
+            // The motion blur's come from one (`crate::rrdecode`).
+            let (blur_slot, blur_dword) = crate::rrdecode::BLUR_VECTORS;
+            let blur = self.blur_motion.clone().filter(|_| usize::from(slot) == blur_slot);
+            // The light around for reflections comes from ours (`crate::own_light`).
+            let own_light = self.own_light;
+            let own_light = || own_light.into_iter().flatten().filter(move |v| v.table() == slot);
+            // And the sky they show (`crate::own_sky`).
+            let own_sky = self.own_sky;
+            let own_sky = || crate::own_sky::puts(own_sky, slot);
+            let ours = own_light().next().is_some() || own_sky().next().is_some();
             let strip_shifts = should_strip_packed_shifts(inputs.packed_shifts, &built.words);
             let own_cache_key = (cache_on
                 && cfg!(not(feature = "diagnostics"))
                 && single_table_stage
                 && twins.is_empty()
+                && motion.is_none()
+                && blur.is_none()
+                && !ours
                 && cache_derived_table(strip_shifts, !viewed.is_empty(), &plan.promo_cbvs)
                 && !viewed.iter().any(|&(k, kind)| writes.at(k, kind) == Some(true))
                 && picks.is_empty()
                 && reach as usize <= len)
                 .then_some((b_chunk, b_offset, table_plan_ptr));
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if !strip_shifts && twins.is_empty() && motion.is_none() && blur.is_none() && !ours && viewed.is_empty() && reach as usize <= len {
                 SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
             } else if let Some(key) = own_cache_key
@@ -9203,6 +9602,39 @@ impl State {
                     };
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
+                    }
+                }
+                if let Some(image) = &motion {
+                    let Some(index) = self.single(heap_key, host) else {
+                        SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
+                        return None;
+                    };
+                    host.words_uav_at(index, image);
+                    list.keep(image);
+                    if let Some(w) = words.get_mut(start + motion_dword as usize / 8) {
+                        *w = pack_table_word(index, host);
+                    }
+                }
+                if let Some(vectors) = &blur {
+                    let Some(index) = self.single(heap_key, host) else {
+                        SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
+                        return None;
+                    };
+                    host.vectors_srv_at(index, vectors);
+                    list.keep(vectors);
+                    if let Some(w) = words.get_mut(start + blur_dword as usize / 8) {
+                        *w = pack_table_word(index, host);
+                        crate::rrdecode::blur_given();
+                    }
+                }
+                for v in own_light() {
+                    if let Some(w) = words.get_mut(start + v.entry()) {
+                        *w = v.slot();
+                    }
+                }
+                for (entry, place) in own_sky() {
+                    if let Some(w) = words.get_mut(start + entry) {
+                        *w = place;
                     }
                 }
                 if !inputs.packed_shifts {
@@ -12077,7 +12509,10 @@ impl State {
                 for part in 0..*n_parts {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    if !runs_split(p) {
+                        list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    }
+                    self.run_after(list, p, || list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0));
                     #[cfg(test)]
                     INDIRECT_SPLIT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -12086,10 +12521,14 @@ impl State {
             self.sent.forget(true, *param);
             self.bind_cache[1].valid = false;
         } else {
+            let split = kind == DISPATCH && runs_split(p);
             self.with_half_ui(kind != DISPATCH, |rects, views| {
                 scissors(list, rects);
                 viewports(list, views);
             }, || {
+                if split {
+                    return; // (`run_after` has the smaller programs)
+                }
                 // SAFETY: an open list with its scratch buffer and host copies kept alive.
                 unsafe {
                     with_host_signature(kind, stride, |signature| {
@@ -12104,6 +12543,21 @@ impl State {
                     });
                 }
             });
+            if kind == DISPATCH && !p.after.is_empty() {
+                // SAFETY: as the first half's.
+                self.run_after(list, p, || unsafe {
+                    with_host_signature(kind, stride, |signature| {
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            bounded,
+                            at,
+                            counter.as_ref().map(|(s, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        );
+                    });
+                });
+            }
         }
         if gather.after {
             crate::barriers::sync_wait(list);
@@ -12126,7 +12580,32 @@ impl State {
             );
         }
         if kind == DISPATCH {
+            // SAFETY: as the title's own.
+            let ran = self.own_after(list, p, || unsafe {
+                if let Some((((param, dword), n_parts), signature)) = &parts {
+                    for part in 0..*n_parts {
+                        list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                        list.list.ExecuteIndirect(signature, 1, bounded, at + u64::from(part) * crate::indirect::PART_BYTES, None, 0);
+                    }
+                    list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
+                } else {
+                    with_host_signature(kind, stride, |signature| {
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            bounded,
+                            at,
+                            counter.as_ref().map(|(s, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        );
+                    });
+                }
+            });
+            if let (true, Some((((param, _), _), _))) = (ran, &parts) {
+                self.sent.forget(true, *param);
+            }
             self.rr_layers_noted(list, p);
+            self.far_windows_after(list, p);
             self.local_dispatched += 1;
         } else {
             self.local_drawn += 1;
@@ -12173,7 +12652,12 @@ fn far_gather_barriers(p: &HostPipeline, compute: bool) -> crate::bvh::GatherBar
     p.stages
         .first()
         .filter(|_| compute)
-        .map_or_else(Default::default, |stage| crate::bvh::gather_barriers(&stage.shader.hash, stage.plan.structures))
+        .map_or_else(Default::default, |stage| {
+            if crate::mirror::waits(&stage.shader.hash) {
+                return crate::bvh::GatherBarriers { before: true, after: true };
+            }
+            crate::bvh::gather_barriers(&stage.shader.hash, stage.plan.structures)
+        })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -15613,5 +16097,70 @@ mod window_mask_tests {
             let wait = needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}"));
             assert!(!wait, "{stages:?}");
         }
+    }
+}
+
+/// Whether `p` runs in smaller programs now, in the place of its first two, and if so whether by night (`crate::mirror::split`).
+fn split_run(p: &HostPipeline) -> Option<bool> {
+    if p.split.is_empty() || p.after.is_empty() { None } else { crate::mirror::split() }
+}
+
+fn runs_split(p: &HostPipeline) -> bool {
+    split_run(p).is_some()
+}
+
+/// Which of the smaller programs run, in order (`split.hlsli` has what each does). 1, the sun on the hits, is the day's, and 7, the lamps' march, the night's.
+/// 8, the cones of the lawns' soil, comes behind the other cones (4), as what follows reads them all.
+fn split_order(night: bool) -> impl Iterator<Item = usize> {
+    [0, 1, 2, 3, 4, 8, 5, 6, 7].into_iter().filter(move |&number| number != if night { 1 } else { 7 })
+}
+
+/// Which of the `made` programs behind the first run, in order, and whether each gets the pass' own dispatch (or one group of its own).
+/// Numbers: 0 the second half, 1 the third program, 2 the fourth, 3 the fifth (`State::run_after`). A folder of an older build has no fifth:
+/// then the third is one that reads the lamps itself.
+fn after_order(made: usize, third: bool, fourth: bool, cards: bool) -> impl Iterator<Item = (usize, bool)> {
+    let fifth = (third || cards).then_some((3, cards));
+    [Some((0, true)), fifth, third.then_some((1, true)), fourth.then_some((2, true))]
+        .into_iter()
+        .flatten()
+        .filter(move |&(number, _)| number < made)
+}
+
+#[cfg(test)]
+mod after_order_tests {
+    use super::after_order;
+
+    fn order(made: usize, third: bool, fourth: bool, cards: bool) -> Vec<(usize, bool)> {
+        after_order(made, third, fourth, cards).collect()
+    }
+
+    #[test]
+    fn the_lamps_list_is_made_before_the_third_program_reads_it() {
+        assert_eq!(order(4, true, true, false), [(0, true), (3, false), (1, true), (2, true)]);
+        assert_eq!(order(4, true, false, true), [(0, true), (3, true), (1, true)]);
+    }
+
+    #[test]
+    fn by_day_the_cards_run_without_the_third() {
+        assert_eq!(order(4, false, false, true), [(0, true), (3, true)]);
+        assert_eq!(order(4, false, false, false), [(0, true)]);
+        assert_eq!(order(4, false, true, true), [(0, true), (3, true), (2, true)]);
+    }
+
+    #[test]
+    fn the_smaller_programs_run_in_order_without_the_other_time_of_days() {
+        assert_eq!(super::split_order(true).collect::<Vec<_>>(), [0, 2, 3, 4, 8, 5, 6, 7]);
+        assert_eq!(super::split_order(false).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 8, 5, 6]);
+        let mut all: Vec<_> = super::split_order(true).chain(super::split_order(false)).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, (0..crate::shader_replace::SPLIT).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_second_half_alone_runs_alone() {
+        assert_eq!(order(1, true, true, true), [(0, true)]);
+        assert_eq!(order(3, true, true, false), [(0, true), (1, true), (2, true)]);
+        assert_eq!(order(0, true, true, true), []);
     }
 }

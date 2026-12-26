@@ -88,6 +88,11 @@ pub enum Target {
     CrowdDensity,
     /// Road and parked vehicle density multiplier (`larp_hle::population`), live.
     TrafficDensity,
+    /// (local) How far and how fine a kind of thing shows in ray-traced reflections, times the
+    /// title's own (`larp_hle::rtultra::lod`), live.
+    RtLod(RtKind),
+    /// (local) How sharp things in ray-traced reflections are (`larp_hle::rtultra::sharp`), live.
+    RtSharp(RtSharp),
 }
 
 impl Target {
@@ -123,6 +128,11 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::RtLod(kind) => Some(if kind.usual() == 2.0 { "2x" } else { "1x" }),
+            Target::RtSharp(RtSharp::Leaves) => Some("fine"),
+            Target::RtSharp(RtSharp::Textures) => Some("as the street"),
+            Target::RtSharp(RtSharp::Normals) => Some("on"),
+            Target::RtSharp(RtSharp::Mirrors) => Some("windows and cars"),
         }
     }
 
@@ -153,9 +163,50 @@ impl Target {
             | Target::Fov(_)
             | Target::Language
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::RtLod(_)
+            | Target::RtSharp(_) => false,
         }
     }
+}
+
+/// (local) The kinds of things whose detail in reflections has a number of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtKind {
+    People,
+    Vehicles,
+    Objects,
+    Trees,
+    Plants,
+    Buildings,
+    /// How far the detailed structure goes, for all of them.
+    Range,
+    /// Blades of grass and ground cover, which the title leaves out: times this build's own, 0 none.
+    Grass,
+}
+
+impl RtKind {
+    /// What its row has at `default`, times the title's own. The title leaves out of reflections what looks smaller than one
+    /// degree, which a car is past 130 m and a road barrier past 40, and shows both on the street.
+    pub const fn usual(self) -> f32 {
+        match self {
+            RtKind::People | RtKind::Vehicles | RtKind::Objects | RtKind::Buildings => 2.0,
+            _ => 1.0,
+        }
+    }
+}
+
+/// (local) What of the sharpness of reflections has a choice of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtSharp {
+    /// The gaps between leaves: 0 as the game has them, 1 all of them.
+    Leaves,
+    /// Textures, this many times finer than the game's own; 0 the finest there is.
+    Textures,
+    /// Normal maps: 0 as the game has it, 1 on everything.
+    Normals,
+    /// What mirrors the world itself where a reflection shows it: 0 nothing, 1 panes and vehicles, 2 all that is smooth.
+    Mirrors,
 }
 
 /// The gameplay views that each have a field of view of their own.
@@ -299,6 +350,32 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// [`Target::RtLod`]'s choices.
+const RT_LOD: &[Choice] = &[
+    c("0.5x", 0.5),
+    c("0.75x", 0.75),
+    c("1.5x", 1.5),
+    c("2x", 2.0),
+    c("3x", 3.0),
+    c("4x", 4.0),
+    c("6x", 6.0),
+    c("8x", 8.0),
+];
+/// The same where the default is 2x.
+const RT_LOD_FROM_2: &[Choice] = &[
+    c("0.5x", 0.5),
+    c("0.75x", 0.75),
+    c("1x", 1.0),
+    c("1.5x", 1.5),
+    c("3x", 3.0),
+    c("4x", 4.0),
+    c("6x", 6.0),
+    c("8x", 8.0),
+];
+/// [`RtKind::Grass`]'s.
+const RT_GRASS: &[Choice] = &[c("off", 0.0), c("0.5x", 0.5), c("1.5x", 1.5), c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)];
+/// [`RtSharp::Textures`]'s choices.
+const RT_TEXTURES: &[Choice] = &[c("as the street", 1.0), c("2x", 2.0), c("4x", 4.0), c("finest", 0.0)];
 /// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
 /// narrowest.
 const FOV: &[Choice] = &[
@@ -315,6 +392,15 @@ const FOV: &[Choice] = &[
 
 const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
     Setting { key, page: Page::Picture, label, about, target: Target::Fov(view), choices: FOV, when: When::Now, env: None }
+}
+
+const fn rt_lod(key: &'static str, label: &'static str, about: &'static str, kind: RtKind, env: &'static str) -> Setting {
+    let choices = if kind.usual() == 2.0 { RT_LOD_FROM_2 } else { RT_LOD };
+    Setting { key, page: Page::Picture, label, about, target: Target::RtLod(kind), choices, when: When::Now, env: Some(env) }
+}
+
+const fn rt_sharp(key: &'static str, label: &'static str, about: &'static str, what: RtSharp, choices: &'static [Choice], env: &'static str) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: Target::RtSharp(what), choices, when: When::Now, env: Some(env) }
 }
 
 const fn field(at: usize, kind: Kind) -> Target {
@@ -952,6 +1038,97 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_TRAFFIC_DENSITY"),
     },
+    rt_lod(
+        "reflection_people",
+        "People in reflections",
+        "How far people show in ray-traced reflections and how far they keep their detailed models, times the game's own. Also how many of them get one.",
+        RtKind::People,
+        "LARP_RT_LOD_PEOPLE",
+    ),
+    rt_lod(
+        "reflection_vehicles",
+        "Vehicles in reflections",
+        "How far vehicles show in ray-traced reflections (500 m at most) and how far they keep their detailed models, times the game's own.",
+        RtKind::Vehicles,
+        "LARP_RT_LOD_VEHICLES",
+    ),
+    rt_lod(
+        "reflection_objects",
+        "Objects in reflections",
+        "How far small things (bins, signs, chairs, lamps) show in ray-traced reflections before they are too small, times the game's own.",
+        RtKind::Objects,
+        "LARP_RT_LOD_OBJECTS",
+    ),
+    rt_lod(
+        "reflection_trees",
+        "Trees in reflections",
+        "How far trees show in ray-traced reflections, and how far trees and bushes have their detailed models before simpler ones and flat cards. 1x is the same as on the street.",
+        RtKind::Trees,
+        "LARP_RT_LOD_TREES",
+    ),
+    rt_lod(
+        "reflection_plants",
+        "Bushes in reflections",
+        "How far bushes and other small things placed in bulk show in ray-traced reflections, times the game's own.",
+        RtKind::Plants,
+        "LARP_RT_LOD_PLANTS",
+    ),
+    Setting {
+        choices: RT_GRASS,
+        ..rt_lod(
+            "reflection_grass",
+            "Grass in reflections",
+            "How far grass shows in ray-traced reflections: up to 100 m at 1x, 256 m at most. The game itself has none there (off).",
+            RtKind::Grass,
+            "LARP_RT_LOD_GRASS",
+        )
+    },
+    rt_lod(
+        "reflection_buildings",
+        "Buildings in reflections",
+        "How far the smaller parts of buildings show in ray-traced reflections, times the game's own.",
+        RtKind::Buildings,
+        "LARP_RT_LOD_BUILDINGS",
+    ),
+    rt_lod(
+        "reflection_range",
+        "Reflection range",
+        "How far the detailed world in ray-traced reflections goes before simple stand-ins, times the game's own (300 m at ultra+).",
+        RtKind::Range,
+        "LARP_RT_LOD_FAR",
+    ),
+    rt_sharp(
+        "reflection_leaves",
+        "Leaves in reflections",
+        "fine: every gap between leaves shows in ray-traced reflections, also in fences and grilles. game: the game's own, which closes them after a few and turns trees into blobs.",
+        RtSharp::Leaves,
+        &[c("game", 0.0), c("fine", 1.0)],
+        "LARP_RT_LEAVES",
+    ),
+    rt_sharp(
+        "reflection_textures",
+        "Textures in reflections",
+        "How fine textures are in ray-traced reflections. as the street: as sharp as the same wall is outside the mirror. 2x, 4x: finer than that. finest: all there is, for pictures; it can shimmer from far.",
+        RtSharp::Textures,
+        RT_TEXTURES,
+        "LARP_RT_TEXTURES",
+    ),
+    rt_sharp(
+        "reflection_normals",
+        "Surface detail in reflections",
+        "Bumps, seams and grooves on surfaces in all ray-traced reflections. off: the game's own, which has them in mirrors only.",
+        RtSharp::Normals,
+        SWITCH,
+        "LARP_RT_NORMALS",
+    ),
+    rt_sharp(
+        "reflection_mirrors",
+        "Reflections in reflections",
+        "What mirrors the street itself where a reflection shows it, as the windows across the road in a shop's glass. windows and cars: those only. everything: all that is smooth, much slower, for pictures. off: the game's own, a blur of a few colours.",
+        RtSharp::Mirrors,
+        &[c("off", 0.0), c("windows and cars", 1.0), c("everything", 2.0)],
+        "LARP_RT_MIRRORS",
+    ),
     Setting {
         key: "scaling_mode",
         page: Page::Picture,

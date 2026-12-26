@@ -1,0 +1,9 @@
+&[
+    Row { len: 93504, at: 0x20a8, own: [0xD543_0021, 0x010A_2843], colour: [33, 46, 45], share: [12, 13, 14], tint: 18, uses: [(0x30dc, 0x063C_24FF), (0x326c, 0x0E3C_242A), (0x328c, 0x0638_24FF), (0x32ac, 0x7C2C_24FF), (0x32c8, 0xD507_8012)] }, // standard_2lyr_ground
+    Row { len: 94720, at: 0x202c, own: [0x7E6A_2722, 0x7E40_2922], colour: [34, 35, 36], share: [14, 13, 12], tint: 18, uses: [(0x30b4, 0x063C_24FF), (0x3244, 0x0E3C_242A), (0x3264, 0x0638_24FF), (0x3284, 0x7C2C_24FF), (0x32a0, 0xD507_8012)] }, // standard_2lyr_cutout_hbb_ground
+    Row { len: 94784, at: 0x204c, own: [0x7E62_2723, 0x7E44_2923], colour: [34, 35, 46], share: [14, 13, 12], tint: 18, uses: [(0x30ec, 0x063C_24FF), (0x327c, 0x0E3C_2426), (0x329c, 0x0638_24FF), (0x32bc, 0x7C2C_24FF), (0x32d8, 0xD507_8012)] }, // standard_2lyr_pxm_ground
+    Row { len: 96576, at: 0x20a0, own: [0x7E42_2923, 0x7E46_232C], colour: [34, 35, 41], share: [15, 13, 12], tint: 17, uses: [(0x3cf0, 0x061E_22FF), (0x3e84, 0x0E24_2226), (0x3ea0, 0x0618_22FF), (0x3ec0, 0x7C2C_22FF), (0x3edc, 0xD507_8011)] }, // standard_3lyr_pxm_ground
+    Row { len: 97792, at: 0x2098, own: [0x7E70_2534, 0x7E50_232A], colour: [34, 40, 41], share: [14, 13, 12], tint: 17, uses: [(0x3ca8, 0x061C_22FF), (0x3e44, 0x0E24_222A), (0x3e58, 0x0618_22FF), (0x3e78, 0x7C2C_22FF), (0x3e94, 0xD507_8011)] }, // standard_3lyr_ground
+    Row { len: 100672, at: 0x21cc, own: [0x104A_4EFF, 0x3B80_8081], colour: [37, 27, 40], share: [19, 20, 23], tint: 18, uses: [(0x4780, 0x061E_24FF), (0x4914, 0x0E22_242A), (0x4930, 0x0622_24FF), (0x4950, 0x7C2C_24FF), (0x496c, 0xD507_8012)] }, // standard_4lyr_ground
+    Row { len: 100736, at: 0x2250, own: [0xE8C1_1000, 0x8003_1B0F], colour: [28, 27, 37], share: [19, 20, 23], tint: 18, uses: [(0x47c8, 0x061E_24FF), (0x495c, 0x0E22_2406), (0x4978, 0x0622_24FF), (0x4998, 0x7C2C_24FF), (0x49b4, 0xD507_8012)] }, // standard_4lyr_pxm_ground
+]

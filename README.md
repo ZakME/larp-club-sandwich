@@ -22,10 +22,29 @@ Only tested on one PC (RTX 5070 Ti, 1440p, DLSS with Ray Reconstruction). No rel
 - Glass reflections don't flicker in blocks anymore, and glass and water stay crisp.
 - Things in reflections don't flash another colour for a frame (containers going rusty) or go dark for a moment every few seconds.
 - Leaves in reflections don't flicker between sun and shade anymore.
-- `LARP_RT_LOD_RANGE` keeps detailed people and cars in reflections farther out.
+- A lot more shows up in reflections: real trees and bushes instead of cards, grass, power lines, road paint, street clutter, and signals that show the right light.
+- Trees, poles and buildings throw shadows in there too, with the gaps between the leaves.
+- Sharper textures in reflections, and bumps and grooves on every surface.
+- Light and shade in reflections match the street a lot closer: shadows under cars and people, darker corners, real clouds in the glass.
+- Windows and cars you see in a reflection have reflections of their own.
+- At night the reflections get the far street lamps, lit tower windows and the glow around lights.
+- Settings in F10 for how much of each thing reflections show and how far out: people, cars, objects, trees, bushes, grass, buildings, and the overall range. 0.5x to 8x, changes right away.
+- This part is still an alpha. It's close to what you see when you turn around, but not everywhere. See [Heads up](#heads-up).
 - A specular filter from [Fidelity](https://git.gtahub.st/808squigg/Fidelity) that calms shimmer on small shiny things.
 
 Here's what some of that looks like. "Before" is the same spot with the same settings, just without the fix.
+
+Across the street in a glass door. The lawn is real grass now and the mural is sharp (cars and people differ, the game keeps running):
+
+![a lawn and a mural reflected in a door, before and now](pictures/lawn-in-glass.jpg)
+
+Trees and power lines in a shop window. The traffic light works now too:
+
+![reflected trees, before and now](pictures/trees-in-glass.jpg)
+
+Palms, with shadows on the building behind them:
+
+![reflected palms, before and now](pictures/palms-in-glass.jpg)
 
 A mural across the street, reflected in a shop window (it's a gif, watch the little black dashes on the left):
 
@@ -74,10 +93,14 @@ set RUSTFLAGS=-C target-cpu=x86-64-v3
 cargo build --release -p larp -p larp-launcher
 ```
 
-Copy `target\release\larp.exe` into `bin` and `target\release\LarpClubSandwich.exe` next to `bin` (or run `build-stable.ps1`, it does all of that), add the runtime DLLs from a LarpSandwich release, then start `LarpClubSandwich.exe`. It asks for your game folder the first time.
+Copy `target\release\larp.exe` and the folder `target\shader-replace` into `bin` (replace the old folder, the two belong together) and `target\release\LarpClubSandwich.exe` next to `bin` (or run `build-stable.ps1`, it does all of that), add the runtime DLLs from a LarpSandwich release, then start `LarpClubSandwich.exe`. It asks for your game folder the first time.
 
 ## Heads up
 
+- The new reflections cost a lot of frames, about a third at native 1440p on my card (29 fps down to 20 in one spot, before frame generation). Turning down the rows under Detail in reflections in F10 gets a little back, a lower DLSS mode gets you a lot more.
+- Known leftovers: far water shimmers, see-through ads on bus windows look off in reflections, and grass with the sun behind it comes out too dark.
+- Reflections inside reflections need about 500 MB of VRAM at 1440p and 1.1 GB at 4K. They turn themselves off if that's too much for your card.
+- AMD cards should get everything too, but I can't test that.
 - Your character's body can go missing in glass when the camera is right behind his head.
 - The imgui menu is new. If something in it acts up, switch back with `LARP_UI = legacy`.
 
@@ -94,7 +117,7 @@ Set `LARP_LIVE_DIR = D:/some/folder`. The game then reads a few text files in th
 | `dump` | Make this file (any content) and the game writes `drawn.txt`: every pipeline it ran in the next half second, with its stages, shader hashes and how often. This is where you get a shader's hash from. |
 | `skip.txt` | Shader hashes (16 hex digits each). Any draw or dispatch that uses one is dropped. Empty the file and they are back. |
 | `variant.txt` | The live shader swapper, see below. |
-| `switch.txt` | `name number` lines for test switches in the code. So far: `rr_sun 0` / `rr_sun 1` (the raw sun shadow under Ray Reconstruction), `sun_dbg <n>` (test bits of the sun shadow alpha test, explained in `source/shaders/replace/sun_leaf_alpha.hlsli`), `rt_paint_end 0` (the flashing colours in reflections are back), `probe_budget <n>` (how many light probes get refreshed a frame, 640 without it, `0` for the game's own 256), `cell_sun <n>` (sun rays per light grid cell, what lights leaves in reflections, 16 without it, `1` for the game's own single ray and its flickering leaves), `smv_curve 0` (Ray Reconstruction takes every reflecting surface as flat again) and `record 1` / `record 0` (starts and stops the pass recorder below). |
+| `switch.txt` | `name number` lines for test switches in the code. So far: `rr_sun 0` / `rr_sun 1` (the raw sun shadow under Ray Reconstruction), `sun_dbg <n>` (test bits of the sun shadow alpha test, explained in `source/shaders/replace/sun_leaf_alpha.hlsli`), `rt_paint_end 0` (the flashing colours in reflections are back), `probe_budget <n>` (how many light probes get refreshed a frame, 640 without it, `0` for the game's own 256), `cell_sun <n>` (sun rays per light grid cell, what lights leaves in reflections, 16 without it, `1` for the game's own single ray and its flickering leaves), `smv_curve 0` (Ray Reconstruction takes every reflecting surface as flat again) `record 1` / `record 0` (starts and stops the pass recorder below), and one switch per part of the new reflections, all on without the file: `mirror` (reflections in reflections), `own_sky` (clouds), `own_light`, `two_struct` (plants near and far), `rough_lobe` (soft shine, by night), `air_lamps`, `city_glow`, `far_lamps`, `far_windows`, `lamp_walls`, `lamp_seconds`, `far_cards` and `car_shade`. `0` turns one off. |
 | `set.txt` | `key choice` lines with the names from `settings.ini`, like `rt_dynamic_shadows off` or `bvh_quality ultra` (`default` for the game's own). Applied like a pick in F10, for this run only, nothing is saved. Only a change to the file counts, so what is in it at the start is not applied. |
 
 What the game took is written back: `skip.applied`, `variant.applied`, `switch.applied`, and one line per result in `set.log` and `variant.log`.

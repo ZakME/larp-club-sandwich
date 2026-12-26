@@ -178,7 +178,8 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
                 if verbose {
-                    println!("{}{}: {line}", path.display(), source.label());
+                    // The hash the logs, the replacement and the site tables name it by.
+                    println!("{}{} {}: {line}", path.display(), source.label(), &blake3::hash(&bytes).to_hex()[..16]);
                     for l in &listing {
                         println!("{l}");
                     }

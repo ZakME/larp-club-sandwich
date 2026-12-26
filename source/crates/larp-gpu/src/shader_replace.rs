@@ -49,7 +49,7 @@ use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
     USER_GROUP_BASE, UserData,
 };
-use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind, UsedResource};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -181,6 +181,13 @@ struct File {
     /// Its Ray Reconstruction variant (`<hash>.<stage>.rr.dxil` beside it): other code for the same
     /// interface, bound in a second pipeline only while Ray Reconstruction denoises ([`rr_variant`]).
     rr: Option<Box<File>>,
+    /// Its second half (`<hash>.<stage>.after.dxil` beside it): code for the same interface that a second
+    /// pipeline runs right after each dispatch of this one ([`after_variants`]). It may have one of its own
+    /// (`<hash>.<stage>.after.after.dxil`), which runs after it, and that one again (`.after.after.after.dxil`).
+    after: Option<Box<File>>,
+    /// Smaller programs that can run in the place of this one and its second half (`<hash>.<stage>.split1.dxil` to `.split9.dxil`,
+    /// [`split_variants`]): the first of them, whose `after` is the next. All or none.
+    split: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -282,7 +289,10 @@ static HEAP_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 ///   buffer views, which also has those views made ready for the dispatch;
 /// - `sampler <n> <w0> <w1> <w2> <w3> [compare]`: the immediate sampler `s<n> space0`, the
 ///   console's four sampler words in hex (a comparison sampler with `compare`), `n` from 0
-///   without gaps.
+///   without gaps;
+/// - `reads <user dword> <byte> <buffer <stride> | texture | constants>`: an entry of a table that
+///   the title's program does not name but the replacement reads: the table by the user-data dword
+///   that holds it, the entry's place in it in hex, and what lies there.
 ///
 /// The rest of the interface is the console layout's (see [`without_translation`]).
 #[derive(Debug, Clone, Default)]
@@ -290,7 +300,11 @@ struct Interface {
     group_base: Option<u32>,
     strides: bool,
     samplers: Vec<([u32; 4], bool)>,
+    reads: Vec<Read>,
 }
+
+/// A `reads` line: (user-data dword, byte in the table, kind, bytes an element, the descriptor's dwords).
+type Read = (u8, u32, ResourceType, u32, u8);
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -308,6 +322,18 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(pick_heap_variant)
+}
+
+/// The code of a program of our own in the folder (`<hash>.compute.dxil`, a hash no program of the title's has), for the view
+/// heap in use: who asks for it brings its own root signature.
+pub(crate) fn own(hash: &str) -> Option<Arc<[u8]>> {
+    file(hash, "compute").map(|f| code(f).bytes.clone())
+}
+
+/// Whether the folder has a file for this program; `None` when no file is used at all, or the folder was not read yet.
+pub fn has(hash: &str, stage: &str) -> Option<bool> {
+    let files = FOLDER.get()?.as_ref().ok()?;
+    (!files.is_empty()).then(|| entry(hash, stage).is_some())
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -401,7 +427,7 @@ fn file_identity(hash: &mut blake3::Hasher, file: Option<&File>) {
     ]);
     hash.update(&(file.bytes.len() as u64).to_le_bytes());
     hash.update(&file.bytes);
-    for variant in [&file.wide, &file.od, &file.at_6_10, &file.rr] {
+    for variant in [&file.wide, &file.od, &file.at_6_10, &file.rr, &file.after, &file.split] {
         file_identity(hash, variant.as_deref());
     }
 }
@@ -439,7 +465,12 @@ pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| !all_wide(file)).count())
+}
+
+/// Whether a replacement and all the programs that run with it have their build for the wide descriptor heap.
+fn all_wide(file: &File) -> bool {
+    file.wide.is_some() && file.after.as_deref().is_none_or(all_wide) && file.split.as_deref().is_none_or(all_wide)
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -603,8 +634,9 @@ fn read_with_effects(
         if name.ends_with(".vignette.dxil") && (!vignette_off || hdr_output) {
             continue;
         }
-        // A Ray Reconstruction variant is not a replacement of its own: [`attach_variants`] puts it beside one.
-        if name.ends_with(".rr.dxil") {
+        // Neither a Ray Reconstruction variant nor a second half is a replacement of its own: [`attach_variants`]
+        // puts it beside one.
+        if name.ends_with(".rr.dxil") || name.ends_with(".after.dxil") || split_name(name).is_some() {
             continue;
         }
         match load(&path) {
@@ -861,6 +893,46 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             rr.wide = load_variant(&dir.join("heap-2097152").join(&rr_name), file, "rr wide", refused).map(Box::new);
             file.rr = Some(Box::new(rr));
         }
+        let after_name = fname.to_str().and_then(|n| n.strip_suffix(".dxil")).map(|stem| format!("{stem}.after.dxil"));
+        if let Some(after_name) = after_name
+            && let Some(mut after) = load_variant(&dir.join(&after_name), file, "after", refused)
+        {
+            after.wide =
+                load_variant(&dir.join("heap-2097152").join(&after_name), file, "after wide", refused).map(Box::new);
+            let third_name = after_name.replace(".after.dxil", ".after.after.dxil");
+            if let Some(mut third) = load_variant(&dir.join(&third_name), file, "third", refused) {
+                third.wide =
+                    load_variant(&dir.join("heap-2097152").join(&third_name), file, "third wide", refused).map(Box::new);
+                let fourth_name = third_name.replace(".after.after.dxil", ".after.after.after.dxil");
+                if let Some(mut fourth) = load_variant(&dir.join(&fourth_name), file, "fourth", refused) {
+                    fourth.wide = load_variant(&dir.join("heap-2097152").join(&fourth_name), file, "fourth wide", refused)
+                        .map(Box::new);
+                    let fifth_name = fourth_name.replace(".after.after.after.dxil", ".after.after.after.after.dxil");
+                    if let Some(mut fifth) = load_variant(&dir.join(&fifth_name), file, "fifth", refused) {
+                        fifth.wide = load_variant(&dir.join("heap-2097152").join(&fifth_name), file, "fifth wide", refused)
+                            .map(Box::new);
+                        fourth.after = Some(Box::new(fifth));
+                    }
+                    third.after = Some(Box::new(fourth));
+                }
+                after.after = Some(Box::new(third));
+            }
+            file.after = Some(Box::new(after));
+        }
+        let split: Option<Vec<File>> = (1..=SPLIT)
+            .map(|number| {
+                let name = fname.to_str()?.strip_suffix(".dxil").map(|stem| format!("{stem}.split{number}.dxil"))?;
+                let mut part = load_variant(&dir.join(&name), file, "split", refused)?;
+                part.wide = load_variant(&dir.join("heap-2097152").join(&name), file, "split wide", refused).map(Box::new);
+                Some(part)
+            })
+            .collect();
+        file.split = split.and_then(|parts| {
+            parts.into_iter().rev().fold(None, |next, mut part| {
+                part.after = next;
+                Some(Box::new(part))
+            })
+        });
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -1072,9 +1144,24 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
                 }
                 f.samplers.push((words, compare));
             }
+            ["reads", dword, byte, what @ ..] => {
+                let dword = dword.parse().map_err(|_| bad("not a decimal user-data dword"))?;
+                let byte = u32::from_str_radix(byte.trim_start_matches("0x"), 16).ok().filter(|b| b % 32 == 0);
+                let byte = byte.ok_or_else(|| bad("not an entry's place in hex, a multiple of 20"))?;
+                let (kind, stride, dwords) = match what {
+                    ["buffer", stride] => {
+                        (ResourceType::Srv, stride.parse().map_err(|_| bad("not a decimal element size"))?, 4)
+                    }
+                    ["texture"] => (ResourceType::Srv, 4, 8),
+                    ["constants"] => (ResourceType::Cbv, 0, 4),
+                    _ => return Err(bad("not `buffer <stride>`, `texture` or `constants`")),
+                };
+                f.reads.push((dword, byte, kind, stride, dwords));
+            }
             _ => {
                 return Err(bad(
-                    "not `user <index> group-base`, `strides` or `sampler <n> <four hex words> [compare]`",
+                    "not `user <index> group-base`, `strides`, `reads <dword> <hex byte> <what>` or \
+                     `sampler <n> <four hex words> [compare]`",
                 ));
             }
         }
@@ -1086,7 +1173,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".vignette.dxil")).or_else(|| key(name, ".rr.dxil")).or_else(|| key(name, ".dxil")) else {
+    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".vignette.dxil")).or_else(|| key(name, ".rr.dxil")).or_else(|| key(name, ".after.after.after.after.dxil")).or_else(|| key(name, ".after.after.after.dxil")).or_else(|| key(name, ".after.after.dxil")).or_else(|| key(name, ".after.dxil")).or_else(|| key(name, split_name(name)?)).or_else(|| key(name, ".dxil")) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -1126,6 +1213,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         at_6_10: None,
         rr: None,
+        after: None,
+        split: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1924,6 +2013,45 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     Some(host)
 }
 
+/// The table entries the replacement of program `hash` reads beside those `used`, the title's
+/// program's own (`reads` lines of its `.interface`), as if the program named them: a bind then makes
+/// them ready. An entry of a table the program does not have is left out, and said.
+pub(crate) fn more_reads(hash: &str, stage: &str, host: &HostShader, used: &[UsedResource]) -> Vec<UsedResource> {
+    let Some(f) = file(hash, stage).and_then(|f| f.interface.as_ref()) else { return Vec::new() };
+    let (more, missing) = entries_read(&f.reads, host, used);
+    if !missing.is_empty() {
+        tracing::warn!(hash, stage, ?missing, "shader replacement: it reads tables the program does not have");
+    }
+    more
+}
+
+/// `reads` as entries of `host`'s tables, but those `used` has; and the tables' dwords it does not have.
+fn entries_read(reads: &[Read], host: &HostShader, used: &[UsedResource]) -> (Vec<UsedResource>, Vec<u8>) {
+    let (mut more, mut missing) = (Vec::new(), Vec::new());
+    for &(dword, byte, kind, stride, dwords) in reads {
+        let table = host.user_data.iter().find(|u| u.sparse == u32::from(dword) && u.root == RootType::Table);
+        let Some(table) = table else {
+            missing.push(dword);
+            continue;
+        };
+        let at = byte / 4;
+        if used.iter().any(|u| u.root == RootType::Table && u.slot == table.slot && u.table_offset_dwords == at) {
+            continue;
+        }
+        more.push(UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride,
+            dwords,
+            user_data: dword,
+            slot: table.slot,
+        });
+    }
+    (more, missing)
+}
+
 // A graphics signature or v1 table can only be checked against the translation.
 // A .views file alone says nothing about the rest of the binding interface.
 fn independent_interface(stage: &str, file: &File) -> bool {
@@ -1961,6 +2089,54 @@ pub(crate) fn rr_variant(hash: &str, stage: &str, host: &HostShader) -> Option<A
         return None;
     }
     Some(rr.bytes.clone())
+}
+
+/// How many programs a split replacement has.
+pub(crate) const SPLIT: usize = 9;
+
+/// The end of a file's name that makes it one of those.
+fn split_name(name: &str) -> Option<&str> {
+    let end = &name[name.rfind(".split")?..];
+    let number = end.strip_prefix(".split")?.strip_suffix(".dxil")?;
+    (1..=SPLIT).any(|n| n.to_string() == number).then_some(end)
+}
+
+/// The smaller programs that can run in the place of the replacement in use for `hash` and its second half (`draw.rs`, `run_split`), in
+/// order: all [`SPLIT`] of them for the heap in use, or none.
+pub(crate) fn split_variants(hash: &str, stage: &str, host: &HostShader) -> Vec<Arc<[u8]>> {
+    let Some(first) = entry(hash, stage).filter(|_| !skipped_by_env(hash)).and_then(|file| file.split.as_deref()) else {
+        return Vec::new();
+    };
+    let programs = std::iter::successors(Some(first), |file| file.after.as_deref());
+    let codes: Vec<_> = programs.map_while(|file| after_variant(hash, stage, host, file)).collect();
+    if codes.len() == SPLIT { codes } else { Vec::new() }
+}
+
+/// What runs after the replacement in use for program `hash` of `stage`: its second half (`<hash>.<stage>.after.dxil`
+/// beside it), a third program (`.after.after.dxil`), a fourth and a fifth, for the heap in use: each code a second pipeline runs over the same bindings right after each dispatch of
+/// the first (`pipeline/host.rs`, `after_pipeline`; `draw.rs`, `run_after`). For work that is too much for one
+/// program. It ends at the first that is not there, or binds what `host`, the replacement's interface, does not declare.
+pub(crate) fn after_variants(hash: &str, stage: &str, host: &HostShader) -> Vec<Arc<[u8]>> {
+    let Some(second) = entry(hash, stage).filter(|_| !skipped_by_env(hash)).and_then(|first| first.after.as_deref()) else {
+        return Vec::new();
+    };
+    let programs = std::iter::successors(Some(second), |file| file.after.as_deref());
+    programs.map_while(|file| after_variant(hash, stage, host, file)).collect()
+}
+
+fn after_variant(hash: &str, stage: &str, host: &HostShader, file: &'static File) -> Option<Arc<[u8]>> {
+    let after = code(pick_heap_variant(file)?);
+    if let Some(b) = undeclared_binding(host, &after.bindings) {
+        tracing::warn!(
+            hash,
+            stage,
+            file = %after.path.display(),
+            "a later half of a shader replacement refused: it binds {b}, which the host does not declare for this \
+             program; what comes before it runs alone"
+        );
+        return None;
+    }
+    Some(after.bytes.clone())
 }
 
 pub(crate) fn has_active_replacement(hash: &str, stage: &str) -> bool {
@@ -2132,6 +2308,29 @@ mod env_tests {
 mod manifest_abi_tests {
     use super::*;
 
+    fn host_with_tables() -> HostShader {
+        HostShader {
+            dxil: Vec::new(),
+            stage: HwStage::Ps,
+            user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 0, sparse: 0 }],
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_sampler_regs: false,
+            half_views: vec![(2, 4)],
+            half_accesses: 7,
+            slot_views: vec![(2, 0)],
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            lds_meetings: [3, 5],
+            constant_reads: Vec::new(),
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+        }
+    }
+
     fn dummy_file(path: &str, v1_table_abi: bool, packed_shifts: bool, quad_fallback: bool) -> File {
         File {
             store_provenance: larp_shader::emit::StoreProvenance::unknown(),
@@ -2149,6 +2348,8 @@ mod manifest_abi_tests {
             od: None,
             at_6_10: None,
             rr: None,
+            after: None,
+            split: None,
         }
     }
 
@@ -2179,6 +2380,40 @@ mod manifest_abi_tests {
         "96ccb14ef981fd85",
         "dbdbf36298727135",
     ];
+
+    #[test]
+    fn an_interface_names_table_entries_the_program_does_not() {
+        let dir = std::env::temp_dir().join(format!("larp-interface-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.interface");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            read_interface(&path)
+        };
+        for bad in ["reads 4 161 texture", "reads 4 160 buffer", "reads x 160 texture", "reads 4 160 sampler"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        let f = read("reads 4 160 buffer 56 # probes\nreads 4 fc0 texture\nreads 5 20 constants\nreads 4 40 texture\n").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(f.reads[..2], [(4, 0x160, ResourceType::Srv, 56, 4), (4, 0xfc0, ResourceType::Srv, 4, 8)]);
+        let mut host = host_with_tables();
+        host.user_data = vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 0, sparse: 4 }];
+        let known = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0x10,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 8,
+            user_data: 4,
+            slot: 2,
+        };
+        let (more, missing) = entries_read(&f.reads, &host, &[known]);
+        assert_eq!(missing, [5]);
+        let places: Vec<_> = more.iter().map(|u| (u.slot, u.table_offset_dwords, u.stride, u.dwords)).collect();
+        assert_eq!(places, [(2, 0x58, 56, 4), (2, 0x3f0, 4, 8)]);
+    }
 
     #[test]
     fn independent_compute_replacements_have_complete_sidecars() {
@@ -2627,6 +2862,78 @@ mod hdr_replace_precedence_tests {
     }
 
     #[test]
+    fn a_second_half_goes_with_its_first_and_never_alone() {
+        let dir = std::env::temp_dir().join(format!("larp_after_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        let (first, alone) = ("1111111111111111", "2222222222222222");
+        for name in [format!("{first}.pixel.dxil"), format!("{first}.pixel.after.dxil"), format!("{alone}.pixel.after.dxil")] {
+            std::fs::write(dir.join(&name), minimal_pixel_dxil(false)).unwrap();
+            std::fs::write(dir.join("heap-2097152").join(&name), minimal_pixel_dxil(false)).unwrap();
+        }
+        let (files, refused) = read_with_effects(&dir, false, false, false, |_| None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((files.len(), refused), (1, 0));
+        let file = &files[&(first.to_owned(), "pixel")];
+        assert!(file.path.ends_with(format!("{first}.pixel.dxil")));
+        let after = file.after.as_ref().expect("the second half beside it");
+        assert!(after.path.ends_with(format!("{first}.pixel.after.dxil")));
+        assert!(after.wide.is_some() && after.after.is_none());
+    }
+
+    #[test]
+    fn split_programs_are_all_there_or_none() {
+        assert_eq!(split_name("1111111111111111.compute.split9.dxil"), Some(".split9.dxil"));
+        for other in ["split0", "split10", "split", "split01", "after"] {
+            assert_eq!(split_name(&format!("1111111111111111.compute.{other}.dxil")), None);
+        }
+        let dir = std::env::temp_dir().join(format!("larp_split_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        let (all, gap) = ("1111111111111111", "2222222222222222");
+        let names = |hash: &str, without: usize| {
+            let parts = (1..=SPLIT).filter(|&n| n != without).map(|n| format!("{hash}.pixel.split{n}.dxil"));
+            parts.chain([format!("{hash}.pixel.dxil")]).collect::<Vec<_>>()
+        };
+        for name in names(all, 0).into_iter().chain(names(gap, 3)) {
+            std::fs::write(dir.join(&name), minimal_pixel_dxil(false)).unwrap();
+            std::fs::write(dir.join("heap-2097152").join(&name), minimal_pixel_dxil(false)).unwrap();
+        }
+        let (files, refused) = read_with_effects(&dir, false, false, false, |_| None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((files.len(), refused), (2, 0));
+        let first = files[&(all.to_owned(), "pixel")].split.as_deref();
+        let parts: Vec<_> = std::iter::successors(first, |file| file.after.as_deref()).collect();
+        assert_eq!(parts.len(), SPLIT);
+        for (k, part) in parts.iter().enumerate() {
+            assert!(part.path.ends_with(format!("{all}.pixel.split{}.dxil", k + 1)) && part.wide.is_some());
+        }
+        assert!(files[&(gap.to_owned(), "pixel")].split.is_none());
+    }
+
+    #[test]
+    fn a_third_program_goes_with_the_second_half_and_never_without() {
+        let dir = std::env::temp_dir().join(format!("larp_third_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        let (all, gap) = ("1111111111111111", "2222222222222222");
+        for name in [format!("{all}.pixel.dxil"), format!("{all}.pixel.after.dxil"), format!("{all}.pixel.after.after.dxil"), format!("{all}.pixel.after.after.after.dxil"), format!("{all}.pixel.after.after.after.after.dxil"), format!("{gap}.pixel.dxil"), format!("{gap}.pixel.after.after.dxil")] {
+            std::fs::write(dir.join(&name), minimal_pixel_dxil(false)).unwrap();
+            std::fs::write(dir.join("heap-2097152").join(&name), minimal_pixel_dxil(false)).unwrap();
+        }
+        let (files, refused) = read_with_effects(&dir, false, false, false, |_| None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((files.len(), refused), (2, 0));
+        let third = files[&(all.to_owned(), "pixel")].after.as_ref().unwrap().after.as_ref().expect("the third program");
+        assert!(third.path.ends_with(format!("{all}.pixel.after.after.dxil")) && third.wide.is_some());
+        let fourth = third.after.as_ref().expect("the fourth program");
+        assert!(fourth.path.ends_with(format!("{all}.pixel.after.after.after.dxil")) && fourth.wide.is_some());
+        let fifth = fourth.after.as_ref().expect("the fifth program");
+        assert!(fifth.path.ends_with(format!("{all}.pixel.after.after.after.after.dxil")) && fifth.wide.is_some() && fifth.after.is_none());
+        assert!(files[&(gap.to_owned(), "pixel")].after.is_none());
+    }
+
+    #[test]
     fn vignette_override_selects_composites_without_loading_hdr_output_helpers() {
         let tmp = std::env::temp_dir().join(format!("larp_vignette_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2778,6 +3085,8 @@ mod flat_table_space_tests {
             od: None,
             at_6_10: None,
             rr: None,
+            after: None,
+            split: None,
         }
     }
 

@@ -55,7 +55,7 @@ Entry {
             roots: &[0x84c],
             flags: CULL_BACK_FACING_TRIANGLES,
             lane_flags: None,
-            mask: 0xda,
+            mask: 0xd8, // the title's 0xda without the grass of ours (`rtultra/grass.rs`)
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (33, Meaning::Hit),
